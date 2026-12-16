@@ -1,0 +1,64 @@
+# Kapy 前端设计（`apps/kapy/frontend`）：Vue 3 直接呈现 VoltAgent 核心能力
+
+返回 Kapy 总览：[README.md](./README.md) · 后端设计：[01-backend-and-storage.md](./01-backend-and-storage.md) · VoltAgent v3 接口协议：[../voltagent/05-interfaces.md](../voltagent/05-interfaces.md)
+
+---
+
+## 1. 技术栈与设计原则
+
+`apps/kapy/frontend/` 使用 **Vue 3 + TypeScript + Vite**（与仓库既有前端栈一致：`vue` 3.5+、`vue-router`、`vite`、`vue-tsc`、`vitest`）。
+
+核心原则：
+1. **零概念扭曲**：界面直接围绕 VoltAgent 的核心原语组织（`Channel` / `Thread` / `Machine` / `ResourceGroup`），不做冗余的业务概念包装；
+2. **单一数据源**：前端仅调用 `apps/kapy/backend` 的 `/api/*` 与 `WS /api/stream`，浏览器永不直接接触 `KAPY_VOLTAGENT_API_TOKEN` 或任何模型/沙盒密钥；
+3. **单 WS 多路复用 + 无损断线恢复**：维护按 `sub_id` 隔离的 `last_seq` 游标，在断线、`1001 going_away` 或 `4008 slow_consumer` 时自动重连并携带 `after_seq` 无损追平（**LD-1**）。
+
+---
+
+## 2. 界面视图规划（4 个 VoltAgent 核心视图 + 1 个极简设置页）
+
+| 视图 | 路由 | 直接呈现的 VoltAgent 核心能力 |
+| --- | --- | --- |
+| **1. Channels（主视图：1:1 与多 Agent 频道）** | `/channels/:channelId?` | - 侧边栏展示 `ResourceGroup` / `Channel` 书签列表与新建入口；<br/>- 消息时间线合并渲染 `chat`、`system`、`action_card` 与可折叠的 `execution_step`（工具调用与思考轨迹）；<br/>- Turn 运行中直接发送消息注入 `steer`（`when=now`），支持撤回未消费输入（`withdraw`）及 `cooperative` / `force` 取消（`cancel`）；<br/>- `action_card` 行内展示冻结参数与 **Approve（支持参数微调）/ Deny** 按钮（**LD-2**）；<br/>- 一键向当前 `Channel` 添加第 2..N 个 `member` `Thread`，无缝升级为多 Agent `@mention` 协作频道（**LD-11**） |
+| **2. Thread Inspector（右栏 / 抽屉）** | 嵌于 Channel 视图 | - 展示每个 `Thread` 的 4 态状态（`idle \| running \| interrupted \| archived`）、`profile_id`、`last_config_hash`、`harness`（`pydantic_ai \| oar`）与挂载的 `Machine` 列表；<br/>- 提供手动 **`compact`**、**`rebuild-context`**（演示丢弃 `Checkpoint` 从 `Channel` 重建上下文）与单 Thread **`archive`** 操作 |
+| **3. Machines Panel（OpenSOL 受管机器）** | `/channels/:channelId/machines` 或抽屉 | - 展示所属 `ResourceGroup` 下的 `Machine`（逻辑状态 `active \| retired \| destroyed`、静态 `sleep_behavior` 能力、`awake_until`、`base_snapshot_id`，遵守 **LD-7** 不展示伪实时休眠开关）；<br/>- 支持 M:N 挂载/卸载（`alias` + `rw \| ro` + `is_execution_host`）；<br/>- 内置 **Direct Files 浏览器**（列目录、预览、上传/下载）与 **Direct Exec 控制台**；<br/>- 提供 **`keep-awake`**、`Snapshot` 捕获与单机 **`retire`** |
+| **4. ResourceGroup 生命周期与防环控制条** | 顶部工具条 | - 展示与调节 `auto_wake_credits` / `auto_wake_credit_limit` 与独立紧急熔断开关 **`auto_wake_paused`**（**LD-11**）；<br/>- 提供 Stage 2 **`retire`**（销毁所有自有 `Machine` 停计费、频道转只读可回放）与 Stage 3 **`tombstone`**（物理清理）操作 |
+| **5. Settings（极简配置页）** | `/settings` | 管理 `kapy-backend` 独立库中的 **Providers**、**OpenSOL Machine Profiles** 与 **Agents**（修改 Agent 后自动刷新 `active_snapshot_hash`，在既有频道发起下一 Turn 即可观察 `config_changed` 生效） |
+
+---
+
+## 3. 前端 WebSocket 流状态机（`src/api/stream.ts`）
+
+```text
+[DISCONNECTED]
+   │  open WS /api/stream
+   ▼
+[AUTHENTICATING] ── 首帧发送 {"type": "auth", "token": ...}（若启用鉴权）
+   │  收到 auth_ok
+   ▼
+[SUBSCRIBED(sub_id)] ── 发送 subscribe(target=channel:<id>, after_seq=lastSeq, include_execution_steps=true)
+   ├─ replay_event  -> 按 seq 幂等合并历史消息并推进 lastSeq
+   ├─ replay_end    -> 标记历史追平完成
+   ├─ live_event    -> 落定新消息、推进 lastSeq、清除对应 turn 的临时 delta 缓冲
+   ├─ execution_step -> 挂接到对应 turn_id 的折叠步骤列表
+   ├─ ephemeral_delta -> 仅更新进行中草稿缓冲（不推进 lastSeq）
+   └─ error(retired | revoked | cursor_expired) -> 停止该订阅并更新只读/提示态
+```
+
+---
+
+## 4. 目录结构
+
+```text
+apps/kapy/frontend/
+├── package.json            # vue 3.5+, vue-router, vite, typescript, vue-tsc, vitest
+├── index.html
+├── vite.config.ts          # 开发期将 /api 与 /api/stream 反向代理到 apps/kapy/backend
+├── tsconfig.json
+└── src/
+    ├── main.ts
+    ├── App.vue
+    ├── api/                # HTTP 封装 + WS /api/stream 游标客户端
+    ├── views/              # ChannelsView / MachinesPanel / SettingsView
+    └── components/         # MessageTimeline / ActionCard / ExecutionSteps / ThreadInspector / ResourceGroupBar
+```

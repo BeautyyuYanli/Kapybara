@@ -1,0 +1,48 @@
+[project]
+name = "kapy-integration"
+version = "0.1.0"
+description = "Startup-configurable VoltAgent Outbound SPI Protocol implementations for Kapy"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.1",
+    "pydantic>=2.11",
+    "pydantic-settings>=2.9",
+    "voltagent-server",
+]
+
+[project.entry-points."voltagent.integrations"]
+kapy = "kapy_integration:build_adapter"
+
+[build-system]
+requires = ["uv_build>=0.11.13,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "kapy_integration"
+
+[dependency-groups]
+dev = [
+    "pyrefly>=1.2.0",
+    "pytest>=9.0",
+    "pytest-asyncio>=1.0",
+    "ruff>=0.15",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.pyrefly]
+project-includes = ["src", "tests"]
+search-path = ["src", "tests", "../../apps/voltagent/server/src"]
+python-version = "3.14"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["kapy_integration", "voltagent"]

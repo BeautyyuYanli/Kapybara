@@ -1,0 +1,39 @@
+[tool.uv.workspace]
+members = [
+    "apps/voltagent/server",
+    "apps/kapy/backend",
+    "packages/kapy_integration",
+    "packages/mcp_gateway",
+]
+
+[tool.uv.sources]
+voltagent-server = { workspace = true }
+kapy-backend = { workspace = true }
+kapy-integration = { workspace = true }
+kapy-mcp-gateway = { workspace = true }
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["voltagent", "kapy", "kapy_integration", "mcp_gateway"]
+
+[tool.pyrefly]
+project-includes = [
+    "apps/voltagent/server/src",
+    "apps/voltagent/server/tests",
+    "apps/kapy/backend/src",
+    "apps/kapy/backend/tests",
+    "packages/kapy_integration/src",
+    "packages/kapy_integration/tests",
+]
+search-path = [
+    "apps/voltagent/server/src",
+    "apps/kapy/backend/src",
+    "packages/kapy_integration/src",
+]
+python-version = "3.14"

@@ -1,0 +1,53 @@
+[project]
+name = "kapy-backend"
+version = "0.1.0"
+description = "Kapy FastAPI backend connecting to VoltAgent (API v3) strictly as an external HTTP/WS service"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.16",
+    "fastapi>=0.135",
+    "httpx>=0.28.1",
+    "psycopg[binary,pool]>=3.2",
+    "pydantic>=2.11",
+    "pydantic-settings>=2.9",
+    "sqlmodel>=0.0.24",
+    "uvicorn[standard]>=0.35",
+    "websockets>=15,<17",
+]
+
+[project.scripts]
+kapy-backend = "kapy.app:main"
+
+[build-system]
+requires = ["uv_build>=0.11.13,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "kapy"
+
+[dependency-groups]
+dev = [
+    "pyrefly>=1.2.0",
+    "pytest>=9.0",
+    "pytest-asyncio>=1.0",
+    "ruff>=0.15",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.pyrefly]
+project-includes = ["src", "tests"]
+search-path = ["src", "tests"]
+python-version = "3.14"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["kapy"]

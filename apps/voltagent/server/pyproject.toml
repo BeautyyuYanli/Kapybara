@@ -1,0 +1,60 @@
+[project]
+name = "voltagent-server"
+version = "0.1.0"
+description = "VoltAgent standalone headless persistent agent runtime (API v3; FastAPI + SQLModel + Alembic + Redis)"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.16",
+    "anyio>=4.12",
+    "fastapi>=0.135",
+    "h2>=4.2",
+    "httpx>=0.28.1",
+    "psycopg[binary,pool]>=3.2",
+    "pydantic>=2.11",
+    "pydantic-ai-slim[google,mcp,openai]>=2.54.0",
+    "pydantic-settings>=2.9",
+    "redis>=6.0",
+    "sqlmodel>=0.0.24",
+    "uvicorn[standard]>=0.35",
+    "websockets>=15,<17",
+]
+
+[project.scripts]
+voltagent-server = "voltagent.app:main"
+
+[project.entry-points."voltagent.integrations"]
+standalone = "voltagent.spi.standalone:build_adapter"
+
+[build-system]
+requires = ["uv_build>=0.11.13,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "voltagent"
+
+[dependency-groups]
+dev = [
+    "pyrefly>=1.2.0",
+    "pytest>=9.0",
+    "pytest-asyncio>=1.0",
+    "ruff>=0.15",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.pyrefly]
+project-includes = ["src", "tests"]
+search-path = ["src", "tests"]
+python-version = "3.14"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["voltagent"]
