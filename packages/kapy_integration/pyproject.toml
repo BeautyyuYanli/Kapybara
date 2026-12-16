@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [project.entry-points."voltagent.integrations"]
-kapy = "kapy_integration:build_adapter"
+kapy = "kapy_integration.adapter:build_adapter"
 
 [build-system]
 requires = ["uv_build>=0.11.13,<0.12.0"]
@@ -31,6 +31,7 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.pyrefly]
 project-includes = ["src", "tests"]

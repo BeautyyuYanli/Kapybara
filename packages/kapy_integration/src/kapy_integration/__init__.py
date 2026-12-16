@@ -1,6 +1,22 @@
 """Independent Kapy Outbound SPI integration package loaded by VoltAgent at startup."""
 
-from .adapter import build_adapter
-from .config import KapyIntegrationSettings
+from __future__ import annotations
 
-__all__ = ["KapyIntegrationSettings", "build_adapter"]
+from .adapter import KapyIntegrationAdapter, build_adapter
+from .admission import KapyAdmissionProvider
+from .artifact_store import KapyArtifactStore
+from .callbacks import KapyActorCallbackSink
+from .config import KapyIntegrationSettings
+from .model_gateway import KapyModelGateway
+from .telemetry import KapyTelemetrySink
+
+__all__ = [
+    "KapyActorCallbackSink",
+    "KapyAdmissionProvider",
+    "KapyArtifactStore",
+    "KapyIntegrationAdapter",
+    "KapyIntegrationSettings",
+    "KapyModelGateway",
+    "KapyTelemetrySink",
+    "build_adapter",
+]
