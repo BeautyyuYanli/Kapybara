@@ -31,9 +31,11 @@ class KapyArtifactStore(ArtifactStore):
     - The optional ``client`` argument is forwarded only to ``S3ArtifactStore``
       (ignored under ``"local_fs"``); externally injected clients are not closed
       by ``aclose()``.
-    - Local-filesystem helper methods (``root_dir``, ``sign_blob_token``,
-      ``verify_blob_token``, ``write_blob``, ``read_blob``) are available only when
-      ``artifact_backend == "local_fs"`` and raise ``RuntimeError`` under ``"s3"``.
+    - Local-filesystem helper methods (``local_fs_store``, ``root_dir``,
+      ``sign_blob_token``, ``verify_blob_token``, ``write_blob``, ``read_blob``)
+      operate only when ``artifact_backend == "local_fs"``; ``local_fs_store``
+      returns ``None`` under ``"s3"`` while the remaining helpers raise
+      ``RuntimeError``.
     """
 
     def __init__(
@@ -100,6 +102,11 @@ class KapyArtifactStore(ArtifactStore):
     def backend(self) -> Literal["local_fs", "s3"]:
         """Active storage backend identifier (``"local_fs"`` or ``"s3"``)."""
         return self._backend
+
+    @property
+    def local_fs_store(self) -> LocalFsArtifactStore | None:
+        """Underlying ``LocalFsArtifactStore`` when ``backend == 'local_fs'``, else ``None``."""
+        return self._store if isinstance(self._store, LocalFsArtifactStore) else None
 
     def _require_local_store(self, operation: str) -> LocalFsArtifactStore:
         if not isinstance(self._store, LocalFsArtifactStore):

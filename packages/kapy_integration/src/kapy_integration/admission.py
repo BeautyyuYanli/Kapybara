@@ -95,6 +95,34 @@ def _extract_error_info(
     return code, details
 
 
+def _non_empty_str(value: Any) -> str | None:
+    """Return stripped non-empty string if ``value`` is a non-blank ``str``, else ``None``."""
+    return stripped if isinstance(value, str) and (stripped := value.strip()) else None
+
+
+def _normalize_runtime_config(runtime_config: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize Kapy wire keys onto VoltAgent's expected runtime_config shape.
+
+    Kapy's ``/internal/voltagent/wake-admission`` emits ``provider.kind`` and a
+    top-level string ``harness``, whereas VoltAgent core reads ``provider.type``
+    and ``harness_type``. Original keys are preserved verbatim without mutating
+    the caller's mapping.
+    """
+    normalized = dict(runtime_config)
+
+    provider = normalized.get("provider")
+    if isinstance(provider, Mapping):
+        kind = _non_empty_str(provider.get("kind"))
+        if kind is not None and _non_empty_str(provider.get("type")) is None:
+            normalized["provider"] = {**provider, "type": kind}
+
+    harness = _non_empty_str(normalized.get("harness"))
+    if harness is not None and _non_empty_str(normalized.get("harness_type")) is None:
+        normalized["harness_type"] = harness
+
+    return normalized
+
+
 class KapyAdmissionProvider(AdmissionProvider):
     """Resolves active agent config snapshots and ephemeral credentials from Kapy over HTTP.
 
@@ -105,6 +133,9 @@ class KapyAdmissionProvider(AdmissionProvider):
       - Missing/blank ``request.profile_id`` -> ``AdmissionDeniedError(404, "agent_not_found")``.
     - HTTP ``200``: validated in one pass against ``_WakeAdmissionResponse``; malformed JSON
       or schema mismatches raise ``AdmissionTransientError(502, "malformed_admission_response")``.
+      Normalizes Kapy's ``provider.kind`` -> ``provider.type`` and top-level string
+      ``harness`` -> ``harness_type`` at the SPI boundary while preserving original keys
+      and Kapy's ``config_hash`` verbatim.
     - HTTP ``401``: raises ``AdmissionTransientError(401, ...)`` immediately without
       intra-call retry so ``AdmissionGuard`` schedules backoff during token rotation.
     - HTTP ``403`` / ``404`` / ``422`` and other permanent ``4xx``: raise
@@ -227,7 +258,7 @@ class KapyAdmissionProvider(AdmissionProvider):
 
                     return AdmissionResult(
                         config_hash=parsed.config_hash,
-                        runtime_config=parsed.runtime_config,
+                        runtime_config=_normalize_runtime_config(parsed.runtime_config),
                         ephemeral_credentials=parsed.ephemeral_credentials,
                         expires_at_epoch=parsed.expires_at_epoch,
                         snapshot_ref=parsed.snapshot_ref,

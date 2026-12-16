@@ -48,6 +48,8 @@ async def test_artifact_store_local_fs_full_lifecycle_and_settings_forwarding(
     )
     store = KapyArtifactStore(settings)
     assert store.backend == "local_fs"
+    assert isinstance(store.local_fs_store, LocalFsArtifactStore)
+    assert store.local_fs_store.root_dir == (tmp_path / "artifacts").resolve()
     assert store.root_dir == (tmp_path / "artifacts").resolve()
     assert "local-signing-secret-xyz" not in repr(store)
 
@@ -212,6 +214,7 @@ async def test_artifact_store_s3_sigv4_delegation_guards_and_aclose(
     external = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     store = KapyArtifactStore(settings, client=external)
     assert store.backend == "s3"
+    assert store.local_fs_store is None
     assert "wJalrXUtnFEMI" not in repr(store)
 
     # Local-FS-only helpers must raise RuntimeError mentioning local_fs under s3

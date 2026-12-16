@@ -1,0 +1,54 @@
+# VCS & local workspace metadata
+.git
+.gitignore
+.context
+design
+
+# Environment & secrets (never sent into Docker build context)
+.env
+.env.*
+
+# Python caches, environments, and lockfiles
+.venv
+**/.venv
+__pycache__
+**/__pycache__
+*.py[cod]
+.pytest_cache
+**/.pytest_cache
+.ruff_cache
+**/.ruff_cache
+.pyrefly_cache
+**/.pyrefly_cache
+.mypy_cache
+**/.mypy_cache
+.coverage
+htmlcov
+*.egg-info
+**/*.egg-info
+uv.lock
+
+# Node / frontend artifacts
+node_modules
+**/node_modules
+apps/kapy/frontend/dist
+*.tsbuildinfo
+
+# Rust / Go build artifacts
+target
+**/target
+dist
+build
+
+# Local databases, runtime data, and logs
+*.sqlite3
+*.sqlite3-*
+*.log
+.voltagent-data
+**/.voltagent-data
+
+# Python test suites not required for production wheels
+apps/voltagent/server/tests
+apps/kapy/backend/tests
+packages/kapy_integration/tests
+packages/opensol/bindings/python/tests

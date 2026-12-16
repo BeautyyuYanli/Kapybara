@@ -43,7 +43,8 @@ from .machine.registry import MachineBackendRegistry, create_default_registry
 from .machine.snapshots import PortableSnapshotBackend
 from .spi.loader import load_integration
 from .spi.plumbing import AdmissionGuard, VoltAgentMetrics
-from .spi.protocols import IntegrationAdapter
+from .spi.protocols import ArtifactStore, IntegrationAdapter
+from .spi.standalone import LocalFsArtifactStore
 from .storage.db import Database
 from .storage.redis import RedisClient
 from .worker.machine_rpc import LocalMachineCommandDispatcher, MachineRpcWorker
@@ -70,6 +71,20 @@ async def _close_maybe_async(target: Any, *method_names: str) -> None:
                     exc_info=True,
                 )
             return
+
+
+def _resolve_effective_artifact_store(store: ArtifactStore) -> ArtifactStore:
+    """Unwrap a composed adapter's underlying ``LocalFsArtifactStore`` when exposed.
+
+    Keeps ``_RuntimeInfra.integration.artifact_store`` and ``app.state.integration``
+    intact for lifecycle cleanup and inspection, while giving runtime components that
+    check ``isinstance(store, LocalFsArtifactStore)`` direct access to the local-FS
+    implementation.
+    """
+    local_fs = getattr(store, "local_fs_store", None)
+    if isinstance(local_fs, LocalFsArtifactStore):
+        return local_fs
+    return store
 
 
 @dataclass
@@ -284,7 +299,10 @@ def create_worker_runtime(
     keep_awake_manager = KeepAwakeManager(
         max_keep_awake_seconds=resolved.max_keep_awake_seconds,
     )
-    snapshot_backend = PortableSnapshotBackend(resolved_infra.integration.artifact_store)
+    effective_artifact_store = _resolve_effective_artifact_store(
+        resolved_infra.integration.artifact_store
+    )
+    snapshot_backend = PortableSnapshotBackend(effective_artifact_store)
 
     message_router = MessageRouter(resolved_infra.redis)
     egress_gate = EgressGate(router=message_router, redis=resolved_infra.redis)
@@ -298,7 +316,7 @@ def create_worker_runtime(
         registry=resolved_registry,
         keep_awake_manager=keep_awake_manager,
         snapshot_backend=snapshot_backend,
-        artifact_store=resolved_infra.integration.artifact_store,
+        artifact_store=effective_artifact_store,
         database=resolved_infra.database,
     )
     tool_executor = VoltAgentRuntimeToolExecutor(
@@ -306,7 +324,7 @@ def create_worker_runtime(
         egress_gate=egress_gate,
         pending_action_gate=pending_action_gate,
         machine_dispatcher=machine_dispatcher,
-        artifact_store=resolved_infra.integration.artifact_store,
+        artifact_store=effective_artifact_store,
         telemetry=resolved_infra.integration.telemetry,
         max_keep_awake_seconds=resolved.max_keep_awake_seconds,
     )
@@ -314,7 +332,7 @@ def create_worker_runtime(
         database=resolved_infra.database,
         registry=resolved_registry,
         tool_executor=tool_executor,
-        artifact_store=resolved_infra.integration.artifact_store,
+        artifact_store=effective_artifact_store,
         redis=resolved_infra.redis,
         telemetry=resolved_infra.integration.telemetry,
         host_asgi_app=resolved_infra.integration.host_asgi_app,
@@ -348,7 +366,7 @@ def create_worker_runtime(
         registry=resolved_registry,
         keep_awake_manager=keep_awake_manager,
         redis=resolved_infra.redis,
-        artifact_store=resolved_infra.integration.artifact_store,
+        artifact_store=effective_artifact_store,
         metrics=resolved_infra.metrics,
         requeue_reaped_threads=resolved.worker_requeue_reaped_threads,
         idle_stop_ttl_seconds=resolved.machine_idle_stop_ttl_seconds,
@@ -502,12 +520,13 @@ def create_app(
     api_token = (
         resolved.api_token.get_secret_value() if resolved.api_token is not None else None
     )
+    effective_artifact_store = _resolve_effective_artifact_store(infra.integration.artifact_store)
     deps = GatewayDependencies(
         infra.database,
         infra.redis,
         message_router=message_router,
         machine_dispatcher=machine_dispatcher,
-        artifact_store=infra.integration.artifact_store,
+        artifact_store=effective_artifact_store,
         metrics=infra.metrics,
         api_token=api_token,
         mode=resolved.mode,
