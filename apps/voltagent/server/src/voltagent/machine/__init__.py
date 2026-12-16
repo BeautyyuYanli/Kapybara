@@ -1,1 +1,71 @@
-"""MachineBackend Protocol, pluggable backend registry, and OpenSolMachineBackend."""
+"""VoltAgent Machine runtime, OpenSOL integration, transportd client, snapshots, and keep-awake."""
+
+from .backend import (
+    ControlEndpoint,
+    ExecResult,
+    FileEntry,
+    MachineBackend,
+    MachineBackendCapabilities,
+    MachineBackendProfile,
+    MachineConfigError,
+    MachineCreateSpec,
+    MachineError,
+    MachineHandle,
+    MachineInspectResult,
+    MachineLostError,
+    MachineUnavailableError,
+    OpenSolBackendKind,
+    SleepBehavior,
+    SnapshotBackend,
+    SnapshotError,
+    SnapshotMetadata,
+    TransportdError,
+    TransportDialMode,
+    project_sleep_behavior,
+)
+from .keepalive import KeepAwakeManager, KeepAwakeState
+from .opensol_backend import OpenSolMachineBackend
+from .registry import MachineBackendRegistry, create_default_registry
+from .snapshots import PortableSnapshotBackend
+from .transportd_client import (
+    FileWriteResult,
+    OarEvent,
+    OarSessionDescriptor,
+    TransportdControlClient,
+    TunnelDescriptor,
+)
+
+__all__ = [
+    "ControlEndpoint",
+    "ExecResult",
+    "FileEntry",
+    "FileWriteResult",
+    "KeepAwakeManager",
+    "KeepAwakeState",
+    "MachineBackend",
+    "MachineBackendCapabilities",
+    "MachineBackendProfile",
+    "MachineBackendRegistry",
+    "MachineConfigError",
+    "MachineCreateSpec",
+    "MachineError",
+    "MachineHandle",
+    "MachineInspectResult",
+    "MachineLostError",
+    "MachineUnavailableError",
+    "OarEvent",
+    "OarSessionDescriptor",
+    "OpenSolBackendKind",
+    "OpenSolMachineBackend",
+    "PortableSnapshotBackend",
+    "SleepBehavior",
+    "SnapshotBackend",
+    "SnapshotError",
+    "SnapshotMetadata",
+    "TransportDialMode",
+    "TransportdControlClient",
+    "TransportdError",
+    "TunnelDescriptor",
+    "create_default_registry",
+    "project_sleep_behavior",
+]
