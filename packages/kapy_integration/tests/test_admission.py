@@ -559,3 +559,114 @@ async def test_admit_aclose_closes_materialized_owned_client_only(
 
     await provider_owned.aclose()
     assert owned_clients[0].is_closed
+
+
+async def test_admit_normalizes_provider_kind_and_string_harness_preserving_originals() -> None:
+    """Kapy wire keys (provider.kind, string harness) normalize to VoltAgent keys verbatim."""
+    responses = [
+        # Case 1: Kapy canonical shape adds provider.type & harness_type, keeping originals.
+        {
+            "config_hash": "sha256:kapy-hash-1",
+            "runtime_config": {
+                "agent_id": "agt_oar",
+                "model": "claude-sonnet-4-5",
+                "harness": "oar",
+                "provider": {
+                    "id": "prov_anth",
+                    "name": "anthropic-prod",
+                    "kind": "anthropic",
+                    "base_url": "https://api.anthropic.com",
+                },
+            },
+            "ephemeral_credentials": {"provider_kind": "anthropic", "api_key": "sk-ant-1"},
+        },
+        # Case 2: Conflicting string harness does not overwrite explicit harness_type;
+        # explicit provider.type is preserved alongside provider.kind.
+        {
+            "config_hash": "sha256:kapy-hash-2",
+            "runtime_config": {
+                "agent_id": "agt_explicit_str",
+                "model": "gpt-5",
+                "harness": "pydantic_ai",
+                "harness_type": "oar",
+                "provider": {
+                    "kind": "openai_compatible",
+                    "type": "openai",
+                    "base_url": "https://example.invalid/v1",
+                },
+            },
+            "ephemeral_credentials": {"provider_kind": "openai_compatible", "api_key": "sk-2"},
+        },
+        # Case 3: Dict harness does not inject string harness_type; blank provider.type is filled.
+        {
+            "config_hash": "sha256:kapy-hash-3",
+            "runtime_config": {
+                "agent_id": "agt_dict_harness",
+                "harness": {"type": "oar", "oar_runtime": "codex"},
+                "provider": {
+                    "kind": "  google  ",
+                    "type": "   ",
+                },
+            },
+            "ephemeral_credentials": {"api_key": "sk-3"},
+        },
+        # Case 4: Blank/non-string provider.kind and blank harness do not inject invalid keys.
+        {
+            "config_hash": "sha256:kapy-hash-4",
+            "runtime_config": {
+                "agent_id": "agt_invalid_values",
+                "harness": "   ",
+                "provider": {"kind": False},
+            },
+            "ephemeral_credentials": {"api_key": "sk-4"},
+        },
+        # Case 5: Blank string provider.kind remains untouched.
+        {
+            "config_hash": "sha256:kapy-hash-5",
+            "runtime_config": {
+                "agent_id": "agt_blank_kind",
+                "provider": {"kind": "   "},
+            },
+            "ephemeral_credentials": {"api_key": "sk-5"},
+        },
+    ]
+    idx = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        payload = responses[idx]
+        idx += 1
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = KapyAdmissionProvider(_make_settings(), client=client)
+
+        res1 = await provider.admit(_sample_request(profile_id="agt_oar"))
+        assert res1.config_hash == "sha256:kapy-hash-1"
+        assert res1.runtime_config["provider"]["kind"] == "anthropic"
+        assert res1.runtime_config["provider"]["type"] == "anthropic"
+        assert res1.runtime_config["harness"] == "oar"
+        assert res1.runtime_config["harness_type"] == "oar"
+
+        res2 = await provider.admit(_sample_request(profile_id="agt_explicit_str"))
+        assert res2.config_hash == "sha256:kapy-hash-2"
+        assert res2.runtime_config["provider"]["kind"] == "openai_compatible"
+        assert res2.runtime_config["provider"]["type"] == "openai"
+        assert res2.runtime_config["harness"] == "pydantic_ai"
+        assert res2.runtime_config["harness_type"] == "oar"
+
+        res3 = await provider.admit(_sample_request(profile_id="agt_dict_harness"))
+        assert res3.config_hash == "sha256:kapy-hash-3"
+        assert res3.runtime_config["harness"] == {"type": "oar", "oar_runtime": "codex"}
+        assert "harness_type" not in res3.runtime_config
+        assert res3.runtime_config["provider"]["kind"] == "  google  "
+        assert res3.runtime_config["provider"]["type"] == "google"
+
+        res4 = await provider.admit(_sample_request(profile_id="agt_invalid_values"))
+        assert res4.config_hash == "sha256:kapy-hash-4"
+        assert "harness_type" not in res4.runtime_config
+        assert "type" not in res4.runtime_config["provider"]
+
+        res5 = await provider.admit(_sample_request(profile_id="agt_blank_kind"))
+        assert res5.config_hash == "sha256:kapy-hash-5"
+        assert "type" not in res5.runtime_config["provider"]

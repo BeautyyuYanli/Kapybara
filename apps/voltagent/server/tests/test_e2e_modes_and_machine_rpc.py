@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import os
 import subprocess
 import sys
@@ -800,28 +801,223 @@ async def test_create_worker_runtime_standalone_closes_owned_infra(tmp_path: Pat
 
     # 2. Caller-injected database/redis: stop() MUST NOT dispose caller-owned resources!
     injected_closed_events: list[str] = []
-
-    class _FakeInjectedDb:
-        async def dispose(self) -> None:
-            injected_closed_events.append("db")
-
-    class _FakeInjectedRedis:
-        async def close(self) -> None:
-            injected_closed_events.append("redis")
-
     injected_rt = create_worker_runtime(
         VoltAgentSettings(
             mode="worker",
             machine_local_root=str(tmp_path / "machines_injected"),
         ),
-        database=_FakeInjectedDb(),  # type: ignore[arg-type]
-        redis=_FakeInjectedRedis(),  # type: ignore[arg-type]
+        database=_FakeInjectedDb(injected_closed_events),  # type: ignore[arg-type]
+        redis=_FakeInjectedRedis(injected_closed_events),  # type: ignore[arg-type]
         integration=integration,
         enable_machine_rpc=False,
     )
     await injected_rt.stop()
     assert injected_rt.is_stopped
     assert injected_closed_events == []
+
+
+class _FakeInjectedDb:
+    def __init__(self, events: list[str] | None = None) -> None:
+        self._events = events
+
+    async def dispose(self) -> None:
+        if self._events is not None:
+            self._events.append("db")
+
+
+class _FakeInjectedRedis:
+    def __init__(self, events: list[str] | None = None) -> None:
+        self._events = events
+
+    async def close(self) -> None:
+        if self._events is not None:
+            self._events.append("redis")
+
+
+@pytest.mark.asyncio
+async def test_composed_artifact_store_unwraps_local_fs_and_preserves_lifecycle(
+    tmp_path: Path,
+) -> None:
+    """Composed ArtifactStore exposing local_fs_store unwraps while closing the wrapper."""
+    from voltagent.spi.protocols import TombstoneScopeType
+    from voltagent.transport.context import TunnelContext
+
+    class _ComposedArtifactStoreWrapper:
+        def __init__(self, inner: LocalFsArtifactStore | None) -> None:
+            self._inner = inner
+            self.close_calls = 0
+
+        @property
+        def local_fs_store(self) -> LocalFsArtifactStore | None:
+            return self._inner
+
+        async def issue_upload_url(
+            self, *, namespace: str, resource_group_id: str, filename: str, mime: str
+        ) -> Mapping[str, str]:
+            assert self._inner is not None
+            return await self._inner.issue_upload_url(
+                namespace=namespace,
+                resource_group_id=resource_group_id,
+                filename=filename,
+                mime=mime,
+            )
+
+        async def issue_download_url(self, *, namespace: str, artifact_uri: str) -> str:
+            assert self._inner is not None
+            return await self._inner.issue_download_url(
+                namespace=namespace, artifact_uri=artifact_uri
+            )
+
+        async def purge_scope(self, *, scope_type: TombstoneScopeType, scope_id: str) -> None:
+            if self._inner is not None:
+                await self._inner.purge_scope(scope_type=scope_type, scope_id=scope_id)
+
+        async def aclose(self) -> None:
+            self.close_calls += 1
+
+    inner_local = LocalFsArtifactStore(
+        data_dir=tmp_path / "composed_artifacts",
+        base_url="http://gw.test",
+        signing_secret="composed-test-signing-secret",
+    )
+    wrapper = _ComposedArtifactStoreWrapper(inner_local)
+    base_integration, _ = _make_e2e_integration(tmp_path)
+    composed_integration = dataclasses.replace(
+        base_integration, name="composed-local", artifact_store=wrapper
+    )
+
+    # 1. Gateway create_app unwraps local_fs_store for /v3/artifacts/blob/{token} while
+    #    keeping app.state.integration.artifact_store pointing to the original wrapper.
+    gw_app = create_app(
+        VoltAgentSettings(mode="gateway"),
+        database=_FakeInjectedDb(),  # type: ignore[arg-type]
+        redis=_FakeInjectedRedis(),  # type: ignore[arg-type]
+        integration=composed_integration,
+    )
+    assert gw_app.state.integration.artifact_store is wrapper
+
+    upload_desc = await wrapper.issue_upload_url(
+        namespace="ns_wrap",
+        resource_group_id="rg_wrap",
+        filename="snap.tar.zst",
+        mime="application/zstd",
+    )
+    transport = httpx.ASGITransport(app=gw_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://gw.test") as client:
+        put_resp = await client.put(
+            f"/v3/artifacts/blob/{upload_desc['token']}",
+            content=b"composed-blob-bytes",
+            headers={"Content-Type": "application/zstd"},
+        )
+        assert put_resp.status_code == 201, put_resp.text
+
+        dl_url = await wrapper.issue_download_url(
+            namespace="ns_wrap", artifact_uri=upload_desc["artifact_uri"]
+        )
+        dl_path = dl_url.removeprefix("http://gw.test")
+        get_resp = await client.get(dl_path)
+        assert get_resp.status_code == 200, get_resp.text
+        assert get_resp.content == b"composed-blob-bytes"
+
+    # 2. Worker create_worker_runtime unwraps local_fs_store across all Worker consumers
+    #    (machine_dispatcher, snapshot_backend, tool_executor, oar_driver) AND retains the
+    #    original wrapper on owned _RuntimeInfra so stop() calls wrapper.aclose().
+    snap_id = upload_desc["artifact_uri"].removeprefix("artifact://")
+    src_dir = tmp_path / "snap_src"
+    src_dir.mkdir()
+    (src_dir / "hello.txt").write_text("unwrapped-local-fs", encoding="utf-8")
+    dst_dir = tmp_path / "snap_dst"
+    dst_dir.mkdir()
+
+    with patch("voltagent.app.load_integration", return_value=composed_integration):
+        rt = create_worker_runtime(
+            VoltAgentSettings(
+                mode="worker",
+                machine_local_root=str(tmp_path / "machines_composed"),
+            ),
+            database=_FakeInjectedDb(),  # type: ignore[arg-type]
+            redis=_FakeInjectedRedis(),  # type: ignore[arg-type]
+            enable_machine_rpc=False,
+        )
+        # 2a. machine_dispatcher.delete_snapshot uses direct LocalFsArtifactStore.
+        del_res = await rt.machine_dispatcher.delete_snapshot(snapshot_id=snap_id)
+        assert del_res == {"snapshot_id": snap_id, "deleted": True}
+
+        # 2b. snapshot_backend creates & restores directly via local FS (base_url is unreachable).
+        snap_meta = await rt.snapshot_backend.create_snapshot(
+            source_dir=str(src_dir),
+            namespace="ns_wrap",
+            resource_group_id="rg_wrap",
+            machine_id="mc_wrap",
+        )
+        await rt.snapshot_backend.restore_snapshot(
+            snapshot_ref=snap_meta.snapshot_ref,
+            namespace="ns_wrap",
+            dest_dir=str(dst_dir),
+        )
+        assert (dst_dir / "hello.txt").read_text(encoding="utf-8") == "unwrapped-local-fs"
+
+        # 2c. tool_executor uploads & downloads artifacts via direct local FS (no HTTP to gw.test).
+        tool_ctx = TunnelContext(
+            tunnel_id="tun_wrap",
+            namespace="ns_wrap",
+            resource_group_id="rg_wrap",
+            thread_id="th_wrap",
+            machine_id="mc_wrap",
+        )
+        up_tool = await rt.tool_executor.call_tool(
+            tool_ctx,
+            "upload_artifact",
+            {"filename": "note.txt", "content": "tool-local-fs-ok"},
+        )
+        dl_tool = await rt.tool_executor.call_tool(
+            tool_ctx,
+            "download_artifact",
+            {"artifact_uri": up_tool["artifact_uri"]},
+        )
+        assert dl_tool["content"] == "tool-local-fs-ok"
+
+        # 2d. oar_driver's ArtifactsProxyApp received the unwrapped LocalFsArtifactStore.
+        assert rt.oar_driver._artifacts_app._store is inner_local
+
+        assert wrapper.close_calls == 0
+        await rt.stop()
+    assert wrapper.close_calls == 1
+
+    # 3. Non-local wrapper (local_fs_store is None, e.g. S3) stays unwrapped -> 404 on blob route.
+    s3_like_wrapper = _ComposedArtifactStoreWrapper(None)
+    s3_integration = dataclasses.replace(
+        base_integration, name="composed-s3", artifact_store=s3_like_wrapper
+    )
+    gw_s3 = create_app(
+        VoltAgentSettings(mode="gateway"),
+        database=_FakeInjectedDb(),  # type: ignore[arg-type]
+        redis=_FakeInjectedRedis(),  # type: ignore[arg-type]
+        integration=s3_integration,
+    )
+    assert gw_s3.state.integration.artifact_store is s3_like_wrapper
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=gw_s3), base_url="http://gw.test"
+    ) as client:
+        resp_404 = await client.get("/v3/artifacts/blob/any-token")
+        assert resp_404.status_code == 404
+        assert resp_404.json()["code"] == "not_found"
+
+    with patch("voltagent.app.load_integration", return_value=s3_integration):
+        s3_rt = create_worker_runtime(
+            VoltAgentSettings(
+                mode="worker",
+                machine_local_root=str(tmp_path / "machines_composed_s3"),
+            ),
+            database=_FakeInjectedDb(),  # type: ignore[arg-type]
+            redis=_FakeInjectedRedis(),  # type: ignore[arg-type]
+            enable_machine_rpc=False,
+        )
+        s3_del = await s3_rt.machine_dispatcher.delete_snapshot(snapshot_id=snap_id)
+        assert s3_del["deleted"] is False
+        assert s3_del["supported"] is False
+        await s3_rt.stop()
+    assert s3_like_wrapper.close_calls == 1
 
 
 # ---------------------------------------------------------------------------
