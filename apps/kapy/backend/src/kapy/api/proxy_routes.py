@@ -1,0 +1,587 @@
+"""Frontend VoltAgent API v3 proxy routes (``/api/*``) and ``WS /api/stream``.
+
+HTTP routes forward JSON and raw binary payloads directly to
+``VoltAgentHTTPClient`` without duplicating VoltAgent runtime schemas.
+
+Local bookmark synchronization side effects:
+- ``POST /api/channels`` strips and validates optional ``title`` (``<= 255``
+  chars) before forwarding to VoltAgent, then upserts ``kapy_channel_bookmarks``.
+- ``POST /api/threads`` ensures a bookmark exists if VoltAgent returns
+  ``channel_id`` + ``resource_group_id``, preserving any existing bookmark title.
+- ``POST /api/tombstones`` deletes local bookmarks for ``scope_id`` only when
+  ``scope_type == "resource_group"``.
+- ``PATCH /api/channels/{channel_id}`` and ``POST /api/channels/{channel_id}/archive``
+  are intentionally pure pass-throughs; bookmark renaming and deletion use
+  ``/api/bookmarks/{channel_id}``.
+
+HTTP and WebSocket routers are kept separate so HTTP Bearer auth
+(``require_web_auth``) does not block browser WebSocket handshakes, which
+authenticate via first-frame JSON (``authenticate_websocket``).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, status
+
+from kapy.config import KapySettings
+from kapy.storage import KapyRepository
+from kapy.voltagent_client import (
+    ActionDecision,
+    MachineFileOp,
+    VoltAgentHTTPClient,
+    VoltAgentRawResponse,
+    VoltAgentStreamRelay,
+)
+
+from .auth import authenticate_websocket, require_web_auth
+from .deps import get_repository, get_voltagent_client
+
+_MAX_BOOKMARK_TITLE_LENGTH = 255
+
+http_router = APIRouter(
+    prefix="/api",
+    tags=["voltagent-proxy"],
+    dependencies=[Depends(require_web_auth)],
+)
+
+ws_router = APIRouter(prefix="/api", tags=["voltagent-stream"])
+
+
+async def _parse_json_object(request: Request) -> dict[str, Any] | None:
+    raw = await request.body()
+    if not raw or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "invalid_json", "message": "Request body must be valid JSON"},
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"code": "validation_error", "message": "Request body must be a JSON object"},
+        )
+    return parsed
+
+
+async def _read_json_object(request: Request) -> dict[str, Any]:
+    """Read a JSON object request body, defaulting empty bodies to ``{}``."""
+    parsed = await _parse_json_object(request)
+    return {} if parsed is None else parsed
+
+
+async def _read_optional_json_object(request: Request) -> dict[str, Any] | None:
+    """Read an optional JSON object request body, returning ``None`` when empty."""
+    return await _parse_json_object(request)
+
+
+JsonObjectBody = Annotated[dict[str, Any], Depends(_read_json_object)]
+OptionalJsonObjectBody = Annotated[dict[str, Any] | None, Depends(_read_optional_json_object)]
+
+
+def _raw_to_fastapi_response(raw: VoltAgentRawResponse) -> Response:
+    headers: dict[str, str] = {}
+    if raw.content_type:
+        headers["Content-Type"] = raw.content_type
+    if raw.content_disposition:
+        headers["Content-Disposition"] = raw.content_disposition
+    return Response(content=raw.content, status_code=raw.status_code, headers=headers)
+
+
+def _normalize_message_kinds(raw_kinds: list[str] | None) -> list[str] | None:
+    if not raw_kinds:
+        return None
+    normalized = [part.strip() for item in raw_kinds for part in item.split(",") if part.strip()]
+    return normalized or None
+
+
+async def _sync_bookmark(
+    repo: KapyRepository,
+    result: Any,
+    *,
+    fallback_group_id: Any = None,
+    title: str | None = None,
+    allow_id_fallback: bool = False,
+) -> None:
+    """Upsert a thin sidebar bookmark when a VoltAgent response identifies a channel.
+
+    By default requires an explicit ``channel_id`` key so non-channel responses
+    (such as ``POST /v3/threads`` returning a thread's own ``id``) never persist
+    a thread ID as a bookmark. Pass ``allow_id_fallback=True`` only for channel
+    creation responses where ``id`` denotes the channel itself.
+    """
+    if not isinstance(result, Mapping):
+        return
+    channel_id = result.get("channel_id") or (result.get("id") if allow_id_fallback else None)
+    resource_group_id = result.get("resource_group_id") or fallback_group_id
+    if (
+        isinstance(channel_id, str)
+        and channel_id
+        and isinstance(resource_group_id, str)
+        and resource_group_id
+    ):
+        await repo.upsert_bookmark(
+            channel_id=channel_id,
+            resource_group_id=resource_group_id,
+            title=title if title is not None else "",
+            preserve_existing_title=title is None,
+        )
+
+
+# ------------------------------------------------------------------
+# ResourceGroups
+# ------------------------------------------------------------------
+
+
+@http_router.post("/resource-groups")
+async def create_resource_group(
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.create_resource_group(payload)
+
+
+@http_router.get("/resource-groups/{group_id}")
+async def get_resource_group(
+    group_id: str,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.get_resource_group(group_id)
+
+
+@http_router.post("/resource-groups/{group_id}/credits")
+async def update_resource_group_credits(
+    group_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.update_resource_group_credits(group_id, payload)
+
+
+@http_router.post("/resource-groups/{group_id}/retire")
+async def retire_resource_group(
+    group_id: str,
+    payload: OptionalJsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.retire_resource_group(group_id, payload)
+
+
+# ------------------------------------------------------------------
+# Channels
+# ------------------------------------------------------------------
+
+
+@http_router.post("/channels")
+async def create_channel(
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    repo: Annotated[KapyRepository, Depends(get_repository)],
+) -> Any:
+    """Create a VoltAgent Channel and record a thin bookmark in Kapy's DB.
+
+    Extracts and validates optional Kapy-only ``title`` (``<= 255`` chars)
+    before calling VoltAgent so invalid titles fail with ``422`` without
+    creating orphaned upstream channels.
+    """
+    upstream_payload = dict(payload)
+    raw_title = upstream_payload.pop("title", None)
+    if raw_title is not None:
+        if not isinstance(raw_title, str):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={"code": "validation_error", "message": "Channel title must be a string"},
+            )
+        if len(raw_title) > _MAX_BOOKMARK_TITLE_LENGTH:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "code": "validation_error",
+                    "message": (
+                        f"Channel title must be at most {_MAX_BOOKMARK_TITLE_LENGTH} characters"
+                    ),
+                },
+            )
+
+    result = await client.create_channel(upstream_payload)
+    await _sync_bookmark(
+        repo,
+        result,
+        fallback_group_id=upstream_payload.get("resource_group_id"),
+        title=raw_title,
+        allow_id_fallback=True,
+    )
+    return result
+
+
+@http_router.get("/channels/{channel_id}")
+async def get_channel(
+    channel_id: str,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.get_channel(channel_id)
+
+
+@http_router.patch("/channels/{channel_id}")
+async def patch_channel(
+    channel_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    """Pure pass-through to VoltAgent; rename bookmarks via ``PATCH /api/bookmarks/{id}``."""
+    return await client.patch_channel(channel_id, payload)
+
+
+@http_router.post("/channels/{channel_id}/members")
+async def add_channel_member(
+    channel_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.add_channel_member(channel_id, payload)
+
+
+@http_router.patch("/channels/{channel_id}/members")
+async def patch_channel_member(
+    channel_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.patch_channel_member(channel_id, payload)
+
+
+@http_router.delete("/channels/{channel_id}/members")
+async def delete_channel_member(
+    channel_id: str,
+    request: Request,
+    payload: OptionalJsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    params = list(request.query_params.multi_items()) or None
+    return await client.delete_channel_member(channel_id, payload, params=params)
+
+
+@http_router.post("/channels/{channel_id}/deliver")
+async def deliver_channel_message(
+    channel_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.deliver_channel_message(channel_id, payload)
+
+
+@http_router.get("/channels/{channel_id}/messages")
+async def list_channel_messages(
+    channel_id: str,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    after_seq: Annotated[int | None, Query()] = None,
+    limit: Annotated[int | None, Query()] = None,
+    message_kinds: Annotated[list[str] | None, Query()] = None,
+) -> Any:
+    return await client.list_channel_messages(
+        channel_id,
+        after_seq=after_seq,
+        limit=limit,
+        message_kinds=_normalize_message_kinds(message_kinds),
+    )
+
+
+@http_router.post("/channels/{channel_id}/archive")
+async def archive_channel(
+    channel_id: str,
+    payload: OptionalJsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    """Pure pass-through to VoltAgent; remove bookmarks via ``DELETE /api/bookmarks/{id}``."""
+    return await client.archive_channel(channel_id, payload)
+
+
+# ------------------------------------------------------------------
+# Threads
+# ------------------------------------------------------------------
+
+
+@http_router.post("/threads")
+async def create_thread(
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    repo: Annotated[KapyRepository, Depends(get_repository)],
+) -> Any:
+    """Create a VoltAgent Thread and ensure a sidebar bookmark exists for its Channel."""
+    result = await client.create_thread(payload)
+    await _sync_bookmark(repo, result, title=None)
+    return result
+
+
+@http_router.get("/threads/{thread_id}")
+async def get_thread(
+    thread_id: str,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.get_thread(thread_id)
+
+
+@http_router.get("/threads/{thread_id}/events")
+async def list_thread_events(
+    thread_id: str,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    after_seq: Annotated[int | None, Query()] = None,
+    limit: Annotated[int | None, Query()] = None,
+) -> Any:
+    return await client.list_thread_events(thread_id, after_seq=after_seq, limit=limit)
+
+
+@http_router.post("/threads/{thread_id}/machines")
+async def mount_thread_machine(
+    thread_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.mount_thread_machine(thread_id, payload)
+
+
+@http_router.delete("/threads/{thread_id}/machines/{machine_id}")
+async def unmount_thread_machine(
+    thread_id: str,
+    machine_id: str,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.unmount_thread_machine(thread_id, machine_id)
+
+
+@http_router.post("/threads/{thread_id}/cancel")
+async def cancel_thread(
+    thread_id: str,
+    payload: OptionalJsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.cancel_thread(thread_id, payload)
+
+
+@http_router.post("/threads/{thread_id}/withdraw")
+async def withdraw_thread_input(
+    thread_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.withdraw_thread_input(thread_id, payload)
+
+
+@http_router.post("/threads/{thread_id}/compact")
+async def compact_thread(
+    thread_id: str,
+    payload: OptionalJsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.compact_thread(thread_id, payload)
+
+
+@http_router.post("/threads/{thread_id}/rebuild-context")
+async def rebuild_thread_context(
+    thread_id: str,
+    payload: OptionalJsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.rebuild_thread_context(thread_id, payload)
+
+
+@http_router.post("/threads/{thread_id}/actions/{action_id}/{decision}")
+async def resolve_thread_action(
+    thread_id: str,
+    action_id: str,
+    decision: ActionDecision,
+    payload: OptionalJsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.resolve_thread_action(thread_id, action_id, decision, payload)
+
+
+@http_router.post("/threads/{thread_id}/archive")
+async def archive_thread(
+    thread_id: str,
+    payload: OptionalJsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.archive_thread(thread_id, payload)
+
+
+# ------------------------------------------------------------------
+# Machines & Snapshots
+# ------------------------------------------------------------------
+
+
+@http_router.post("/resource-groups/{group_id}/machines")
+async def create_machine(
+    group_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.create_machine(group_id, payload)
+
+
+@http_router.get("/resource-groups/{group_id}/machines")
+async def list_machines(
+    group_id: str,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.list_machines(group_id)
+
+
+@http_router.get("/machines/{machine_id}")
+async def get_machine(
+    machine_id: str,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.get_machine(machine_id)
+
+
+@http_router.post("/machines/{machine_id}/exec")
+async def exec_machine(
+    machine_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.exec_machine(machine_id, payload)
+
+
+@http_router.post("/machines/{machine_id}/keep-awake")
+async def keep_awake_machine(
+    machine_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.keep_awake_machine(machine_id, payload)
+
+
+# Register literal /upload and /download routes before /{op} so FastAPI matches them first.
+@http_router.post("/machines/{machine_id}/files/upload")
+async def upload_machine_file(
+    machine_id: str,
+    request: Request,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Response:
+    body = await request.body()
+    params = list(request.query_params.multi_items()) or None
+    raw = await client.upload_machine_file(
+        machine_id,
+        content=body,
+        content_type=request.headers.get("content-type"),
+        content_disposition=request.headers.get("content-disposition"),
+        params=params,
+    )
+    return _raw_to_fastapi_response(raw)
+
+
+@http_router.post("/machines/{machine_id}/files/download")
+async def download_machine_file(
+    machine_id: str,
+    request: Request,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Response:
+    body = await request.body()
+    params = list(request.query_params.multi_items()) or None
+    raw = await client.download_machine_file(
+        machine_id,
+        content=body if body else None,
+        content_type=request.headers.get("content-type"),
+        params=params,
+    )
+    return _raw_to_fastapi_response(raw)
+
+
+@http_router.post("/machines/{machine_id}/files/{op}")
+async def machine_file_op(
+    machine_id: str,
+    op: MachineFileOp,
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.machine_file_op(machine_id, op, payload)
+
+
+@http_router.post("/machines/{machine_id}/snapshots")
+async def create_machine_snapshot(
+    machine_id: str,
+    payload: OptionalJsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.create_machine_snapshot(machine_id, payload)
+
+
+@http_router.delete("/snapshots/{snapshot_id}")
+async def delete_snapshot(
+    snapshot_id: str,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.delete_snapshot(snapshot_id)
+
+
+@http_router.post("/machines/{machine_id}/retire")
+async def retire_machine(
+    machine_id: str,
+    payload: OptionalJsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.retire_machine(machine_id, payload)
+
+
+# ------------------------------------------------------------------
+# Search & Governance
+# ------------------------------------------------------------------
+
+
+@http_router.post("/messages/search")
+async def search_messages(
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.search_messages(payload)
+
+
+@http_router.post("/revocations")
+async def create_revocations(
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+) -> Any:
+    return await client.create_revocations(payload)
+
+
+@http_router.post("/tombstones")
+async def create_tombstones(
+    payload: JsonObjectBody,
+    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    repo: Annotated[KapyRepository, Depends(get_repository)],
+) -> Any:
+    """Forward a Stage-3 tombstone fence and purge local bookmarks for resource-group scopes."""
+    result = await client.create_tombstones(payload)
+    if (
+        payload.get("scope_type") == "resource_group"
+        and isinstance(payload.get("scope_id"), str)
+        and payload["scope_id"]
+    ):
+        await repo.delete_bookmarks_by_resource_group(payload["scope_id"])
+    return result
+
+
+# ------------------------------------------------------------------
+# WebSocket Stream Relay (WS /api/stream -> WS /v3/stream)
+# ------------------------------------------------------------------
+
+
+@ws_router.websocket("/stream")
+async def stream_relay(websocket: WebSocket) -> None:
+    """Authenticate frontend WS and relay frames opaquely to VoltAgent ``WS /v3/stream``."""
+    settings: KapySettings = websocket.app.state.settings
+    relay: VoltAgentStreamRelay = websocket.app.state.stream_relay
+
+    authenticated, initial_frames = await authenticate_websocket(websocket, settings)
+    if not authenticated:
+        return
+
+    await relay.relay(websocket, initial_frames=initial_frames)

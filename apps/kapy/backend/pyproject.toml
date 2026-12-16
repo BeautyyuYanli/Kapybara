@@ -4,8 +4,11 @@ version = "0.1.0"
 description = "Kapy FastAPI backend connecting to VoltAgent (API v3) strictly as an external HTTP/WS service"
 requires-python = ">=3.12"
 dependencies = [
+    "aiosqlite>=0.20",
     "alembic>=1.16",
+    "cryptography>=44.0",
     "fastapi>=0.135",
+    "greenlet>=3.1",
     "httpx>=0.28.1",
     "psycopg[binary,pool]>=3.2",
     "pydantic>=2.11",
@@ -36,6 +39,7 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.pyrefly]
 project-includes = ["src", "tests"]
