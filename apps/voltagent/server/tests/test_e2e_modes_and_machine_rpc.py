@@ -1,0 +1,1241 @@
+"""Full-stack E2E tests for Split-Mode Machine RPC and all three ``VOLTAGENT_MODE`` topologies.
+
+Covers Required Test Coverage #7 and #8:
+- Unit coverage of ``_map_domain_error``, ``MachineRpcWorker`` error/limit paths
+  (``400``/``413``/``404``/``410``/``503``), ``LocalMachineCommandDispatcher``
+  ``TransportdControlClient`` delegation + keep-awake lease key tracking across
+  ``machine_id`` mismatch, and standalone ``create_worker_runtime`` infra cleanup.
+- Split-mode Gateway (``VOLTAGENT_MODE=gateway`` + ``RedisMachineCommandDispatcher``) <->
+  Redis RPC <-> Worker (``MachineRpcWorker`` + ``LocalMachineCommandDispatcher``) E2E:
+  ``create_machine`` -> ``exec`` -> ``files/write`` + ``files/read`` + ``files/list`` +
+  ``upload``/``download`` -> ``keep-awake`` -> ``snapshots`` (create + restore into
+  second Machine + delete) -> ``retire`` -> Worker GC ``destroyed``.
+- Full ``VOLTAGENT_MODE=worker`` (rejects ``create_app``, zero inbound listening TCP
+  ports, never imports ``uvicorn``, writes atomic ``worker_health_file`` heartbeat, AND
+  executes real Machine RPC + Thread turn), ``VOLTAGENT_MODE=gateway``, and
+  ``VOLTAGENT_MODE=all`` (HTTP deliver -> in-process ``WorkerPool`` turn + direct
+  Machine ``create``/``exec`` -> graceful shutdown) smoke tests.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import subprocess
+import sys
+from collections.abc import AsyncIterator, Mapping, Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import httpx
+import pytest
+
+from voltagent.app import create_app, create_worker_runtime, run_worker
+from voltagent.config import VoltAgentSettings
+from voltagent.gateway.errors import GatewayHTTPError
+from voltagent.gateway.machine_dispatch import (
+    MachineRpcRequest,
+    RedisMachineCommandDispatcher,
+)
+from voltagent.machine.backend import (
+    ControlEndpoint,
+    ExecResult,
+    MachineBackendCapabilities,
+    MachineBackendProfile,
+    MachineConfigError,
+    MachineCreateSpec,
+    MachineHandle,
+    MachineInspectResult,
+    MachineLostError,
+    MachineUnavailableError,
+    SnapshotError,
+    TransportdError,
+    TransportDialMode,
+)
+from voltagent.machine.keepalive import KeepAwakeManager
+from voltagent.machine.opensol_backend import OpenSolMachineBackend
+from voltagent.machine.registry import MachineBackendRegistry
+from voltagent.machine.snapshots import PortableSnapshotBackend
+from voltagent.machine.transportd_client import FileEntry, FileWriteResult
+from voltagent.spi.plumbing import VoltAgentMetrics
+from voltagent.spi.protocols import (
+    AdmissionRequest,
+    AdmissionResult,
+    IntegrationAdapter,
+    ModelStreamChunk,
+)
+from voltagent.spi.standalone import LocalFsArtifactStore, OtelTelemetrySink
+from voltagent.storage import repositories
+from voltagent.storage.db import Database
+from voltagent.storage.redis import RedisClient
+from voltagent.worker.machine_rpc import (
+    LocalMachineCommandDispatcher,
+    MachineRpcWorker,
+    _map_domain_error,
+)
+from voltagent.worker.maintenance import LeaderMaintenanceRunner
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _listening_tcp_socket_inodes_for_pid(pid: int) -> set[str]:
+    """Return listening TCP socket inodes owned by ``pid`` using Linux ``/proc``."""
+    fd_dir = Path(f"/proc/{pid}/fd")
+    if not fd_dir.is_dir():
+        return set()
+    owned_inodes: set[str] = set()
+    for entry in fd_dir.iterdir():
+        try:
+            target = os.readlink(entry)
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            owned_inodes.add(target[len("socket:[") : -1])
+
+    listening: set[str] = set()
+    for proc_net in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        if not proc_net.is_file():
+            continue
+        lines = proc_net.read_text(encoding="ascii", errors="ignore").splitlines()[1:]
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10:
+                continue
+            state = parts[3]  # "0A" == TCP_LISTEN
+            inode = parts[9]
+            if state == "0A" and inode in owned_inodes:
+                listening.add(inode)
+    return listening
+
+
+class _E2EAdmission:
+    async def admit(self, request: AdmissionRequest) -> AdmissionResult:
+        _ = request
+        return AdmissionResult(
+            config_hash="cfg_e2e_v1",
+            runtime_config={"provider": {"type": "openai", "model": "gpt-4o-mini"}},
+            ephemeral_credentials={"api_key": "sk-e2e"},
+        )
+
+
+class _E2EModelGateway:
+    def stream(
+        self,
+        *,
+        provider_config: Mapping[str, Any],
+        credentials: Mapping[str, Any],
+        payload: Mapping[str, Any],
+    ) -> AsyncIterator[ModelStreamChunk]:
+        async def _gen() -> AsyncIterator[ModelStreamChunk]:
+            yield ModelStreamChunk(kind="text_delta", text="E2E ")
+            yield ModelStreamChunk(kind="text_delta", text="ALL-MODE REPLY!")
+            yield ModelStreamChunk(
+                kind="usage",
+                usage={"input_tokens": 9, "output_tokens": 6, "total_tokens": 15},
+            )
+            yield ModelStreamChunk(kind="done", finish_reason="stop")
+
+        return _gen()
+
+    async def invoke(
+        self,
+        *,
+        provider_config: Mapping[str, Any],
+        credentials: Mapping[str, Any],
+        payload: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        return {
+            "content": "E2E ALL-MODE REPLY!",
+            "tool_calls": [],
+            "usage": {"input_tokens": 9, "output_tokens": 6, "total_tokens": 15},
+            "finish_reason": "stop",
+        }
+
+
+class _NoopCallbacks:
+    async def emit(self, *, event_type: str, payload: Mapping[str, Any]) -> None:
+        return None
+
+
+def _make_e2e_integration(tmp_path: Path) -> tuple[IntegrationAdapter, VoltAgentMetrics]:
+    metrics = VoltAgentMetrics()
+    telemetry = OtelTelemetrySink(metrics=metrics)
+    adapter = IntegrationAdapter(
+        name="test-e2e",
+        admission=_E2EAdmission(),
+        model_gateway=_E2EModelGateway(),
+        artifact_store=LocalFsArtifactStore(data_dir=tmp_path / "artifacts"),
+        actor_callbacks=_NoopCallbacks(),
+        telemetry=telemetry,
+    )
+    return adapter, metrics
+
+
+# ---------------------------------------------------------------------------
+# Unit Tests (No External Services Required)
+# ---------------------------------------------------------------------------
+
+
+def test_create_app_rejects_worker_mode_and_does_not_import_uvicorn() -> None:
+    with pytest.raises(ValueError, match="VOLTAGENT_MODE='worker'"):
+        create_app(VoltAgentSettings(mode="worker"))
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, voltagent.app; assert 'uvicorn' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"uvicorn leaked into voltagent.app import: {proc.stderr}"
+
+
+def test_map_domain_error_all_http_statuses() -> None:
+    assert _map_domain_error(MachineLostError("gone")).status_code == 410
+    assert _map_domain_error(MachineUnavailableError("down")).status_code == 503
+    assert _map_domain_error(MachineConfigError("bad cfg")).status_code == 400
+    assert _map_domain_error(SnapshotError("missing", code="snapshot_not_found")).status_code == 404
+    assert _map_domain_error(SnapshotError("corrupt", code="snapshot_io")).status_code == 500
+    assert _map_domain_error(TransportdError("bad gw", status_code=502)).status_code == 502
+    assert _map_domain_error(FileNotFoundError("no file")).status_code == 404
+    assert _map_domain_error(PermissionError("denied")).status_code == 403
+    assert _map_domain_error(ValueError("bad val")).status_code == 400
+    assert _map_domain_error(RuntimeError("unexpected")).status_code == 500
+    passthrough = GatewayHTTPError(418, "teapot", "short")
+    assert _map_domain_error(passthrough) is passthrough
+
+
+@pytest.mark.asyncio
+async def test_machine_rpc_worker_error_and_limit_paths(tmp_path: Path) -> None:
+    class _FaultBackend:
+        backend_type = "fault"
+
+        def capabilities(self) -> MachineBackendCapabilities:
+            return MachineBackendCapabilities(
+                backend_type="fault",
+                sleep_behavior="ephemeral",
+                supported_dial_modes=("none",),
+                supports_keep_awake=True,
+                native_idle_ttl=False,
+            )
+
+        async def create(self, spec: MachineCreateSpec) -> MachineHandle:
+            return MachineHandle(
+                machine_id=spec.machine_id,
+                backend_type="fault",
+                namespace=spec.namespace,
+                resource_group_id=spec.resource_group_id,
+                sandbox_id="sb-1",
+            )
+
+        async def exec(self, handle: MachineHandle, command: Any, **_kw: Any) -> ExecResult:
+            if command == "lost":
+                raise MachineLostError("container vanished")
+            raise MachineUnavailableError("daemon offline")
+
+        async def inspect(self, handle: MachineHandle) -> MachineInspectResult:
+            return MachineInspectResult(
+                machine_id=handle.machine_id, backend_type="fault", state="running"
+            )
+
+        async def get_control_endpoint(
+            self, handle: MachineHandle, *, dial_mode: TransportDialMode | None = None
+        ) -> ControlEndpoint:
+            raise MachineUnavailableError("no endpoint")
+
+        async def keep_alive(
+            self, handle: MachineHandle, *, ttl_seconds: int | None = None
+        ) -> None:
+            return None
+
+        async def stop_idle(self, handle: MachineHandle) -> bool:
+            return True
+
+        async def destroy(self, handle: MachineHandle) -> None:
+            return None
+
+    profile = MachineBackendProfile(
+        profile_id="local-lim",
+        backend="local",
+        transport_dial_mode="none",
+        local_root=str(tmp_path / "machines"),
+    )
+    local_backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
+    registry = MachineBackendRegistry()
+    registry.register(local_backend)
+    registry.register(_FaultBackend())
+    ka = KeepAwakeManager()
+    dispatcher = LocalMachineCommandDispatcher(
+        registry=registry, keep_awake_manager=ka, max_binary_bytes=8
+    )
+    # MachineRpcWorker.handle_request does not touch Redis directly.
+    worker = MachineRpcWorker(redis=None, dispatcher=dispatcher)  # type: ignore[arg-type]
+
+    try:
+        # 400 unknown method
+        r_unk = await worker.handle_request(
+            MachineRpcRequest.model_construct(request_id="r1", method="bogus", payload={})  # type: ignore[arg-type]
+        )
+        assert not r_unk.ok and r_unk.error is not None and r_unk.error.status_code == 400
+
+        # 400 missing required payload field (must map to 400, NOT 500)
+        r_miss = await worker.handle_request(
+            MachineRpcRequest(request_id="r2", method="read_file", payload={"machine_id": "m1"})
+        )
+        assert not r_miss.ok and r_miss.error is not None and r_miss.error.status_code == 400
+
+        # 400 invalid base64 on upload_file
+        r_b64 = await worker.handle_request(
+            MachineRpcRequest(
+                request_id="r3",
+                method="upload_file",
+                payload={"content_b64": "!!!not-base64!!!"},
+            )
+        )
+        assert not r_b64.ok and r_b64.error is not None and r_b64.error.status_code == 400
+
+        # Create local machine to test 404 & 413
+        created = await dispatcher.create_machine(
+            resource_group_id="rg1", namespace="ns1", backend_type="local"
+        )
+        ref = created["machine_ref"]
+        mid = created["machine_id"]
+
+        r_413 = await worker.handle_request(
+            MachineRpcRequest(
+                request_id="r4",
+                method="upload_file",
+                payload={
+                    "machine_id": mid,
+                    "machine_ref": ref,
+                    "backend_type": "local",
+                    "path": "big.bin",
+                    "content_b64": base64.b64encode(b"0123456789").decode("ascii"),
+                },
+            )
+        )
+        assert not r_413.ok and r_413.error is not None and r_413.error.status_code == 413
+
+        r_404 = await worker.handle_request(
+            MachineRpcRequest(
+                request_id="r5",
+                method="read_file",
+                payload={
+                    "machine_id": mid,
+                    "machine_ref": ref,
+                    "backend_type": "local",
+                    "path": "missing.txt",
+                },
+            )
+        )
+        assert not r_404.ok and r_404.error is not None and r_404.error.status_code == 404
+
+        # 410 MachineLostError and 503 MachineUnavailableError
+        fault_created = await dispatcher.create_machine(
+            resource_group_id="rg1", namespace="ns1", backend_type="fault"
+        )
+        r_410 = await worker.handle_request(
+            MachineRpcRequest(
+                request_id="r6",
+                method="exec_machine",
+                payload={
+                    "machine_id": fault_created["machine_id"],
+                    "machine_ref": fault_created["machine_ref"],
+                    "backend_type": "fault",
+                    "cmd": "lost",
+                },
+            )
+        )
+        assert not r_410.ok and r_410.error is not None and r_410.error.status_code == 410
+
+        r_503 = await worker.handle_request(
+            MachineRpcRequest(
+                request_id="r7",
+                method="exec_machine",
+                payload={
+                    "machine_id": fault_created["machine_id"],
+                    "machine_ref": fault_created["machine_ref"],
+                    "backend_type": "fault",
+                    "cmd": "down",
+                },
+            )
+        )
+        assert not r_503.ok and r_503.error is not None and r_503.error.status_code == 503
+    finally:
+        await ka.aclose()
+        await registry.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_machine_dispatcher_transportd_delegation_and_keep_awake_lease_cleanup() -> (
+    None
+):
+    td_calls: list[tuple[str, Any]] = []
+
+    class _FakeTdClient:
+        def __init__(self, endpoint: ControlEndpoint) -> None:
+            self.endpoint = endpoint
+
+        async def __aenter__(self) -> _FakeTdClient:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def list_files(self, path: str) -> list[FileEntry]:
+            td_calls.append(("list_files", path))
+            return [
+                FileEntry(
+                    name="app.py",
+                    path="app.py",
+                    is_dir=False,
+                    size=12,
+                    mode="0644",
+                    mod_time="2026-12-17T00:00:00Z",
+                )
+            ]
+
+        async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> bytes:
+            td_calls.append(("read_file", (path, offset, limit)))
+            return b"hello-td"
+
+        async def write_file(
+            self, path: str, data: bytes, *, mkdir: bool = True
+        ) -> FileWriteResult:
+            td_calls.append(("write_file", (path, data, mkdir)))
+            return FileWriteResult(path=path, bytes_written=len(data))
+
+        async def upload_file(
+            self, path: str, data: bytes, *, mkdir: bool = True, multipart: bool = True
+        ) -> FileWriteResult:
+            td_calls.append(("upload_file", (path, data, mkdir, multipart)))
+            return FileWriteResult(path=path, bytes_written=len(data))
+
+        async def download_file(self, path: str) -> AsyncIterator[bytes]:
+            td_calls.append(("download_file", path))
+            yield b"bin-"
+            yield b"td"
+
+    class _RemoteTdBackend:
+        backend_type = "remote_td"
+
+        def capabilities(self) -> MachineBackendCapabilities:
+            return MachineBackendCapabilities(
+                backend_type="remote_td",
+                sleep_behavior="ephemeral",
+                supported_dial_modes=("local_uds",),
+                supports_keep_awake=True,
+                native_idle_ttl=False,
+            )
+
+        async def create(self, spec: MachineCreateSpec) -> MachineHandle:
+            return MachineHandle(
+                machine_id=spec.machine_id,
+                backend_type="remote_td",
+                namespace=spec.namespace,
+                resource_group_id=spec.resource_group_id,
+                sandbox_id="sb-td-1",
+            )
+
+        async def exec(
+            self, handle: MachineHandle, command: Sequence[str] | str, **_kw: Any
+        ) -> ExecResult:
+            return ExecResult(exit_code=0, stdout=b"ok", stderr=b"")
+
+        async def inspect(self, handle: MachineHandle) -> MachineInspectResult:
+            return MachineInspectResult(
+                machine_id=handle.machine_id, backend_type="remote_td", state="running"
+            )
+
+        async def get_control_endpoint(
+            self, handle: MachineHandle, *, dial_mode: TransportDialMode | None = None
+        ) -> ControlEndpoint:
+            return ControlEndpoint(
+                control_url="http://127.0.0.1:19000",
+                control_token="tok",
+                dial_mode="local_uds",
+            )
+
+        async def keep_alive(
+            self, handle: MachineHandle, *, ttl_seconds: int | None = None
+        ) -> None:
+            return None
+
+        async def stop_idle(self, handle: MachineHandle) -> bool:
+            return True
+
+        async def destroy(self, handle: MachineHandle) -> None:
+            return None
+
+    registry = MachineBackendRegistry()
+    registry.register(_RemoteTdBackend())
+    ka = KeepAwakeManager(max_keep_awake_seconds=300)
+    dispatcher = LocalMachineCommandDispatcher(registry=registry, keep_awake_manager=ka)
+
+    try:
+        # Create machine with keep_awake_seconds without caller-supplied machine_id.
+        created = await dispatcher.create_machine(
+            resource_group_id="rg_td",
+            namespace="ns_td",
+            backend_type="remote_td",
+            keep_awake_seconds=120,
+        )
+        internal_mid = created["machine_id"]
+        ref = created["machine_ref"]
+        assert ka.get_state(internal_mid) is not None
+
+        with patch("voltagent.worker.machine_rpc.TransportdControlClient", _FakeTdClient):
+            ls = await dispatcher.list_files(
+                machine_id="db_different_id", machine_ref=ref, backend_type="remote_td", path="."
+            )
+            assert ls["entries"][0]["name"] == "app.py"
+            rd = await dispatcher.read_file(
+                machine_id="db_different_id",
+                machine_ref=ref,
+                backend_type="remote_td",
+                path="app.py",
+                offset=2,
+                limit=4,
+            )
+            assert rd["content"] == "hello-td"
+            wr = await dispatcher.write_file(
+                machine_id="db_different_id",
+                machine_ref=ref,
+                backend_type="remote_td",
+                path="a.txt",
+                content="hi",
+            )
+            assert wr["bytes_written"] == 2
+            up = await dispatcher.upload_file(
+                machine_id="db_different_id",
+                machine_ref=ref,
+                backend_type="remote_td",
+                path="b.bin",
+                content=b"\x01\x02",
+            )
+            assert up["bytes_written"] == 2
+            dl = await dispatcher.download_file(
+                machine_id="db_different_id",
+                machine_ref=ref,
+                backend_type="remote_td",
+                path="b.bin",
+            )
+            assert dl["content"] == b"bin-td"
+
+        assert [name for name, _ in td_calls] == [
+            "list_files",
+            "read_file",
+            "write_file",
+            "upload_file",
+            "download_file",
+        ]
+
+        # Retiring under Gateway's different DB machine_id MUST still cancel internal_mid's lease!
+        await dispatcher.retire_machine(
+            machine_id="db_different_id", machine_ref=ref, backend_type="remote_td"
+        )
+        assert ka.get_state(internal_mid) is None
+    finally:
+        await ka.aclose()
+        await registry.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_machine_dispatcher_rejects_path_traversal_and_symlink_escape(
+    tmp_path: Path,
+) -> None:
+    profile = MachineBackendProfile(
+        profile_id="local-sec",
+        backend="local",
+        transport_dial_mode="none",
+        local_root=str(tmp_path / "machines"),
+    )
+    backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
+    registry = MachineBackendRegistry()
+    registry.register(backend)
+    ka = KeepAwakeManager()
+    dispatcher = LocalMachineCommandDispatcher(registry=registry, keep_awake_manager=ka)
+
+    handle = await backend.create(
+        MachineCreateSpec(
+            machine_id="mc_sec_1",
+            namespace="ns_sec",
+            resource_group_id="rg_sec",
+            backend_type="local",
+        )
+    )
+    try:
+        ref = handle.to_machine_ref()
+        with pytest.raises(GatewayHTTPError) as exc_info:
+            await dispatcher.read_file(
+                machine_id=handle.machine_id,
+                machine_ref=ref,
+                backend_type="local",
+                path="../../etc/passwd",
+            )
+        assert exc_info.value.status_code == 403
+
+        assert handle.local_layout is not None
+        ws_dir = Path(handle.local_layout["workspace_dir"])
+        outside = tmp_path / "secret.txt"
+        outside.write_text("top-secret", encoding="utf-8")
+        (ws_dir / "escape.link").symlink_to(outside)
+
+        with pytest.raises(GatewayHTTPError) as exc_sym:
+            await dispatcher.read_file(
+                machine_id=handle.machine_id,
+                machine_ref=ref,
+                backend_type="local",
+                path="escape.link",
+            )
+        assert exc_sym.value.status_code == 403
+    finally:
+        await backend.destroy(handle)
+        await ka.aclose()
+        await backend.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_machine_dispatcher_restore_snapshot_failure_destroys_machine(
+    tmp_path: Path,
+) -> None:
+    """Injecting restore_snapshot failure MUST compensate by destroying the created Machine."""
+    machines_root = tmp_path / "machines"
+    profile = MachineBackendProfile(
+        profile_id="local-snap-fail",
+        backend="local",
+        transport_dial_mode="none",
+        local_root=str(machines_root),
+    )
+    backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
+    registry = MachineBackendRegistry()
+    registry.register(backend)
+    ka = KeepAwakeManager()
+
+    class _FailingSnapshotBackend:
+        async def restore_snapshot(
+            self,
+            *,
+            snapshot_ref: str,
+            namespace: str,
+            dest_dir: str,
+        ) -> Any:
+            del snapshot_ref, namespace, dest_dir
+            raise SnapshotError("corrupt_snapshot_archive")
+
+    dispatcher = LocalMachineCommandDispatcher(
+        registry=registry,
+        keep_awake_manager=ka,
+        snapshot_backend=_FailingSnapshotBackend(),  # type: ignore[arg-type]
+    )
+    try:
+        with pytest.raises(GatewayHTTPError) as exc_info:
+            await dispatcher.create_machine(
+                resource_group_id="rg_snap_fail",
+                namespace="ns_snap_fail",
+                backend_type="local",
+                snapshot_ref="artifact://bad-snap",
+            )
+        assert exc_info.value.status_code == 500
+        remaining_workspaces = (
+            [p for p in machines_root.rglob("workspace") if p.is_dir()]
+            if machines_root.exists()
+            else []
+        )
+        assert remaining_workspaces == [], (
+            f"Orphaned workspace survived rollback: {remaining_workspaces}"
+        )
+    finally:
+        await ka.aclose()
+        await registry.aclose()
+
+
+@pytest.mark.asyncio
+async def test_machine_rpc_worker_semaphore_before_blpop_and_permit_release() -> None:
+    """Verify MachineRpcWorker acquires its permit BEFORE BLPOP and releases on errors."""
+    rpc1_started = asyncio.Event()
+    rpc1_release = asyncio.Event()
+    rpc2_done = asyncio.Event()
+    blpop_calls = 0
+    blpop_while_busy_events: list[int] = []
+    busy = False
+    pushed_replies: list[tuple[str, str]] = []
+
+    req1 = MachineRpcRequest(
+        request_id="req_sem_1",
+        method="exec_machine",
+        payload={
+            "machine_id": "mc_1",
+            "machine_ref": "local://x",
+            "backend_type": "local",
+            "cmd": "echo 1",
+        },
+    ).model_dump_json()
+    req2 = MachineRpcRequest(
+        request_id="req_sem_2",
+        method="exec_machine",
+        payload={
+            "machine_id": "mc_1",
+            "machine_ref": "local://x",
+            "backend_type": "local",
+            "cmd": "echo 2",
+        },
+    ).model_dump_json()
+
+    class _FakeRawRedis:
+        async def blpop(self, _keys: Any, **kwargs: Any) -> tuple[str, str] | None:
+            nonlocal blpop_calls
+            del kwargs
+            blpop_calls += 1
+            if busy:
+                blpop_while_busy_events.append(blpop_calls)
+            if blpop_calls == 1:
+                return ("voltagent:machine_rpc:requests", req1)
+            if blpop_calls == 2:
+                return None  # Timeout must release permit!
+            if blpop_calls == 3:
+                raise RuntimeError("transient redis blip")  # Error must release permit!
+            if blpop_calls == 4:
+                return ("voltagent:machine_rpc:requests", req2)
+            await asyncio.sleep(0.05)
+            return None
+
+        async def rpush(self, key: str, value: str) -> int:
+            pushed_replies.append((key, value))
+            if "req_sem_2" in key:
+                rpc2_done.set()
+            return 1
+
+        async def expire(self, _key: str, _ttl: int) -> bool:
+            return True
+
+    class _FakeRedisWrapper:
+        def __init__(self) -> None:
+            self.raw = _FakeRawRedis()
+
+    class _SlowDispatcher:
+        async def exec_machine(self, **kwargs: Any) -> dict[str, Any]:
+            nonlocal busy
+            if kwargs["cmd"] == "echo 1":
+                busy = True
+                rpc1_started.set()
+                try:
+                    await rpc1_release.wait()
+                finally:
+                    busy = False
+            return {"exit_code": 0, "stdout": str(kwargs["cmd"]), "stderr": ""}
+
+    worker = MachineRpcWorker(
+        redis=_FakeRedisWrapper(),  # type: ignore[arg-type]
+        dispatcher=_SlowDispatcher(),  # type: ignore[arg-type]
+        max_concurrency=1,
+        blpop_timeout_seconds=1,
+    )
+    worker.start()
+    try:
+        await asyncio.wait_for(rpc1_started.wait(), timeout=2.0)
+        # Give the event loop multiple turns; with max_concurrency=1, BLPOP must NOT be
+        # invoked a second time while req1 still holds the sole permit!
+        await asyncio.sleep(0.05)
+        assert blpop_calls == 1
+        assert blpop_while_busy_events == []
+
+        rpc1_release.set()
+        # Next iterations hit None timeout (call 2), RuntimeError (call 3), then req2 (call 4)!
+        await asyncio.wait_for(rpc2_done.wait(), timeout=3.0)
+        assert blpop_while_busy_events == []
+        assert any("req_sem_1" in k for k, _ in pushed_replies)
+        assert any("req_sem_2" in k for k, _ in pushed_replies)
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_create_worker_runtime_standalone_closes_owned_infra(tmp_path: Path) -> None:
+    """Standalone create_worker_runtime disposes internally created DB/Redis but not injected."""
+    integration, _ = _make_e2e_integration(tmp_path)
+
+    # 1. Standalone (no database/redis passed): stop() MUST dispose owned Database & RedisClient.
+    db_dispose_calls = 0
+    redis_close_calls = 0
+    orig_db_dispose = Database.dispose
+    orig_redis_close = RedisClient.close
+
+    async def _spy_db_dispose(self_db: Database) -> None:
+        nonlocal db_dispose_calls
+        db_dispose_calls += 1
+        await orig_db_dispose(self_db)
+
+    async def _spy_redis_close(self_r: RedisClient) -> None:
+        nonlocal redis_close_calls
+        redis_close_calls += 1
+        await orig_redis_close(self_r)
+
+    with (
+        patch.object(Database, "dispose", _spy_db_dispose),
+        patch.object(RedisClient, "close", _spy_redis_close),
+    ):
+        standalone = create_worker_runtime(
+            VoltAgentSettings(
+                mode="worker",
+                machine_local_root=str(tmp_path / "machines_standalone"),
+            ),
+            integration=integration,
+            enable_machine_rpc=False,
+        )
+        assert not standalone.is_stopped
+        await standalone.stop()
+        assert standalone.is_stopped
+    assert db_dispose_calls == 1
+    assert redis_close_calls == 1
+
+    # 2. Caller-injected database/redis: stop() MUST NOT dispose caller-owned resources!
+    injected_closed_events: list[str] = []
+
+    class _FakeInjectedDb:
+        async def dispose(self) -> None:
+            injected_closed_events.append("db")
+
+    class _FakeInjectedRedis:
+        async def close(self) -> None:
+            injected_closed_events.append("redis")
+
+    injected_rt = create_worker_runtime(
+        VoltAgentSettings(
+            mode="worker",
+            machine_local_root=str(tmp_path / "machines_injected"),
+        ),
+        database=_FakeInjectedDb(),  # type: ignore[arg-type]
+        redis=_FakeInjectedRedis(),  # type: ignore[arg-type]
+        integration=integration,
+        enable_machine_rpc=False,
+    )
+    await injected_rt.stop()
+    assert injected_rt.is_stopped
+    assert injected_closed_events == []
+
+
+# ---------------------------------------------------------------------------
+# 7. Split-Mode Gateway <-> Redis RPC <-> Worker MachineRpcWorker Full E2E
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_split_mode_gateway_redis_rpc_worker_full_machine_lifecycle(
+    pg_database: Database,
+    redis_client: RedisClient,
+    tmp_path: Path,
+) -> None:
+    integration, _ = _make_e2e_integration(tmp_path)
+    profile = MachineBackendProfile(
+        profile_id="local-split-rpc",
+        backend="local",
+        transport_dial_mode="none",
+        local_root=str(tmp_path / "machines"),
+    )
+    backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
+    registry = MachineBackendRegistry()
+    registry.register(backend)
+    keep_awake = KeepAwakeManager(max_keep_awake_seconds=3600)
+    snapshot_backend = PortableSnapshotBackend(integration.artifact_store)
+
+    local_dispatcher = LocalMachineCommandDispatcher(
+        registry=registry,
+        keep_awake_manager=keep_awake,
+        snapshot_backend=snapshot_backend,
+        artifact_store=integration.artifact_store,
+        database=pg_database,
+    )
+    rpc_worker = MachineRpcWorker(
+        redis=redis_client,
+        dispatcher=local_dispatcher,
+        max_concurrency=4,
+        blpop_timeout_seconds=0.1,
+    )
+    maintenance = LeaderMaintenanceRunner(
+        database=pg_database,
+        registry=registry,
+        keep_awake_manager=keep_awake,
+        redis=redis_client,
+        artifact_store=integration.artifact_store,
+    )
+
+    gw_settings = VoltAgentSettings(mode="gateway")
+    gw_app = create_app(
+        gw_settings,
+        database=pg_database,
+        redis=redis_client,
+        integration=integration,
+    )
+    assert gw_app.state.worker_runtime is None
+
+    rpc_worker.start()
+    try:
+        transport = httpx.ASGITransport(app=gw_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gw.local") as client:
+            r_hz = await client.get("/healthz")
+            assert r_hz.status_code == 200
+            assert r_hz.json()["mode"] == "gateway"
+
+            r_rz = await client.get("/readyz")
+            assert r_rz.status_code == 200
+
+            r_met = await client.get("/metrics")
+            assert r_met.status_code == 200
+            assert "voltagent_" in r_met.text
+
+            r_rg = await client.post("/v3/resource-groups", json={"namespace": "ns_rpc"})
+            assert r_rg.status_code == 201
+            rg_id = r_rg.json()["resource_group_id"]
+
+            r_mc = await client.post(
+                f"/v3/resource-groups/{rg_id}/machines",
+                json={"backend_type": "local"},
+            )
+            assert r_mc.status_code == 201, r_mc.text
+            machine_id = r_mc.json()["machine_id"]
+
+            r_exec = await client.post(
+                f"/v3/machines/{machine_id}/exec",
+                json={"cmd": ["sh", "-c", "printf 'hello-from-rpc'"]},
+            )
+            assert r_exec.status_code == 200, r_exec.text
+            assert r_exec.json()["exit_code"] == 0
+            assert r_exec.json()["stdout"] == "hello-from-rpc"
+
+            r_wr = await client.post(
+                f"/v3/machines/{machine_id}/files/write",
+                json={"path": "sub/hello.txt", "content": "line1\nline2\nline3\n"},
+            )
+            assert r_wr.status_code == 200, r_wr.text
+
+            r_rd = await client.post(
+                f"/v3/machines/{machine_id}/files/read",
+                json={"path": "sub/hello.txt", "offset": 6, "limit": 5},
+            )
+            assert r_rd.status_code == 200, r_rd.text
+            assert r_rd.json()["content"] == "line2"
+
+            r_ls = await client.post(
+                f"/v3/machines/{machine_id}/files/list",
+                json={"path": "sub"},
+            )
+            assert r_ls.status_code == 200, r_ls.text
+            assert any(e["name"] == "hello.txt" for e in r_ls.json()["entries"])
+
+            raw_binary = bytes([0x00, 0xFF, 0x10, 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A])
+            r_up = await client.post(
+                f"/v3/machines/{machine_id}/files/upload",
+                params={"path": "bin/payload.bin"},
+                content=raw_binary,
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            assert r_up.status_code == 200, r_up.text
+            assert r_up.json()["bytes_written"] == len(raw_binary)
+
+            r_dl = await client.post(
+                f"/v3/machines/{machine_id}/files/download",
+                json={"path": "bin/payload.bin"},
+            )
+            assert r_dl.status_code == 200, r_dl.text
+            assert r_dl.content == raw_binary
+
+            r_bad = await client.post(
+                f"/v3/machines/{machine_id}/files/read",
+                json={"path": "../../../etc/passwd"},
+            )
+            assert r_bad.status_code == 403
+
+            r_ka = await client.post(
+                f"/v3/machines/{machine_id}/keep-awake",
+                json={"duration_seconds": 120},
+            )
+            assert r_ka.status_code == 200, r_ka.text
+
+            r_snap = await client.post(
+                f"/v3/machines/{machine_id}/snapshots",
+                json={"label": "v1"},
+            )
+            assert r_snap.status_code == 201, r_snap.text
+            snap_ref: str = r_snap.json()["snapshot_ref"]
+            assert snap_ref.startswith("artifact://")
+            snap_id = snap_ref.removeprefix("artifact://")
+
+            # Restore snapshot into a second Machine and verify workspace contents match!
+            r_mc2 = await client.post(
+                f"/v3/resource-groups/{rg_id}/machines",
+                json={"backend_type": "local", "snapshot_ref": snap_ref},
+            )
+            assert r_mc2.status_code == 201, r_mc2.text
+            machine_id_2 = r_mc2.json()["machine_id"]
+            r_rd2 = await client.post(
+                f"/v3/machines/{machine_id_2}/files/read",
+                json={"path": "sub/hello.txt"},
+            )
+            assert r_rd2.status_code == 200, r_rd2.text
+            assert r_rd2.json()["content"] == "line1\nline2\nline3\n"
+            r_ret2 = await client.post(
+                f"/v3/machines/{machine_id_2}/retire",
+                json={"reason": "restore_verified"},
+            )
+            assert r_ret2.status_code == 200
+
+            r_del_snap = await client.delete(f"/v3/snapshots/{snap_id}")
+            assert r_del_snap.status_code == 200, r_del_snap.text
+            assert r_del_snap.json()["deleted"] is True
+
+            r_ret = await client.post(
+                f"/v3/machines/{machine_id}/retire",
+                json={"reason": "done"},
+            )
+            assert r_ret.status_code == 200, r_ret.text
+            assert r_ret.json()["status"] == "retired"
+
+            gc_res = await maintenance.run_machine_and_tombstone_gc_once()
+            assert machine_id in gc_res.destroyed_machine_ids
+            assert machine_id_2 in gc_res.destroyed_machine_ids
+
+            r_get = await client.get(f"/v3/machines/{machine_id}")
+            assert r_get.status_code == 200
+            assert r_get.json()["status"] == "destroyed"
+    finally:
+        await rpc_worker.stop()
+        await maintenance.stop()
+        await snapshot_backend.aclose()
+        await keep_awake.aclose()
+        await registry.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 8. Runtime Mode Smoke Tests: worker (zero TCP ports + RPC + turn) & all
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_worker_mode_zero_listening_tcp_ports_health_file_rpc_and_turn(
+    pg_database: Database,
+    redis_client: RedisClient,
+    tmp_path: Path,
+) -> None:
+    integration, _ = _make_e2e_integration(tmp_path)
+    health_file = tmp_path / "health" / "worker.heartbeat"
+    worker_settings = VoltAgentSettings(
+        mode="worker",
+        worker_id="wk-smoke-1",
+        worker_concurrency=2,
+        worker_poll_interval_seconds=0.05,
+        worker_drain_grace_seconds=0.5,
+        worker_health_file=str(health_file),
+        machine_local_root=str(tmp_path / "machines"),
+    )
+
+    before_listening = _listening_tcp_socket_inodes_for_pid(os.getpid())
+    stop_event = asyncio.Event()
+    worker_task = asyncio.create_task(
+        run_worker(
+            worker_settings,
+            stop_event=stop_event,
+            database=pg_database,
+            redis=redis_client,
+            integration=integration,
+            install_signal_handlers=False,
+        )
+    )
+    try:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while not health_file.is_file():
+            if asyncio.get_running_loop().time() >= deadline:
+                pytest.fail("Worker did not write worker_health_file within timeout")
+            await asyncio.sleep(0.05)
+
+        during_listening = _listening_tcp_socket_inodes_for_pid(os.getpid())
+        assert during_listening == before_listening
+
+        hb_text = health_file.read_text(encoding="ascii").strip()
+        assert datetime.fromisoformat(hb_text).tzinfo is not None
+
+        # Exercise REAL Machine RPC against the portless run_worker process!
+        rpc_client = RedisMachineCommandDispatcher(redis_client)
+        created = await rpc_client.create_machine(
+            resource_group_id="rg_wk_rpc",
+            namespace="ns_wk_rpc",
+            backend_type="local",
+        )
+        exec_res = await rpc_client.exec_machine(
+            machine_id=created["machine_id"],
+            machine_ref=created["machine_ref"],
+            backend_type="local",
+            cmd=["sh", "-c", "printf 'worker-rpc-ok'"],
+        )
+        assert exec_res["exit_code"] == 0
+        assert exec_res["stdout"] == "worker-rpc-ok"
+        await rpc_client.retire_machine(
+            machine_id=created["machine_id"],
+            machine_ref=created["machine_ref"],
+            backend_type="local",
+        )
+
+        # Exercise REAL Thread turn claimed & executed by run_worker's WorkerPool!
+        from voltagent.egress.router import ActorRef, DeliverInput, MessageContent, MessageRouter
+
+        router = MessageRouter(redis_client)
+        async with pg_database.session() as session:
+            rg = await repositories.create_resource_group(session, namespace="ns_wk_turn")
+            ch = await repositories.create_channel(
+                session,
+                resource_group_id=rg.resource_group_id,
+                initial_members=[("user", "user_wk", "chat_user")],
+            )
+            th = await repositories.create_thread(
+                session,
+                resource_group_id=rg.resource_group_id,
+                channel_id=ch.channel_id,
+                addressing_mode="implicit_default_recipient",
+            )
+            dlv = await router.deliver(
+                session,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="external_actor", id="user_wk"),
+                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    content=MessageContent(text="Run inside portless worker!"),
+                ),
+            )
+            await session.commit()
+        await router.publish_notifications(dlv)
+
+        reply_text: str | None = None
+        turn_deadline = asyncio.get_running_loop().time() + 5.0
+        while asyncio.get_running_loop().time() < turn_deadline:
+            async with pg_database.session() as session:
+                msgs = await repositories.list_channel_messages(session, ch.channel_id, after_seq=0)
+                for m in msgs:
+                    if m.from_id == th.thread_id:
+                        reply_text = m.body_text
+                        break
+            if reply_text is not None:
+                break
+            await asyncio.sleep(0.05)
+        assert reply_text == "E2E ALL-MODE REPLY!"
+    finally:
+        stop_event.set()
+        await asyncio.wait_for(worker_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_all_mode_end_to_end_http_deliver_in_process_worker_and_shutdown(
+    pg_database: Database,
+    redis_client: RedisClient,
+    tmp_path: Path,
+) -> None:
+    integration, metrics = _make_e2e_integration(tmp_path)
+    all_settings = VoltAgentSettings(
+        mode="all",
+        worker_id="wk-all-1",
+        worker_concurrency=2,
+        worker_poll_interval_seconds=0.05,
+        worker_drain_grace_seconds=1.0,
+        machine_local_root=str(tmp_path / "machines"),
+    )
+    app = create_app(
+        all_settings,
+        database=pg_database,
+        redis=redis_client,
+        integration=integration,
+    )
+
+    assert app.state.worker_runtime is not None
+    assert app.state.worker_runtime.machine_rpc_worker is None
+    assert app.state.metrics is metrics
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://all.local") as client:
+            assert (await client.get("/healthz")).json()["mode"] == "all"
+            assert (await client.get("/readyz")).status_code == 200
+
+            rg_id = (await client.post("/v3/resource-groups", json={"namespace": "ns_all"})).json()[
+                "resource_group_id"
+            ]
+
+            # Direct in-process Machine create + exec (no Redis RPC BLPOP loop in mode="all").
+            r_mc = await client.post(
+                f"/v3/resource-groups/{rg_id}/machines",
+                json={"backend_type": "local"},
+            )
+            assert r_mc.status_code == 201, r_mc.text
+            mc_id = r_mc.json()["machine_id"]
+            r_ex = await client.post(
+                f"/v3/machines/{mc_id}/exec",
+                json={"cmd": ["sh", "-c", "printf 'direct-all-ok'"]},
+            )
+            assert r_ex.status_code == 200, r_ex.text
+            assert r_ex.json()["stdout"] == "direct-all-ok"
+            await client.post(f"/v3/machines/{mc_id}/retire", json={"reason": "done"})
+
+            ch_id = (
+                await client.post(
+                    "/v3/channels",
+                    json={
+                        "resource_group_id": rg_id,
+                        "members": [
+                            {"actor_kind": "user", "actor_id": "user_e2e", "role": "chat_user"}
+                        ],
+                    },
+                )
+            ).json()["channel_id"]
+            th_id = (
+                await client.post(
+                    "/v3/threads",
+                    json={
+                        "resource_group_id": rg_id,
+                        "channel_id": ch_id,
+                        "addressing_mode": "implicit_default_recipient",
+                    },
+                )
+            ).json()["thread_id"]
+
+            r_deliv = await client.post(
+                f"/v3/channels/{ch_id}/deliver",
+                json={
+                    "from": "external_actor:user_e2e",
+                    "to": f"thread:{th_id}",
+                    "content": "Say hello from mode=all!",
+                },
+            )
+            assert r_deliv.status_code in (200, 201), r_deliv.text
+
+            reply_content: str | None = None
+            deadline = asyncio.get_running_loop().time() + 10.0
+            while asyncio.get_running_loop().time() < deadline:
+                r_msgs = await client.get(f"/v3/channels/{ch_id}/messages")
+                assert r_msgs.status_code == 200
+                for msg in r_msgs.json()["messages"]:
+                    if msg.get("from", {}).get("id") == th_id:
+                        reply_content = msg.get("content", {}).get("text")
+                        break
+                if reply_content is not None:
+                    break
+                await asyncio.sleep(0.05)
+
+            assert reply_content == "E2E ALL-MODE REPLY!"
+
+            r_metrics = await client.get("/metrics")
+            assert r_metrics.status_code == 200
+            assert "voltagent_worker_active_leases" in r_metrics.text
+
+    assert app.state.worker_runtime.is_stopped is True
+    async with pg_database.session() as session:
+        th = await repositories.get_thread(session, th_id)
+        assert th is not None
+        assert th.status == "idle"
+        assert th.lease_owner is None
