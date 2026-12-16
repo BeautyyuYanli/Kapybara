@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import vue from "@vitejs/plugin-vue";
 
 export default defineConfig({
@@ -11,5 +11,11 @@ export default defineConfig({
         ws: true,
       },
     },
+  },
+  test: {
+    environment: "happy-dom",
+    include: ["src/__tests__/**/*.spec.ts"],
+    restoreMocks: true,
+    clearMocks: true,
   },
 });
