@@ -251,7 +251,7 @@ def _resolve_provider_config(runtime_config: Mapping[str, Any]) -> dict[str, Any
     raw = runtime_config.get("provider")
     cfg = dict(raw) if isinstance(raw, Mapping) else {}
     if "type" not in cfg and "provider" not in cfg:
-        cfg["type"] = str(runtime_config.get("provider_type") or "openai")
+        cfg["type"] = str(cfg.get("kind") or runtime_config.get("provider_type") or "openai")
     if "model" not in cfg and runtime_config.get("model"):
         cfg["model"] = str(runtime_config["model"])
     return cfg
@@ -390,25 +390,36 @@ def _build_provider_payload(
                     if txt:
                         g_parts.append({"text": txt})
                 elif kind == "tool-call":
+                    fc_body: dict[str, Any] = {
+                        "name": str(part["tool_name"]),
+                        "args": dict(part.get("args") or {}),
+                    }
+                    if part.get("tool_call_id"):
+                        fc_body["id"] = str(part["tool_call_id"])
+                    # Gemini 3 models require `thoughtSignature` on replayed model
+                    # functionCall parts; fall back to Gemini's documented bypass
+                    # sentinel for migrated or synthesized calls lacking a signature.
+                    thought_sig = (
+                        str(part["thought_signature"])
+                        if part.get("thought_signature")
+                        else "skip_thought_signature_validator"
+                    )
                     g_parts.append(
                         {
-                            "functionCall": {
-                                "name": str(part["tool_name"]),
-                                "args": dict(part.get("args") or {}),
-                            }
+                            "functionCall": fc_body,
+                            "thoughtSignature": thought_sig,
                         }
                     )
                 elif kind == "tool-return":
                     val = part.get("content")
                     resp_obj = dict(val) if isinstance(val, Mapping) else {"result": val}
-                    g_parts.append(
-                        {
-                            "functionResponse": {
-                                "name": str(part.get("tool_name") or "tool"),
-                                "response": resp_obj,
-                            }
-                        }
-                    )
+                    fr_body: dict[str, Any] = {
+                        "name": str(part.get("tool_name") or "tool"),
+                        "response": resp_obj,
+                    }
+                    if part.get("tool_call_id"):
+                        fr_body["id"] = str(part["tool_call_id"])
+                    g_parts.append({"functionResponse": fr_body})
             if g_parts:
                 contents.append({"role": g_role, "parts": g_parts})
         payload = {"contents": contents}
@@ -1828,8 +1839,16 @@ class ThreadLoopRunner:
             tc_name = str(tc.get("name") or "")
             tc_args = _parse_tool_arguments(tc.get("arguments"))
             tc["_parsed_args"] = tc_args
+            thought_sig = (
+                str(tc["thought_signature"]) if tc.get("thought_signature") else None
+            )
             asst_parts.append(
-                make_tool_call_part(tool_call_id=tc_id, tool_name=tc_name, args=tc_args)
+                make_tool_call_part(
+                    tool_call_id=tc_id,
+                    tool_name=tc_name,
+                    args=tc_args,
+                    thought_signature=thought_sig,
+                )
             )
         if asst_parts:
             snapshot.messages.append({"role": "assistant", "parts": asst_parts})
@@ -2262,7 +2281,13 @@ class ThreadLoopRunner:
                                 else len(tool_slots)
                             )
                             slot = tool_slots.setdefault(
-                                slot_idx, {"id": None, "name": None, "arg_chunks": []}
+                                slot_idx,
+                                {
+                                    "id": None,
+                                    "name": None,
+                                    "arg_chunks": [],
+                                    "thought_signature": None,
+                                },
                             )
                             if chunk.tool_call_id:
                                 slot["id"] = chunk.tool_call_id
@@ -2270,6 +2295,8 @@ class ThreadLoopRunner:
                                 slot["name"] = chunk.tool_name
                             if chunk.arguments_delta:
                                 slot["arg_chunks"].append(chunk.arguments_delta)
+                            if chunk.thought_signature:
+                                slot["thought_signature"] = chunk.thought_signature
                         elif chunk.kind == "usage" and chunk.usage:
                             for k in ("input_tokens", "output_tokens", "total_tokens"):
                                 out.usage[k] = int(chunk.usage.get(k) or out.usage[k])
@@ -2291,13 +2318,14 @@ class ThreadLoopRunner:
                 out.thinking = "".join(thinking_parts)
                 for idx in sorted(tool_slots):
                     slot = tool_slots[idx]
-                    out.tool_calls.append(
-                        {
-                            "id": slot["id"] or new_id(f"tc{idx}"),
-                            "name": slot["name"] or "",
-                            "arguments": "".join(slot["arg_chunks"]),
-                        }
-                    )
+                    tc_entry: dict[str, Any] = {
+                        "id": slot["id"] or new_id(f"tc{idx}"),
+                        "name": slot["name"] or "",
+                        "arguments": "".join(slot["arg_chunks"]),
+                    }
+                    if slot["thought_signature"]:
+                        tc_entry["thought_signature"] = slot["thought_signature"]
+                    out.tool_calls.append(tc_entry)
                 return out
 
             # Fallback: non-streaming ModelGateway.invoke(...)

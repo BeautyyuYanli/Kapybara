@@ -410,7 +410,10 @@ async def test_direct_model_gateway_invoke_stream_and_error_paths() -> None:
                                     "parts": [
                                         {"thought": True, "text": "private-thought"},
                                         {"text": "hello gemini"},
-                                        {"functionCall": {"name": "calc", "args": {"x": 1}}},
+                                        {
+                                            "functionCall": {"name": "calc", "args": {"x": 1}},
+                                            "thoughtSignature": "gem-sig-1",
+                                        },
                                     ]
                                 },
                                 "finishReason": "STOP",
@@ -423,14 +426,35 @@ async def test_direct_model_gateway_invoke_stream_and_error_paths() -> None:
                         },
                     },
                 )
-            gem_event = {
+            gem_event_1 = {
                 "candidates": [
                     {
                         "content": {
                             "parts": [
                                 {"thought": True, "text": "think"},
                                 {"text": "gem"},
-                                {"functionCall": {"name": "calc", "args": {"x": 1}}},
+                                {
+                                    "functionCall": {"name": "calc", "args": {"x": 1}},
+                                    "thoughtSignature": "gem-sig-1",
+                                },
+                            ]
+                        },
+                    }
+                ],
+            }
+            gem_event_2 = {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "functionCall": {
+                                        "id": "fc_2",
+                                        "name": "ping",
+                                        "args": {"y": 2},
+                                    },
+                                    "thoughtSignature": "gem-sig-2",
+                                }
                             ]
                         },
                         "finishReason": "STOP",
@@ -442,7 +466,7 @@ async def test_direct_model_gateway_invoke_stream_and_error_paths() -> None:
                     "totalTokenCount": 10,
                 },
             }
-            sse = f"data: {json.dumps(gem_event)}\n\n"
+            sse = f"data: {json.dumps(gem_event_1)}\n\ndata: {json.dumps(gem_event_2)}\n\n"
             return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
 
         raise AssertionError(f"Unexpected URL: {url}")
@@ -529,7 +553,14 @@ async def test_direct_model_gateway_invoke_stream_and_error_paths() -> None:
         )
         assert gem_res["content"] == "hello gemini"
         assert "private-thought" not in gem_res["content"]
-        assert gem_res["tool_calls"] == [{"id": "call_2", "name": "calc", "arguments": {"x": 1}}]
+        assert gem_res["tool_calls"] == [
+            {
+                "id": "call_2",
+                "name": "calc",
+                "arguments": {"x": 1},
+                "thought_signature": "gem-sig-1",
+            }
+        ]
         assert gem_res["usage"] == {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
         assert gem_res["finish_reason"] == "STOP"
 
@@ -545,14 +576,18 @@ async def test_direct_model_gateway_invoke_stream_and_error_paths() -> None:
             "thinking_delta",
             "text_delta",
             "tool_call_delta",
+            "tool_call_delta",
             "usage",
             "done",
         ]
         assert gem_chunks[0].text == "think"
         assert gem_chunks[1].text == "gem"
         assert gem_chunks[2].tool_name == "calc" and gem_chunks[2].arguments_delta == '{"x":1}'
-        assert gem_chunks[3].usage == {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
-        assert gem_chunks[4].finish_reason == "STOP"
+        assert gem_chunks[2].tool_call_index == 0 and gem_chunks[2].thought_signature == "gem-sig-1"
+        assert gem_chunks[3].tool_call_id == "fc_2" and gem_chunks[3].tool_name == "ping"
+        assert gem_chunks[3].tool_call_index == 1 and gem_chunks[3].thought_signature == "gem-sig-2"
+        assert gem_chunks[4].usage == {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
+        assert gem_chunks[5].finish_reason == "STOP"
 
         # Error paths: missing credentials, unsupported provider, HTTP 500 propagation
         with pytest.raises(ValueError, match="Missing ephemeral api_key"):

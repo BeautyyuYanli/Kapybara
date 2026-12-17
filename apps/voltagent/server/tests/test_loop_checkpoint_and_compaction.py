@@ -140,7 +140,7 @@ def test_build_provider_payload_anthropic_and_gemini_wire_formats() -> None:
 
     gem = _build_provider_payload(
         provider_family="gemini",
-        provider_config={"type": "gemini", "model": "gemini-2.5-pro"},
+        provider_config={"type": "gemini", "model": "gemini-3.5-flash"},
         system_prompt="Gemini system",
         messages=messages,
         tool_definitions=tool_defs,
@@ -150,9 +150,36 @@ def test_build_provider_payload_anthropic_and_gemini_wire_formats() -> None:
     assert gem["contents"][1]["role"] == "model"
     assert gem["contents"][1]["parts"][0] == {"text": "Running tool now."}
     assert gem["contents"][1]["parts"][1]["functionCall"]["name"] == "reply_to"
+    assert gem["contents"][1]["parts"][1]["functionCall"]["id"] == "tc_1"
+    assert gem["contents"][1]["parts"][1]["thoughtSignature"] == "skip_thought_signature_validator"
     assert gem["contents"][2]["parts"][0]["functionResponse"]["name"] == "reply_to"
+    assert gem["contents"][2]["parts"][0]["functionResponse"]["id"] == "tc_1"
     assert gem["contents"][2]["parts"][0]["functionResponse"]["response"] == {"ok": True}
     assert gem["tools"][0]["functionDeclarations"][0]["name"] == "reply_to"
+    assert "parametersJsonSchema" in gem["tools"][0]["functionDeclarations"][0]
+
+    signed_messages = [
+        make_text_message("user", "Run signed tool"),
+        {
+            "role": "assistant",
+            "parts": [
+                make_tool_call_part(
+                    tool_call_id="tc_signed",
+                    tool_name="reply_to",
+                    args={"to": "channel:ch_1"},
+                    thought_signature="sig_abc123",
+                ),
+            ],
+        },
+    ]
+    gem_signed = _build_provider_payload(
+        provider_family="gemini",
+        provider_config={"kind": "gemini", "model": "gemini-3.5-flash"},
+        system_prompt="",
+        messages=signed_messages,
+        tool_definitions=tool_defs,
+    )
+    assert gem_signed["contents"][1]["parts"][0]["thoughtSignature"] == "sig_abc123"
 
 
 def test_is_message_visible_to_thread_outbound_mirror_and_roles() -> None:
@@ -518,7 +545,7 @@ def test_tool_policy_resolution_and_provider_schemas() -> None:
     assert openai_tools[0]["type"] == "function"
     assert "input_schema" in anthropic_tools[0]
     assert "functionDeclarations" in gemini_tools[0]
-    assert "parameters" in gemini_tools[0]["functionDeclarations"][0]
+    assert "parametersJsonSchema" in gemini_tools[0]["functionDeclarations"][0]
 
 
 # ---------------------------------------------------------------------------

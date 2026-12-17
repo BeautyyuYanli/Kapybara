@@ -117,8 +117,10 @@ class ModelStreamChunk:
     - ``"thinking_delta"``: ``text`` carries the incremental reasoning/thinking delta.
     - ``"tool_call_delta"``: ``tool_call_index`` identifies the tool slot;
       ``tool_call_id`` and ``tool_name`` are populated on call start (or when
-      supplied by the provider), and ``arguments_delta`` carries incremental
-      JSON argument fragments.
+      supplied by the provider), ``arguments_delta`` carries incremental JSON
+      argument fragments, and ``thought_signature`` carries optional
+      provider-opaque reasoning signatures (e.g. Gemini 3 ``thoughtSignature``)
+      that must be echoed back with the ``functionCall`` on subsequent steps.
     - ``"usage"``: ``usage`` carries normalized ``{"input_tokens", "output_tokens",
       "total_tokens"}`` counts.
     - ``"done"``: terminal sentinel carrying optional ``finish_reason``.
@@ -131,6 +133,7 @@ class ModelStreamChunk:
     tool_name: str | None = None
     arguments_delta: str | None = None
     tool_call_index: int | None = None
+    thought_signature: str | None = None
     usage: Mapping[str, Any] | None = None
     finish_reason: str | None = None
     raw: Mapping[str, Any] | None = None

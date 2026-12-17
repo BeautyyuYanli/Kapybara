@@ -519,13 +519,17 @@ def build_provider_tools(
             for t in tool_definitions
         ]
     if family == "google":
+        # Use Gemini v1beta `parametersJsonSchema` rather than `parameters`
+        # because `parameters` only accepts Gemini's restricted OpenAPI subset
+        # and rejects standard JSON Schema keywords (`oneOf`, `exclusiveMinimum`,
+        # `additionalProperties`) used by tools such as `machine_exec`.
         return [
             {
                 "functionDeclarations": [
                     {
                         "name": str(t["name"]),
                         "description": str(t.get("description") or ""),
-                        "parameters": dict(
+                        "parametersJsonSchema": dict(
                             t.get("inputSchema") or {"type": "object", "properties": {}}
                         ),
                     }

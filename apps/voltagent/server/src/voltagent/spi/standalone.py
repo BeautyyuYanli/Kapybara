@@ -934,13 +934,14 @@ class DirectModelGateway(StreamingModelGateway):
                 text_parts.append(str(part["text"]))
             elif "functionCall" in part:
                 fc = part["functionCall"] or {}
-                tool_calls.append(
-                    {
-                        "id": fc.get("id") or f"call_{idx}",
-                        "name": fc.get("name"),
-                        "arguments": fc.get("args") or {},
-                    }
-                )
+                call_entry: dict[str, Any] = {
+                    "id": fc.get("id") or f"call_{idx}",
+                    "name": fc.get("name"),
+                    "arguments": fc.get("args") or {},
+                }
+                if part.get("thoughtSignature"):
+                    call_entry["thought_signature"] = str(part["thoughtSignature"])
+                tool_calls.append(call_entry)
         return {
             "content": "".join(text_parts),
             "tool_calls": tool_calls,
@@ -959,6 +960,9 @@ class DirectModelGateway(StreamingModelGateway):
             provider_config, api_key, payload, stream=True
         )
         finish_reason: str | None = None
+        # Track tool call slots monotonically across SSE frames so multiple
+        # functionCall parts emitted in separate chunks do not collide on slot 0.
+        tool_call_counter = 0
         async with self._http.get().stream("POST", url, headers=headers, json=body) as resp:
             resp.raise_for_status()
             async for _, data in _iter_sse_json_events(resp.aiter_lines()):
@@ -968,7 +972,7 @@ class DirectModelGateway(StreamingModelGateway):
                     if candidate.get("finishReason"):
                         finish_reason = str(candidate["finishReason"])
                     parts = (candidate.get("content") or {}).get("parts") or []
-                    for idx, part in enumerate(parts):
+                    for part in parts:
                         if part.get("thought") and part.get("text"):
                             yield ModelStreamChunk(
                                 kind="thinking_delta", text=str(part["text"]), raw=data
@@ -979,14 +983,22 @@ class DirectModelGateway(StreamingModelGateway):
                             )
                         elif "functionCall" in part:
                             fc = part["functionCall"] or {}
+                            slot_idx = tool_call_counter
+                            tool_call_counter += 1
+                            thought_sig = (
+                                str(part["thoughtSignature"])
+                                if part.get("thoughtSignature")
+                                else None
+                            )
                             yield ModelStreamChunk(
                                 kind="tool_call_delta",
-                                tool_call_id=fc.get("id") or f"call_{idx}",
+                                tool_call_id=fc.get("id") or f"call_{slot_idx}",
                                 tool_name=fc.get("name"),
                                 arguments_delta=json.dumps(
                                     fc.get("args") or {}, sort_keys=True, separators=(",", ":")
                                 ),
-                                tool_call_index=idx,
+                                tool_call_index=slot_idx,
+                                thought_signature=thought_sig,
                                 raw=data,
                             )
                 if data.get("usageMetadata"):

@@ -87,7 +87,7 @@ def resolve_provider_family(runtime_config: Mapping[str, Any] | None) -> str | N
         return None
     provider = runtime_config.get("provider")
     if isinstance(provider, Mapping):
-        raw = provider.get("type") or provider.get("provider")
+        raw = provider.get("type") or provider.get("kind") or provider.get("provider")
         if isinstance(raw, str) and raw.strip():
             return normalize_provider_family(raw)
     elif isinstance(provider, str) and provider.strip():
@@ -170,14 +170,23 @@ def make_tool_call_part(
     tool_call_id: str,
     tool_name: str,
     args: Mapping[str, Any],
+    thought_signature: str | None = None,
 ) -> dict[str, Any]:
-    """Create a canonical ``tool-call`` part."""
-    return {
+    """Create a canonical ``tool-call`` part.
+
+    When ``thought_signature`` is provided (e.g. Gemini 3 ``thoughtSignature``),
+    it is preserved on the part for same-provider continuation and automatically
+    stripped by ``sanitize_history_for_provider_switch`` on cross-provider switches.
+    """
+    part: dict[str, Any] = {
         "part_kind": "tool-call",
         "tool_call_id": tool_call_id,
         "tool_name": tool_name,
         "args": copy.deepcopy(dict(args)),
     }
+    if thought_signature:
+        part["thought_signature"] = thought_signature
+    return part
 
 
 def make_tool_return_part(
