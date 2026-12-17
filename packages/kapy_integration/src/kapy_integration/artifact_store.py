@@ -1,4 +1,4 @@
-"""``ArtifactStore`` SPI implementation composing VoltAgent's local FS or S3 backends."""
+"""``ArtifactStore`` SPI implementation composing Kaly's local FS or S3 backends."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 import httpx
 
-from voltagent.spi import (
+from kaly.spi import (
     ArtifactStore,
     LocalFsArtifactStore,
     S3ArtifactStore,

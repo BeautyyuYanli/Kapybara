@@ -24,7 +24,7 @@ from websockets.http11 import Response as WSResponse
 
 from kapy.api.auth import authenticate_websocket
 from kapy.config import KapySettings
-from kapy.voltagent_client import build_voltagent_ws_url
+from kapy.kaly_client import build_kaly_ws_url
 
 from .conftest import build_test_app
 
@@ -76,15 +76,15 @@ class _LocalWSServer:
         self._thread.join(timeout=5.0)
 
 
-def test_build_voltagent_ws_url_never_includes_query_params() -> None:
+def test_build_kaly_ws_url_never_includes_query_params() -> None:
     """Verify HTTP/HTTPS -> WS/WSS conversion and strict stripping of query strings (LD-1)."""
-    assert build_voltagent_ws_url("http://127.0.0.1:8000") == "ws://127.0.0.1:8000/v3/stream"
+    assert build_kaly_ws_url("http://127.0.0.1:8000") == "ws://127.0.0.1:8000/v3/stream"
     assert (
-        build_voltagent_ws_url("https://va.example.com/prefix/?token=leak")
+        build_kaly_ws_url("https://va.example.com/prefix/?token=leak")
         == "wss://va.example.com/prefix/v3/stream"
     )
     with pytest.raises(ValueError):
-        build_voltagent_ws_url("ftp://example.com")
+        build_kaly_ws_url("ftp://example.com")
 
 
 def test_ws_stream_with_web_token_auth_and_header_only_upstream_token(tmp_path: Path) -> None:
@@ -124,8 +124,8 @@ def test_ws_stream_with_web_token_auth_and_header_only_upstream_token(tmp_path: 
     with _LocalWSServer(upstream_handler) as srv:
         app = build_test_app(
             tmp_path / "ws_auth.sqlite3",
-            voltagent_base_url=f"http://127.0.0.1:{srv.port}",
-            voltagent_api_token="va-upstream-secret",
+            kaly_base_url=f"http://127.0.0.1:{srv.port}",
+            kaly_api_token="va-upstream-secret",
             web_token="frontend-secret",
         )
         with TestClient(app) as client:
@@ -197,7 +197,7 @@ def test_ws_stream_without_web_token_and_binary_frame_handling(tmp_path: Path) -
     with _LocalWSServer(upstream_handler) as srv:
         app = build_test_app(
             tmp_path / "ws_noauth.sqlite3",
-            voltagent_base_url=f"http://127.0.0.1:{srv.port}",
+            kaly_base_url=f"http://127.0.0.1:{srv.port}",
             web_token=None,
         )
         with TestClient(app) as client:
@@ -250,10 +250,10 @@ def test_ws_stream_without_web_token_and_binary_frame_handling(tmp_path: Path) -
         (4099, 1011),
     ],
 )
-def test_ws_stream_forwards_standard_voltagent_close_codes(
+def test_ws_stream_forwards_standard_kaly_close_codes(
     tmp_path: Path, upstream_code: int, expected_client_code: int
 ) -> None:
-    """Forward standard VoltAgent close codes verbatim and map non-standard codes to 1011."""
+    """Forward standard Kaly close codes verbatim and map non-standard codes to 1011."""
 
     async def closing_handler(ws: ServerConnection) -> None:
         with suppress(Exception):
@@ -263,7 +263,7 @@ def test_ws_stream_forwards_standard_voltagent_close_codes(
     with _LocalWSServer(closing_handler) as srv:
         app = build_test_app(
             tmp_path / f"ws_close_{upstream_code}.sqlite3",
-            voltagent_base_url=f"http://127.0.0.1:{srv.port}",
+            kaly_base_url=f"http://127.0.0.1:{srv.port}",
             web_token=None,
         )
         with TestClient(app) as client, client.websocket_connect("/api/stream") as ws:
@@ -290,8 +290,8 @@ def test_ws_stream_upstream_http_401_handshake_rejection_closes_1011(tmp_path: P
     with _LocalWSServer(unused_handler, process_request=reject_upgrade) as srv:
         app = build_test_app(
             tmp_path / "ws_401_handshake.sqlite3",
-            voltagent_base_url=f"http://127.0.0.1:{srv.port}",
-            voltagent_api_token="bad-upstream-token",
+            kaly_base_url=f"http://127.0.0.1:{srv.port}",
+            kaly_api_token="bad-upstream-token",
             web_token=None,
         )
         with TestClient(app) as client, client.websocket_connect("/api/stream") as ws:
@@ -305,14 +305,14 @@ def test_ws_stream_upstream_http_401_handshake_rejection_closes_1011(tmp_path: P
 
 
 def test_ws_stream_reports_upstream_unavailable_and_closes_1011(tmp_path: Path) -> None:
-    """When VoltAgent WS is unreachable, client receives upstream_unavailable error and 1011."""
+    """When Kaly WS is unreachable, client receives upstream_unavailable error and 1011."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         unused_port = sock.getsockname()[1]
 
     app = build_test_app(
         tmp_path / "ws_unavail.sqlite3",
-        voltagent_base_url=f"http://127.0.0.1:{unused_port}",
+        kaly_base_url=f"http://127.0.0.1:{unused_port}",
         web_token=None,
     )
     with TestClient(app) as client, client.websocket_connect("/api/stream") as ws:

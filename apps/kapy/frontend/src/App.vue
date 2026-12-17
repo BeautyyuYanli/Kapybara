@@ -61,7 +61,7 @@ function openTokenModal(): void {
       <div class="app-header-left">
         <div class="app-brand">
           <span>Kapy</span>
-          <span class="app-brand-tag">VoltAgent v3</span>
+          <span class="app-brand-tag">Kaly v3</span>
         </div>
         <nav class="app-nav" aria-label="Main navigation">
           <RouterLink to="/channels">Channels</RouterLink>

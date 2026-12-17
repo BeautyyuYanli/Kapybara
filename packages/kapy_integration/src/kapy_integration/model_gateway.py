@@ -1,9 +1,9 @@
 """``ModelGateway`` / ``StreamingModelGateway`` SPI implementation for Kapy.
 
 Normalizes Kapy's ``WakeAdmissionResponse`` provider/credential shape (``kind`` /
-``provider_kind``, ``base_url``, ``extra_headers``) into VoltAgent's
+``provider_kind``, ``base_url``, ``extra_headers``) into Kaly's
 ``DirectModelGateway`` contract. LLM inference calls go directly from
-``voltagent-worker`` to the upstream provider without routing through Kapy's
+``kaly-worker`` to the upstream provider without routing through Kapy's
 backend.
 
 Pool & header scope:
@@ -24,7 +24,7 @@ from typing import Any, cast
 
 import httpx
 
-from voltagent.spi import (
+from kaly.spi import (
     DirectModelGateway,
     ManagedAsyncClient,
     ModelStreamChunk,

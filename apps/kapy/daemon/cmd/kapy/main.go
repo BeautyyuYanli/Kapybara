@@ -1,9 +1,9 @@
 // Command kapy is Kapy's Machine-side executable.
 //
-// It embeds the host-agnostic VoltAgent Machine runtime library
-// (github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine) under the
+// It embeds the host-agnostic Kaly Machine runtime library
+// (github.com/BeautyyuYanli/Kapybara/packages/kaly-machine) under the
 // `kapy daemon` subcommand so sandbox containers and Machine runtimes ship and
-// execute a single Kapy binary rather than a VoltAgent-branded daemon.
+// execute a single Kapy binary rather than a Kaly-branded daemon.
 package main
 
 import (
@@ -18,7 +18,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	machine "github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine"
+	machine "github.com/BeautyyuYanli/Kapybara/packages/kaly-machine"
 )
 
 // version is stamped at build time via -ldflags "-X main.version=<semver>".
@@ -106,7 +106,7 @@ func printRootUsage(w io.Writer) {
   kapy <command> [flags]
 
 Commands:
-  daemon    Run the Kapy Machine daemon (embeds packages/voltagent-machine)
+  daemon    Run the Kapy Machine daemon (embeds packages/kaly-machine)
   version   Print the kapy binary version
   help      Show this help message
 

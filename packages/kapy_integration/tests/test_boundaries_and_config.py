@@ -15,18 +15,7 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 import kapy_integration
-from kapy_integration import (
-    KapyActorCallbackSink,
-    KapyAdmissionProvider,
-    KapyArtifactStore,
-    KapyIntegrationAdapter,
-    KapyIntegrationSettings,
-    KapyModelGateway,
-    KapyTelemetrySink,
-    build_adapter,
-)
-from kapy_integration.adapter import build_adapter as adapter_build_adapter
-from voltagent.spi import (
+from kaly.spi import (
     ActorCallbackSink,
     AdmissionProvider,
     AdmissionRequest,
@@ -38,6 +27,17 @@ from voltagent.spi import (
     load_integration,
     register_host_asgi,
 )
+from kapy_integration import (
+    KapyActorCallbackSink,
+    KapyAdmissionProvider,
+    KapyArtifactStore,
+    KapyIntegrationAdapter,
+    KapyIntegrationSettings,
+    KapyModelGateway,
+    KapyTelemetrySink,
+    build_adapter,
+)
+from kapy_integration.adapter import build_adapter as adapter_build_adapter
 
 from .conftest import spy_owned_async_clients
 
@@ -89,7 +89,7 @@ def _extract_absolute_imports(source_path: Path) -> list[str]:
 
 
 def test_ast_import_boundary_strictly_enforced() -> None:
-    """Every module in src/ must import only stdlib, declared deps, and voltagent.spi.*."""
+    """Every module in src/ must import only stdlib, declared deps, and kaly.spi.*."""
     py_files = sorted(SRC_DIR.rglob("*.py"))
     discovered_names = {path.name for path in py_files}
     assert EXPECTED_SOURCE_MODULES <= discovered_names
@@ -103,10 +103,10 @@ def test_ast_import_boundary_strictly_enforced() -> None:
             if root in FORBIDDEN_ROOTS:
                 violations.append(f"{path.name}: forbidden module '{mod}'")
                 continue
-            if root == "voltagent":
-                if mod != "voltagent.spi" and not mod.startswith("voltagent.spi."):
+            if root == "kaly":
+                if mod != "kaly.spi" and not mod.startswith("kaly.spi."):
                     violations.append(
-                        f"{path.name}: non-SPI voltagent import '{mod}' is forbidden"
+                        f"{path.name}: non-SPI kaly import '{mod}' is forbidden"
                     )
                 continue
             if root == "kapy_integration":
@@ -136,9 +136,9 @@ def test_runtime_import_never_loads_kapy_modules() -> None:
 
 
 def test_pyproject_entry_point_and_dependencies() -> None:
-    """Verify voltagent.integrations entry point and absence of forbidden dependencies."""
+    """Verify kaly.integrations entry point and absence of forbidden dependencies."""
     data = tomllib.loads((PACKAGE_DIR / "pyproject.toml").read_text(encoding="utf-8"))
-    ep = data["project"]["entry-points"]["voltagent.integrations"]
+    ep = data["project"]["entry-points"]["kaly.integrations"]
     assert ep["kapy"] == "kapy_integration.adapter:build_adapter"
 
     deps = [dep.lower() for dep in data["project"]["dependencies"]]
@@ -166,7 +166,7 @@ def test_settings_defaults_env_vars_aliases_and_validation(
     assert defaults.admission_retry_attempts == 3
     assert defaults.callback_retry_attempts == 3
     assert defaults.artifact_backend == "local_fs"
-    assert defaults.artifact_data_dir == ".voltagent-data"
+    assert defaults.artifact_data_dir == ".kaly-data"
     assert defaults.artifact_base_url == "http://127.0.0.1:8000"
     assert defaults.artifact_signing_secret is None
     assert defaults.artifact_url_ttl_seconds == 600
@@ -197,7 +197,7 @@ def test_settings_defaults_env_vars_aliases_and_validation(
     monkeypatch.setenv("KAPY_INTEGRATION_S3_SECRET_ACCESS_KEY", "  minio-sk  ")
     monkeypatch.setenv("KAPY_INTEGRATION_S3_PREFIX", "custom/prefix")
     monkeypatch.setenv("KAPY_INTEGRATION_OTEL_ENDPOINT", "http://otel:4318/")
-    monkeypatch.setenv("KAPY_INTEGRATION_OTEL_SERVICE_NAME", "voltagent-kapy")
+    monkeypatch.setenv("KAPY_INTEGRATION_OTEL_SERVICE_NAME", "kaly-kapy")
 
     loaded = KapyIntegrationSettings()
     assert loaded.kapy_base_url == "https://kapy.internal:9001"
@@ -226,7 +226,7 @@ def test_settings_defaults_env_vars_aliases_and_validation(
     assert loaded.s3_endpoint_url == "http://minio.local:9000"
     assert loaded.s3_prefix == "custom/prefix"
     assert loaded.otel_endpoint == "http://otel:4318"
-    assert loaded.otel_service_name == "voltagent-kapy"
+    assert loaded.otel_service_name == "kaly-kapy"
 
     # Secrets must never appear in repr(settings)
     rendered = repr(loaded)
@@ -340,7 +340,7 @@ async def test_adapter_aclose_materializes_and_closes_all_owned_resources(
     """KapyIntegrationAdapter.aclose() closes all owned HTTP pools and handles fallback/errors."""
 
     def router_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/internal/voltagent/wake-admission":
+        if request.url.path == "/internal/kaly/wake-admission":
             return httpx.Response(
                 200,
                 json={
@@ -349,7 +349,7 @@ async def test_adapter_aclose_materializes_and_closes_all_owned_resources(
                     "ephemeral_credentials": {"api_key": "sk-test-123"},
                 },
             )
-        if request.url.path == "/internal/voltagent/actor-callbacks":
+        if request.url.path == "/internal/kaly/actor-callbacks":
             return httpx.Response(200, json={"status": "accepted", "event_type": "t"})
         if request.url.path.endswith("/chat/completions"):
             return httpx.Response(

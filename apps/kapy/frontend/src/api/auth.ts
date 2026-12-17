@@ -4,7 +4,7 @@
  * Security & reactivity invariants:
  * - Stores only the optional user-supplied `KAPY_WEB_TOKEN` in `sessionStorage`
  *   (with an in-memory fallback when storage access is unavailable or throws).
- * - Never stores or touches `KAPY_VOLTAGENT_API_TOKEN`, `KAPY_INTERNAL_TOKEN`,
+ * - Never stores or touches `KAPY_KALY_API_TOKEN`, `KAPY_INTERNAL_TOKEN`,
  *   or LLM provider API keys.
  * - `authRevision` is watched directly by `App.vue` (to reconnect the singleton
  *   WebSocket stream client) and by `ChannelsView.vue`, `MachinesPanel.vue`, and

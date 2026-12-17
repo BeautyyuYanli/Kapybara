@@ -1,41 +1,41 @@
 # Production Docker Compose Deployment (`deploy/`)
 
-Production-grade, non-root, multi-container Docker Compose deployment for the split **Kapy + VoltAgent v3** stack.
+Production-grade, non-root, multi-container Docker Compose deployment for the split **Kapy + Kaly v3** stack.
 
 ## Architecture Overview
 
-`compose.yaml` deploys 9 strictly isolated services (zero `VOLTAGENT_MODE=all`, zero Vite dev server, zero `--reload`, zero shared databases, and zero published host ports on backend/data services):
+`compose.yaml` deploys 9 strictly isolated services (zero `KALY_MODE=all`, zero Vite dev server, zero `--reload`, zero shared databases, and zero published host ports on backend/data services):
 
 | Service | Image / Build | Role | Networks | Published Ports |
 | --- | --- | --- | --- | --- |
-| `voltagent-postgres` | `postgres:17-alpine` | Dedicated VoltAgent PostgreSQL database | `voltagent-data` | none |
-| `voltagent-redis` | `redis:7-alpine` | Durable AOF Redis (`noeviction`) for streams, wake nudges & Machine RPC | `voltagent-data` | none |
+| `kaly-postgres` | `postgres:17-alpine` | Dedicated Kaly PostgreSQL database | `kaly-data` | none |
+| `kaly-redis` | `redis:7-alpine` | Durable AOF Redis (`noeviction`) for streams, wake nudges & Machine RPC | `kaly-data` | none |
 | `kapy-postgres` | `postgres:17-alpine` | Dedicated Kapy control-plane PostgreSQL database | `kapy-data` | none |
-| `voltagent-migrate` | `voltagent-server.Dockerfile` | One-shot Alembic migration (`upgrade head`) | `voltagent-data` | none |
+| `kaly-migrate` | `kaly-server.Dockerfile` | One-shot Alembic migration (`upgrade head`) | `kaly-data` | none |
 | `kapy-migrate` | `kapy-backend.Dockerfile` | One-shot Alembic migration (`upgrade head`) | `kapy-data` | none |
-| `voltagent-gateway` | `voltagent-server.Dockerfile` | Stateless VoltAgent API v3 + `WS /v3/stream` (`VOLTAGENT_MODE=gateway`) | `voltagent-data`, `app-edge` | none |
-| `voltagent-worker` | `voltagent-server.Dockerfile` | Portless background Worker (`VOLTAGENT_MODE=worker`, zero inbound ports) | `voltagent-data`, `kapy-internal`, `worker-egress` | none |
+| `kaly-gateway` | `kaly-server.Dockerfile` | Stateless Kaly API v3 + `WS /v3/stream` (`KALY_MODE=gateway`) | `kaly-data`, `app-edge` | none |
+| `kaly-worker` | `kaly-server.Dockerfile` | Portless background Worker (`KALY_MODE=worker`, zero inbound ports) | `kaly-data`, `kapy-internal`, `worker-egress` | none |
 | `kapy-backend` | `kapy-backend.Dockerfile` | Isolated Kapy FastAPI backend (multi-worker Uvicorn) | `kapy-data`, `app-edge`, `kapy-internal`, `frontend-edge` | none |
 | `kapy-frontend` | `kapy-frontend.Dockerfile` | Unprivileged Nginx serving built Vue 3 SPA + `/api/*` & `WS /api/stream` proxy | `frontend-edge`, `public-edge` | `${KAPY_HTTP_BIND:-127.0.0.1}:${KAPY_HTTP_PORT:-8088}:8080` |
 
 ### Network Segmentation
 
-- `voltagent-data` (`internal: true`): VoltAgent PostgreSQL, Redis, migrate, gateway, worker.
+- `kaly-data` (`internal: true`): Kaly PostgreSQL, Redis, migrate, gateway, worker.
 - `kapy-data` (`internal: true`): Kapy PostgreSQL, migrate, backend.
-- `app-edge` (`internal: true`): `kapy-backend` -> `voltagent-gateway`.
-- `kapy-internal` (`internal: true`): `voltagent-worker` -> `kapy-backend` (`/internal/voltagent/*`).
+- `app-edge` (`internal: true`): `kapy-backend` -> `kaly-gateway`.
+- `kapy-internal` (`internal: true`): `kaly-worker` -> `kapy-backend` (`/internal/kaly/*`).
 - `frontend-edge` (`internal: true`): `kapy-frontend` -> `kapy-backend`.
-- `worker-egress` (`bridge`): outbound provider/sandbox access from `voltagent-worker`.
+- `worker-egress` (`bridge`): outbound provider/sandbox access from `kaly-worker`.
 - `public-edge` (`bridge`): host port binding on `kapy-frontend` only.
 
 ### Persistent Named Volumes
 
-- `voltagent_pg_data` -> `voltagent-postgres:/var/lib/postgresql/data`
-- `voltagent_redis_data` -> `voltagent-redis:/data`
+- `kaly_pg_data` -> `kaly-postgres:/var/lib/postgresql/data`
+- `kaly_redis_data` -> `kaly-redis:/data`
 - `kapy_pg_data` -> `kapy-postgres:/var/lib/postgresql/data`
-- `voltagent_artifacts_data` -> shared between `voltagent-gateway` and `voltagent-worker` at `/var/lib/voltagent/artifacts`
-- `voltagent_worker_machines_data` -> `voltagent-worker:/var/lib/voltagent/machines`
-- `voltagent_worker_oar_data` -> `voltagent-worker:/var/lib/voltagent/harness-sessions`
+- `kaly_artifacts_data` -> shared between `kaly-gateway` and `kaly-worker` at `/var/lib/kaly/artifacts`
+- `kaly_worker_machines_data` -> `kaly-worker:/var/lib/kaly/machines`
+- `kaly_worker_oar_data` -> `kaly-worker:/var/lib/kaly/harness-sessions`
 
 ## Bootstrapping Secrets
 
@@ -53,7 +53,7 @@ All 6 required secrets fail closed in `compose.yaml` if unset or empty (includin
 docker compose config -q
 ```
 
-> **Warning**: Never run `./deploy/scripts/init-env.sh --force` against an initialized stack with existing PostgreSQL volumes (`voltagent_pg_data`, `kapy_pg_data`) or encrypted (`enc:v1:`) provider API keys. Regenerating PostgreSQL passwords will lock services out of already-initialized databases, and regenerating `KAPY_SECRET_ENCRYPTION_KEY` will make existing encrypted provider API keys undecryptable.
+> **Warning**: Never run `./deploy/scripts/init-env.sh --force` against an initialized stack with existing PostgreSQL volumes (`kaly_pg_data`, `kapy_pg_data`) or encrypted (`enc:v1:`) provider API keys. Regenerating PostgreSQL passwords will lock services out of already-initialized databases, and regenerating `KAPY_SECRET_ENCRYPTION_KEY` will make existing encrypted provider API keys undecryptable.
 
 Never commit `.env` to version control.
 
@@ -68,7 +68,7 @@ docker compose ps -a
 
 # Verify readiness through Nginx
 curl -fsS "http://127.0.0.1:${KAPY_HTTP_PORT:-8088}/api/healthz"
-curl -fsS "http://127.0.0.1:${KAPY_HTTP_PORT:-8088}/api/readyz?check_voltagent=true"
+curl -fsS "http://127.0.0.1:${KAPY_HTTP_PORT:-8088}/api/readyz?check_kaly=true"
 
 # Stop gracefully (preserving persistent volumes)
 docker compose down
@@ -79,25 +79,25 @@ docker compose down -v
 
 ## Image & Isolation Verification
 
-Verify non-root execution, real Rust `opensol` + Go `kapy` binary (packaged from `apps/kapy/daemon` + `packages/voltagent-machine`, with no VoltAgent-branded Machine daemon binary), zero-port Worker, and strict `kapy-backend` isolation:
+Verify non-root execution, real Rust `opensol` + Go `kapy` binary (packaged from `apps/kapy/daemon` + `packages/kaly-machine`, with no Kaly-branded Machine daemon binary), zero-port Worker, and strict `kapy-backend` isolation:
 
 ```bash
 # Confirm fail-closed secret enforcement against .env.example (must exit non-zero)
 docker compose --env-file .env.example config
 
-# Confirm voltagent-worker runs non-root, imports real opensol + kapy SPI, and ships `kapy`
-docker compose exec voltagent-worker id -u
-docker compose exec voltagent-worker python -c \
-  "import opensol, voltagent, kapy_integration; from voltagent.spi.loader import load_integration; print(load_integration('kapy').name)"
-docker compose exec voltagent-worker kapy --help
-docker compose exec voltagent-worker kapy daemon --help
+# Confirm kaly-worker runs non-root, imports real opensol + kapy SPI, and ships `kapy`
+docker compose exec kaly-worker id -u
+docker compose exec kaly-worker python -c \
+  "import opensol, kaly, kapy_integration; from kaly.spi.loader import load_integration; print(load_integration('kapy').name)"
+docker compose exec kaly-worker kapy --help
+docker compose exec kaly-worker kapy daemon --help
 
 # Build the standalone Kapy Machine sandbox image (runs `kapy daemon` inside containers)
 docker build -f deploy/docker/kapy-machine.Dockerfile -t kapy-machine:local .
 docker run --rm kapy-machine:local --help
 
-# Confirm kapy-backend has zero VoltAgent or kapy_integration packages installed
-docker compose exec kapy-backend python -c "import importlib.util; assert importlib.util.find_spec('voltagent') is None and importlib.util.find_spec('kapy_integration') is None; print('isolated')"
+# Confirm kapy-backend has zero Kaly or kapy_integration packages installed
+docker compose exec kapy-backend python -c "import importlib.util; assert importlib.util.find_spec('kaly') is None and importlib.util.find_spec('kapy_integration') is None; print('isolated')"
 ```
 
 ## Automated Live E2E Verification

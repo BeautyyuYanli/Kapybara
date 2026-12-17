@@ -1,12 +1,12 @@
-"""Frontend VoltAgent API v3 proxy routes (``/api/*``) and ``WS /api/stream``.
+"""Frontend Kaly API v3 proxy routes (``/api/*``) and ``WS /api/stream``.
 
 HTTP routes forward JSON and raw binary payloads directly to
-``VoltAgentHTTPClient`` without duplicating VoltAgent runtime schemas.
+``KalyHTTPClient`` without duplicating Kaly runtime schemas.
 
 Local bookmark synchronization side effects:
 - ``POST /api/channels`` strips and validates optional ``title`` (``<= 255``
-  chars) before forwarding to VoltAgent, then upserts ``kapy_channel_bookmarks``.
-- ``POST /api/threads`` ensures a bookmark exists if VoltAgent returns
+  chars) before forwarding to Kaly, then upserts ``kapy_channel_bookmarks``.
+- ``POST /api/threads`` ensures a bookmark exists if Kaly returns
   ``channel_id`` + ``resource_group_id``, preserving any existing bookmark title.
 - ``POST /api/tombstones`` deletes local bookmarks for ``scope_id`` only when
   ``scope_type == "resource_group"``.
@@ -28,27 +28,27 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, status
 
 from kapy.config import KapySettings
-from kapy.storage import KapyRepository
-from kapy.voltagent_client import (
+from kapy.kaly_client import (
     ActionDecision,
+    KalyHTTPClient,
+    KalyRawResponse,
+    KalyStreamRelay,
     MachineFileOp,
-    VoltAgentHTTPClient,
-    VoltAgentRawResponse,
-    VoltAgentStreamRelay,
 )
+from kapy.storage import KapyRepository
 
 from .auth import authenticate_websocket, require_web_auth
-from .deps import get_repository, get_voltagent_client
+from .deps import get_kaly_client, get_repository
 
 _MAX_BOOKMARK_TITLE_LENGTH = 255
 
 http_router = APIRouter(
     prefix="/api",
-    tags=["voltagent-proxy"],
+    tags=["kaly-proxy"],
     dependencies=[Depends(require_web_auth)],
 )
 
-ws_router = APIRouter(prefix="/api", tags=["voltagent-stream"])
+ws_router = APIRouter(prefix="/api", tags=["kaly-stream"])
 
 
 async def _parse_json_object(request: Request) -> dict[str, Any] | None:
@@ -85,7 +85,7 @@ JsonObjectBody = Annotated[dict[str, Any], Depends(_read_json_object)]
 OptionalJsonObjectBody = Annotated[dict[str, Any] | None, Depends(_read_optional_json_object)]
 
 
-def _raw_to_fastapi_response(raw: VoltAgentRawResponse) -> Response:
+def _raw_to_fastapi_response(raw: KalyRawResponse) -> Response:
     headers: dict[str, str] = {}
     if raw.content_type:
         headers["Content-Type"] = raw.content_type
@@ -109,7 +109,7 @@ async def _sync_bookmark(
     title: str | None = None,
     allow_id_fallback: bool = False,
 ) -> None:
-    """Upsert a thin sidebar bookmark when a VoltAgent response identifies a channel.
+    """Upsert a thin sidebar bookmark when a Kaly response identifies a channel.
 
     By default requires an explicit ``channel_id`` key so non-channel responses
     (such as ``POST /v3/threads`` returning a thread's own ``id``) never persist
@@ -142,7 +142,7 @@ async def _sync_bookmark(
 @http_router.post("/resource-groups")
 async def create_resource_group(
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.create_resource_group(payload)
 
@@ -150,7 +150,7 @@ async def create_resource_group(
 @http_router.get("/resource-groups/{group_id}")
 async def get_resource_group(
     group_id: str,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.get_resource_group(group_id)
 
@@ -159,7 +159,7 @@ async def get_resource_group(
 async def update_resource_group_credits(
     group_id: str,
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.update_resource_group_credits(group_id, payload)
 
@@ -168,7 +168,7 @@ async def update_resource_group_credits(
 async def retire_resource_group(
     group_id: str,
     payload: OptionalJsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.retire_resource_group(group_id, payload)
 
@@ -181,13 +181,13 @@ async def retire_resource_group(
 @http_router.post("/channels")
 async def create_channel(
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
     repo: Annotated[KapyRepository, Depends(get_repository)],
 ) -> Any:
-    """Create a VoltAgent Channel and record a thin bookmark in Kapy's DB.
+    """Create a Kaly Channel and record a thin bookmark in Kapy's DB.
 
     Extracts and validates optional Kapy-only ``title`` (``<= 255`` chars)
-    before calling VoltAgent so invalid titles fail with ``422`` without
+    before calling Kaly so invalid titles fail with ``422`` without
     creating orphaned upstream channels.
     """
     upstream_payload = dict(payload)
@@ -223,7 +223,7 @@ async def create_channel(
 @http_router.get("/channels/{channel_id}")
 async def get_channel(
     channel_id: str,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.get_channel(channel_id)
 
@@ -232,9 +232,9 @@ async def get_channel(
 async def patch_channel(
     channel_id: str,
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
-    """Pure pass-through to VoltAgent; rename bookmarks via ``PATCH /api/bookmarks/{id}``."""
+    """Pure pass-through to Kaly; rename bookmarks via ``PATCH /api/bookmarks/{id}``."""
     return await client.patch_channel(channel_id, payload)
 
 
@@ -242,7 +242,7 @@ async def patch_channel(
 async def add_channel_member(
     channel_id: str,
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.add_channel_member(channel_id, payload)
 
@@ -251,7 +251,7 @@ async def add_channel_member(
 async def patch_channel_member(
     channel_id: str,
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.patch_channel_member(channel_id, payload)
 
@@ -261,7 +261,7 @@ async def delete_channel_member(
     channel_id: str,
     request: Request,
     payload: OptionalJsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     params = list(request.query_params.multi_items()) or None
     return await client.delete_channel_member(channel_id, payload, params=params)
@@ -271,7 +271,7 @@ async def delete_channel_member(
 async def deliver_channel_message(
     channel_id: str,
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.deliver_channel_message(channel_id, payload)
 
@@ -279,7 +279,7 @@ async def deliver_channel_message(
 @http_router.get("/channels/{channel_id}/messages")
 async def list_channel_messages(
     channel_id: str,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
     after_seq: Annotated[int | None, Query()] = None,
     limit: Annotated[int | None, Query()] = None,
     message_kinds: Annotated[list[str] | None, Query()] = None,
@@ -296,9 +296,9 @@ async def list_channel_messages(
 async def archive_channel(
     channel_id: str,
     payload: OptionalJsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
-    """Pure pass-through to VoltAgent; remove bookmarks via ``DELETE /api/bookmarks/{id}``."""
+    """Pure pass-through to Kaly; remove bookmarks via ``DELETE /api/bookmarks/{id}``."""
     return await client.archive_channel(channel_id, payload)
 
 
@@ -310,10 +310,10 @@ async def archive_channel(
 @http_router.post("/threads")
 async def create_thread(
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
     repo: Annotated[KapyRepository, Depends(get_repository)],
 ) -> Any:
-    """Create a VoltAgent Thread and ensure a sidebar bookmark exists for its Channel."""
+    """Create a Kaly Thread and ensure a sidebar bookmark exists for its Channel."""
     result = await client.create_thread(payload)
     await _sync_bookmark(repo, result, title=None)
     return result
@@ -322,7 +322,7 @@ async def create_thread(
 @http_router.get("/threads/{thread_id}")
 async def get_thread(
     thread_id: str,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.get_thread(thread_id)
 
@@ -330,7 +330,7 @@ async def get_thread(
 @http_router.get("/threads/{thread_id}/events")
 async def list_thread_events(
     thread_id: str,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
     after_seq: Annotated[int | None, Query()] = None,
     limit: Annotated[int | None, Query()] = None,
 ) -> Any:
@@ -341,7 +341,7 @@ async def list_thread_events(
 async def mount_thread_machine(
     thread_id: str,
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.mount_thread_machine(thread_id, payload)
 
@@ -350,7 +350,7 @@ async def mount_thread_machine(
 async def unmount_thread_machine(
     thread_id: str,
     machine_id: str,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.unmount_thread_machine(thread_id, machine_id)
 
@@ -359,7 +359,7 @@ async def unmount_thread_machine(
 async def cancel_thread(
     thread_id: str,
     payload: OptionalJsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.cancel_thread(thread_id, payload)
 
@@ -368,7 +368,7 @@ async def cancel_thread(
 async def withdraw_thread_input(
     thread_id: str,
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.withdraw_thread_input(thread_id, payload)
 
@@ -377,7 +377,7 @@ async def withdraw_thread_input(
 async def compact_thread(
     thread_id: str,
     payload: OptionalJsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.compact_thread(thread_id, payload)
 
@@ -386,7 +386,7 @@ async def compact_thread(
 async def rebuild_thread_context(
     thread_id: str,
     payload: OptionalJsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.rebuild_thread_context(thread_id, payload)
 
@@ -397,7 +397,7 @@ async def resolve_thread_action(
     action_id: str,
     decision: ActionDecision,
     payload: OptionalJsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.resolve_thread_action(thread_id, action_id, decision, payload)
 
@@ -406,7 +406,7 @@ async def resolve_thread_action(
 async def archive_thread(
     thread_id: str,
     payload: OptionalJsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.archive_thread(thread_id, payload)
 
@@ -420,7 +420,7 @@ async def archive_thread(
 async def create_machine(
     group_id: str,
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.create_machine(group_id, payload)
 
@@ -428,7 +428,7 @@ async def create_machine(
 @http_router.get("/resource-groups/{group_id}/machines")
 async def list_machines(
     group_id: str,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.list_machines(group_id)
 
@@ -436,7 +436,7 @@ async def list_machines(
 @http_router.get("/machines/{machine_id}")
 async def get_machine(
     machine_id: str,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.get_machine(machine_id)
 
@@ -445,7 +445,7 @@ async def get_machine(
 async def exec_machine(
     machine_id: str,
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.exec_machine(machine_id, payload)
 
@@ -454,7 +454,7 @@ async def exec_machine(
 async def keep_awake_machine(
     machine_id: str,
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.keep_awake_machine(machine_id, payload)
 
@@ -464,7 +464,7 @@ async def keep_awake_machine(
 async def upload_machine_file(
     machine_id: str,
     request: Request,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Response:
     body = await request.body()
     params = list(request.query_params.multi_items()) or None
@@ -482,7 +482,7 @@ async def upload_machine_file(
 async def download_machine_file(
     machine_id: str,
     request: Request,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Response:
     body = await request.body()
     params = list(request.query_params.multi_items()) or None
@@ -500,7 +500,7 @@ async def machine_file_op(
     machine_id: str,
     op: MachineFileOp,
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.machine_file_op(machine_id, op, payload)
 
@@ -509,7 +509,7 @@ async def machine_file_op(
 async def create_machine_snapshot(
     machine_id: str,
     payload: OptionalJsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.create_machine_snapshot(machine_id, payload)
 
@@ -517,7 +517,7 @@ async def create_machine_snapshot(
 @http_router.delete("/snapshots/{snapshot_id}")
 async def delete_snapshot(
     snapshot_id: str,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.delete_snapshot(snapshot_id)
 
@@ -526,7 +526,7 @@ async def delete_snapshot(
 async def retire_machine(
     machine_id: str,
     payload: OptionalJsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.retire_machine(machine_id, payload)
 
@@ -539,7 +539,7 @@ async def retire_machine(
 @http_router.post("/messages/search")
 async def search_messages(
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.search_messages(payload)
 
@@ -547,7 +547,7 @@ async def search_messages(
 @http_router.post("/revocations")
 async def create_revocations(
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.create_revocations(payload)
 
@@ -555,7 +555,7 @@ async def create_revocations(
 @http_router.post("/tombstones")
 async def create_tombstones(
     payload: JsonObjectBody,
-    client: Annotated[VoltAgentHTTPClient, Depends(get_voltagent_client)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
     repo: Annotated[KapyRepository, Depends(get_repository)],
 ) -> Any:
     """Forward a Stage-3 tombstone fence and purge local bookmarks for resource-group scopes."""
@@ -576,9 +576,9 @@ async def create_tombstones(
 
 @ws_router.websocket("/stream")
 async def stream_relay(websocket: WebSocket) -> None:
-    """Authenticate frontend WS and relay frames opaquely to VoltAgent ``WS /v3/stream``."""
+    """Authenticate frontend WS and relay frames opaquely to Kaly ``WS /v3/stream``."""
     settings: KapySettings = websocket.app.state.settings
-    relay: VoltAgentStreamRelay = websocket.app.state.stream_relay
+    relay: KalyStreamRelay = websocket.app.state.stream_relay
 
     authenticated, initial_frames = await authenticate_websocket(websocket, settings)
     if not authenticated:

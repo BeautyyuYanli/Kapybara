@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from fastapi import Request
 
+from kapy.kaly_client import KalyHTTPClient
 from kapy.storage import KapyRepository, SecretManager
-from kapy.voltagent_client import VoltAgentHTTPClient
 
 
 def get_repository(request: Request) -> KapyRepository:
@@ -23,6 +23,6 @@ def get_secret_manager(request: Request) -> SecretManager:
     return request.app.state.secret_manager
 
 
-def get_voltagent_client(request: Request) -> VoltAgentHTTPClient:
-    """Return the lifespan-managed ``VoltAgentHTTPClient`` from ``app.state``."""
-    return request.app.state.voltagent_client
+def get_kaly_client(request: Request) -> KalyHTTPClient:
+    """Return the lifespan-managed ``KalyHTTPClient`` from ``app.state``."""
+    return request.app.state.kaly_client

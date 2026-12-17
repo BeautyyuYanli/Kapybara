@@ -116,9 +116,9 @@ export function formatHarnessLabel(harness: Thread["harness"]): string {
 }
 
 /**
- * Resolve all VoltAgent `Thread` objects belonging to a `Channel`.
+ * Resolve all Kaly `Thread` objects belonging to a `Channel`.
  *
- * VoltAgent returns channel membership edges (`channel.members`) and
+ * Kaly returns channel membership edges (`channel.members`) and
  * `default_responder` as IDs rather than embedding full `Thread` records, so we
  * collect unique thread IDs and hydrate them via `Promise.allSettled` so a single
  * missing/archived thread lookup does not blank the rest of the channel.

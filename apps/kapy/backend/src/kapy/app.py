@@ -1,26 +1,26 @@
 """FastAPI application factory, lifecycle management, logging, and health probes.
 
 Wires Kapy's independent async SQLModel database, provider secret manager,
-external VoltAgent API v3 HTTP/WS clients, optional CORS middleware, centralized
+external Kaly API v3 HTTP/WS clients, optional CORS middleware, centralized
 exception handlers, ``/api/*`` + ``WS /api/stream`` frontend routes, and
-``/internal/voltagent/*`` SPI callback routes.
+``/internal/kaly/*`` SPI callback routes.
 
 Lifespan populates ``app.state`` with:
 - ``settings`` (set immediately in ``create_app``)
 - ``secret_manager`` (``SecretManager``)
 - ``repository`` (``KapyRepository``)
-- ``voltagent_client`` (``VoltAgentHTTPClient``)
-- ``stream_relay`` (``VoltAgentStreamRelay``)
+- ``kaly_client`` (``KalyHTTPClient``)
+- ``stream_relay`` (``KalyStreamRelay``)
 
 Centralized exception-to-HTTP mapping:
 - ``UnauthorizedError`` -> ``401`` (``code: "unauthorized"``)
 - ``NotFoundError`` -> ``404`` (``code: "not_found"``)
 - ``ConflictError`` -> ``409`` (``code: "conflict"``)
 - ``SecretValidationError`` -> ``422`` (``code: "validation_error"``)
-- ``VoltAgentHTTPStatusError`` -> upstream status code + upstream JSON body
-  (or ``code: "voltagent_error"`` when upstream returned non-JSON)
-- ``VoltAgentTransportError`` -> ``504`` (``code: "voltagent_timeout"``) on
-  timeout, or ``502`` (``code: "voltagent_unavailable"``) otherwise
+- ``KalyHTTPStatusError`` -> upstream status code + upstream JSON body
+  (or ``code: "kaly_error"`` when upstream returned non-JSON)
+- ``KalyTransportError`` -> ``504`` (``code: "kaly_timeout"``) on
+  timeout, or ``502`` (``code: "kaly_unavailable"``) otherwise
 """
 
 from __future__ import annotations
@@ -45,6 +45,13 @@ from .api import (
     proxy_ws_router,
 )
 from .config import KapySettings
+from .kaly_client import (
+    KalyError,
+    KalyHTTPClient,
+    KalyHTTPStatusError,
+    KalyStreamRelay,
+    KalyTransportError,
+)
 from .storage import (
     ConflictError,
     KapyRepository,
@@ -53,13 +60,6 @@ from .storage import (
     SecretValidationError,
     create_async_db_engine,
     create_session_maker,
-)
-from .voltagent_client import (
-    VoltAgentError,
-    VoltAgentHTTPClient,
-    VoltAgentHTTPStatusError,
-    VoltAgentStreamRelay,
-    VoltAgentTransportError,
 )
 
 logger = logging.getLogger("kapy.app")
@@ -134,27 +134,27 @@ def _register_exception_handlers(app: FastAPI) -> None:
             content={"code": "validation_error", "detail": str(exc)},
         )
 
-    @app.exception_handler(VoltAgentHTTPStatusError)
-    async def _handle_voltagent_http_error(
-        _request: Request, exc: VoltAgentHTTPStatusError
+    @app.exception_handler(KalyHTTPStatusError)
+    async def _handle_kaly_http_error(
+        _request: Request, exc: KalyHTTPStatusError
     ) -> JSONResponse:
         content: Any = (
             exc.payload
             if isinstance(exc.payload, dict | list)
-            else {"code": "voltagent_error", "detail": exc.detail}
+            else {"code": "kaly_error", "detail": exc.detail}
         )
         return JSONResponse(status_code=exc.status_code, content=content)
 
-    @app.exception_handler(VoltAgentTransportError)
-    async def _handle_voltagent_transport_error(
-        _request: Request, exc: VoltAgentTransportError
+    @app.exception_handler(KalyTransportError)
+    async def _handle_kaly_transport_error(
+        _request: Request, exc: KalyTransportError
     ) -> JSONResponse:
         status_code = (
             status.HTTP_504_GATEWAY_TIMEOUT
             if exc.is_timeout
             else status.HTTP_502_BAD_GATEWAY
         )
-        code = "voltagent_timeout" if exc.is_timeout else "voltagent_unavailable"
+        code = "kaly_timeout" if exc.is_timeout else "kaly_unavailable"
         return JSONResponse(
             status_code=status_code,
             content={"code": code, "detail": exc.message},
@@ -164,11 +164,11 @@ def _register_exception_handlers(app: FastAPI) -> None:
 def create_app(
     settings: KapySettings | None = None,
     *,
-    voltagent_client: VoltAgentHTTPClient | None = None,
+    kaly_client: KalyHTTPClient | None = None,
 ) -> FastAPI:
     """Create the Kapy FastAPI application with graceful resource lifecycle.
 
-    ``voltagent_client`` may be injected (e.g. backed by ``httpx.MockTransport``)
+    ``kaly_client`` may be injected (e.g. backed by ``httpx.MockTransport``)
     for deterministic contract testing; lifespan closes only clients it created
     and always disposes the async database engine on shutdown.
     """
@@ -182,30 +182,30 @@ def create_app(
         repository = KapyRepository(session_maker, secret_manager)
 
         api_token = (
-            resolved.voltagent_api_token.get_secret_value()
-            if resolved.voltagent_api_token is not None
+            resolved.kaly_api_token.get_secret_value()
+            if resolved.kaly_api_token is not None
             else None
         )
-        owns_client = voltagent_client is None
-        va_client = voltagent_client or VoltAgentHTTPClient(
-            base_url=resolved.voltagent_base_url,
+        owns_client = kaly_client is None
+        va_client = kaly_client or KalyHTTPClient(
+            base_url=resolved.kaly_base_url,
             api_token=api_token,
-            timeout_seconds=resolved.voltagent_timeout_seconds,
+            timeout_seconds=resolved.kaly_timeout_seconds,
         )
-        va_relay = VoltAgentStreamRelay(
-            base_url=resolved.voltagent_base_url,
+        va_relay = KalyStreamRelay(
+            base_url=resolved.kaly_base_url,
             api_token=api_token,
         )
 
         app.state.secret_manager = secret_manager
         app.state.repository = repository
-        app.state.voltagent_client = va_client
+        app.state.kaly_client = va_client
         app.state.stream_relay = va_relay
 
         logger.info(
             "kapy_backend_started",
             extra={
-                "voltagent_base_url": resolved.voltagent_base_url,
+                "kaly_base_url": resolved.kaly_base_url,
                 "web_auth_enabled": resolved.web_token is not None,
                 "internal_auth_configured": resolved.internal_token is not None,
                 "secret_encryption_enabled": secret_manager.encryption_enabled,
@@ -244,19 +244,19 @@ def create_app(
         return {
             "status": "ok",
             "service": "kapy-backend",
-            "voltagent_base_url": resolved.voltagent_base_url,
+            "kaly_base_url": resolved.kaly_base_url,
         }
 
     @app.get("/readyz", tags=["ops"])
     async def readyz(
         request: Request,
-        check_voltagent: Annotated[bool, Query()] = False,
+        check_kaly: Annotated[bool, Query()] = False,
     ) -> JSONResponse:
         """Unauthenticated readiness probe verifying Kapy DB connectivity.
 
         Executes ``SELECT 1`` against Kapy's database (returning ``503`` on
-        failure). When ``check_voltagent=true`` is passed, also probes external
-        VoltAgent ``GET /healthz`` (returning ``503`` if unreachable).
+        failure). When ``check_kaly=true`` is passed, also probes external
+        Kaly ``GET /healthz`` (returning ``503`` if unreachable).
         """
         checks: dict[str, str] = {}
         repo: KapyRepository = request.app.state.repository
@@ -276,21 +276,21 @@ def create_app(
                 },
             )
 
-        if check_voltagent:
-            client: VoltAgentHTTPClient = request.app.state.voltagent_client
+        if check_kaly:
+            client: KalyHTTPClient = request.app.state.kaly_client
             try:
                 await client.healthz()
-                checks["voltagent"] = "ok"
-            except VoltAgentError as exc:
-                logger.warning("readyz_voltagent_failed", extra={"error": str(exc)})
-                checks["voltagent"] = "error"
+                checks["kaly"] = "ok"
+            except KalyError as exc:
+                logger.warning("readyz_kaly_failed", extra={"error": str(exc)})
+                checks["kaly"] = "error"
                 return JSONResponse(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     content={
                         "status": "not_ready",
                         "service": "kapy-backend",
                         "checks": checks,
-                        "detail": "VoltAgent service is unreachable",
+                        "detail": "Kaly service is unreachable",
                     },
                 )
 

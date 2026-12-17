@@ -1,7 +1,7 @@
-"""Configuration settings for ``packages/kapy_integration`` loaded by ``apps/voltagent/server``.
+"""Configuration settings for ``packages/kapy_integration`` loaded by ``apps/kaly/server``.
 
 All environment variables use the ``KAPY_INTEGRATION_`` prefix so settings remain
-isolated from VoltAgent's core ``VOLTAGENT_*`` settings and Kapy's ``KAPY_*``
+isolated from Kaly's core ``KALY_*`` settings and Kapy's ``KAPY_*``
 control-plane settings. Secret fields use ``pydantic.SecretStr`` so credentials
 are masked in ``repr()`` and ``str()``.
 """
@@ -16,19 +16,19 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class KapyIntegrationSettings(BaseSettings):
-    """Settings consumed by ``kapy_integration`` when selected via ``VOLTAGENT_INTEGRATION=kapy``.
+    """Settings consumed by ``kapy_integration`` when selected via ``KALY_INTEGRATION=kapy``.
 
     Invariants:
     - Construction with default environment (including ``internal_token=None``)
       always succeeds so startup discovery and structural validation work
       without secrets present; fail-closed checks run when calling Kapy's
-      ``/internal/voltagent/*`` endpoints.
+      ``/internal/kaly/*`` endpoints.
     - URL fields strip leading/trailing whitespace and trailing slashes.
     - Secret and optional string fields strip surrounding whitespace and normalize
       blank/whitespace-only values to ``None``.
     - ``artifact_backend`` normalizes ``"local"`` to ``"local_fs"``.
     - ``http_timeout_seconds`` governs Kapy internal control-plane HTTP calls
-      (``/internal/voltagent/*``); ``KapyModelGateway`` and ``S3ArtifactStore``
+      (``/internal/kaly/*``); ``KapyModelGateway`` and ``S3ArtifactStore``
       use their own dedicated HTTP timeouts.
     """
 
@@ -67,7 +67,7 @@ class KapyIntegrationSettings(BaseSettings):
             "KAPY_INTEGRATION_ARTIFACT_MODE",
         ),
     )
-    artifact_data_dir: str = ".voltagent-data"
+    artifact_data_dir: str = ".kaly-data"
     artifact_base_url: str = "http://127.0.0.1:8000"
     artifact_signing_secret: SecretStr | None = None
     artifact_url_ttl_seconds: int = Field(default=600, ge=1, le=86400)

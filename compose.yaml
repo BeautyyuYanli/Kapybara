@@ -1,24 +1,24 @@
-# Production-grade 9-service split Docker Compose deployment for Kapy + VoltAgent v3.
+# Production-grade 9-service split Docker Compose deployment for Kapy + Kaly v3.
 #
 # Invariants:
-# - No VOLTAGENT_MODE=all, no Vite dev server, no --reload, no shared databases.
+# - No KALY_MODE=all, no Vite dev server, no --reload, no shared databases.
 # - Zero host ports published on any backend or data service; only kapy-frontend
 #   publishes :8080 (bound to 127.0.0.1 by default via KAPY_HTTP_BIND).
-# - voltagent-worker binds zero inbound ports (ports and expose omitted) and uses
-#   a portless healthcheck probing /var/run/voltagent/worker-healthy.
+# - kaly-worker binds zero inbound ports (ports and expose omitted) and uses
+#   a portless healthcheck probing /var/run/kaly/worker-healthy.
 # - All 6 required secrets fail closed if unset or empty; run ./deploy/scripts/init-env.sh first.
 
-x-voltagent-build: &voltagent-build
+x-kaly-build: &kaly-build
   context: .
-  dockerfile: deploy/docker/voltagent-server.Dockerfile
+  dockerfile: deploy/docker/kaly-server.Dockerfile
 
-x-voltagent-common-env: &voltagent-common-env
-  VOLTAGENT_INTEGRATION: kapy
-  VOLTAGENT_DATABASE_URL: postgresql+psycopg://${VOLTAGENT_POSTGRES_USER:-voltagent}:${VOLTAGENT_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@voltagent-postgres:5432/${VOLTAGENT_POSTGRES_DB:-voltagent}
-  VOLTAGENT_REDIS_URL: redis://voltagent-redis:6379/0
+x-kaly-common-env: &kaly-common-env
+  KALY_INTEGRATION: kapy
+  KALY_DATABASE_URL: postgresql+psycopg://${KALY_POSTGRES_USER:-kaly}:${KALY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@kaly-postgres:5432/${KALY_POSTGRES_DB:-kaly}
+  KALY_REDIS_URL: redis://kaly-redis:6379/0
   KAPY_INTEGRATION_ARTIFACT_BACKEND: local_fs
-  KAPY_INTEGRATION_ARTIFACT_DATA_DIR: /var/lib/voltagent/artifacts
-  KAPY_INTEGRATION_ARTIFACT_BASE_URL: http://voltagent-gateway:8000
+  KAPY_INTEGRATION_ARTIFACT_DATA_DIR: /var/lib/kaly/artifacts
+  KAPY_INTEGRATION_ARTIFACT_BASE_URL: http://kaly-gateway:8000
   KAPY_INTEGRATION_ARTIFACT_SIGNING_SECRET: ${KAPY_INTEGRATION_ARTIFACT_SIGNING_SECRET:?Run ./deploy/scripts/init-env.sh first}
 
 x-kapy-backend-build: &kapy-backend-build
@@ -27,38 +27,38 @@ x-kapy-backend-build: &kapy-backend-build
 
 services:
   # -------------------------------------------------------------------------
-  # Data Services (strictly isolated PostgreSQL instances + VoltAgent Redis)
+  # Data Services (strictly isolated PostgreSQL instances + Kaly Redis)
   # -------------------------------------------------------------------------
-  voltagent-postgres:
+  kaly-postgres:
     image: postgres:17-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${VOLTAGENT_POSTGRES_DB:-voltagent}
-      POSTGRES_USER: ${VOLTAGENT_POSTGRES_USER:-voltagent}
-      POSTGRES_PASSWORD: ${VOLTAGENT_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}
+      POSTGRES_DB: ${KALY_POSTGRES_DB:-kaly}
+      POSTGRES_USER: ${KALY_POSTGRES_USER:-kaly}
+      POSTGRES_PASSWORD: ${KALY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}
     volumes:
-      - voltagent_pg_data:/var/lib/postgresql/data
+      - kaly_pg_data:/var/lib/postgresql/data
     networks:
-      - voltagent-data
+      - kaly-data
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          'pg_isready -U "${VOLTAGENT_POSTGRES_USER:-voltagent}" -d "${VOLTAGENT_POSTGRES_DB:-voltagent}"',
+          'pg_isready -U "${KALY_POSTGRES_USER:-kaly}" -d "${KALY_POSTGRES_DB:-kaly}"',
         ]
       interval: 5s
       timeout: 5s
       retries: 10
       start_period: 10s
 
-  voltagent-redis:
+  kaly-redis:
     image: redis:7-alpine
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
     volumes:
-      - voltagent_redis_data:/data
+      - kaly_redis_data:/data
     networks:
-      - voltagent-data
+      - kaly-data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -91,17 +91,17 @@ services:
   # -------------------------------------------------------------------------
   # One-Shot Schema Migration Jobs
   # -------------------------------------------------------------------------
-  voltagent-migrate:
-    build: *voltagent-build
+  kaly-migrate:
+    build: *kaly-build
     restart: "no"
-    command: ["alembic", "-c", "/app/apps/voltagent/server/alembic.ini", "upgrade", "head"]
+    command: ["alembic", "-c", "/app/apps/kaly/server/alembic.ini", "upgrade", "head"]
     depends_on:
-      voltagent-postgres:
+      kaly-postgres:
         condition: service_healthy
     environment:
-      VOLTAGENT_DATABASE_URL: postgresql+psycopg://${VOLTAGENT_POSTGRES_USER:-voltagent}:${VOLTAGENT_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@voltagent-postgres:5432/${VOLTAGENT_POSTGRES_DB:-voltagent}
+      KALY_DATABASE_URL: postgresql+psycopg://${KALY_POSTGRES_USER:-kaly}:${KALY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@kaly-postgres:5432/${KALY_POSTGRES_DB:-kaly}
     networks:
-      - voltagent-data
+      - kaly-data
 
   kapy-migrate:
     build: *kapy-backend-build
@@ -116,16 +116,16 @@ services:
       - kapy-data
 
   # -------------------------------------------------------------------------
-  # VoltAgent Split Runtime: Stateless Gateway + Portless Worker
+  # Kaly Split Runtime: Stateless Gateway + Portless Worker
   # -------------------------------------------------------------------------
-  voltagent-gateway:
-    build: *voltagent-build
+  kaly-gateway:
+    build: *kaly-build
     restart: unless-stopped
     stop_grace_period: 30s
     command:
       [
         "uvicorn",
-        "voltagent.app:create_app",
+        "kaly.app:create_app",
         "--factory",
         "--host",
         "0.0.0.0",
@@ -135,18 +135,18 @@ services:
         "25",
       ]
     depends_on:
-      voltagent-migrate:
+      kaly-migrate:
         condition: service_completed_successfully
-      voltagent-redis:
+      kaly-redis:
         condition: service_healthy
     environment:
-      <<: *voltagent-common-env
-      VOLTAGENT_MODE: gateway
-      VOLTAGENT_API_TOKEN: ${VOLTAGENT_API_TOKEN:?Run ./deploy/scripts/init-env.sh first}
+      <<: *kaly-common-env
+      KALY_MODE: gateway
+      KALY_API_TOKEN: ${KALY_API_TOKEN:?Run ./deploy/scripts/init-env.sh first}
     volumes:
-      - voltagent_artifacts_data:/var/lib/voltagent/artifacts
+      - kaly_artifacts_data:/var/lib/kaly/artifacts
     networks:
-      - voltagent-data
+      - kaly-data
       - app-edge
     healthcheck:
       test:
@@ -161,35 +161,35 @@ services:
       retries: 10
       start_period: 15s
 
-  voltagent-worker:
-    build: *voltagent-build
+  kaly-worker:
+    build: *kaly-build
     restart: unless-stopped
     stop_grace_period: 45s
     depends_on:
-      voltagent-migrate:
+      kaly-migrate:
         condition: service_completed_successfully
-      voltagent-redis:
+      kaly-redis:
         condition: service_healthy
       kapy-backend:
         condition: service_healthy
     environment:
-      <<: *voltagent-common-env
-      VOLTAGENT_MODE: worker
-      VOLTAGENT_WORKER_CONCURRENCY: ${VOLTAGENT_WORKER_CONCURRENCY:-8}
-      VOLTAGENT_WORKER_DRAIN_GRACE_SECONDS: "35"
-      VOLTAGENT_WORKER_HEALTH_FILE: /var/run/voltagent/worker-healthy
-      VOLTAGENT_MACHINE_DAEMON_BINARY: /usr/local/bin/kapy
-      VOLTAGENT_MACHINE_DAEMON_ARGS: daemon
-      VOLTAGENT_MACHINE_LOCAL_ROOT: /var/lib/voltagent/machines
-      VOLTAGENT_MACHINE_OAR_SESSIONS_ROOT: /var/lib/voltagent/harness-sessions
+      <<: *kaly-common-env
+      KALY_MODE: worker
+      KALY_WORKER_CONCURRENCY: ${KALY_WORKER_CONCURRENCY:-8}
+      KALY_WORKER_DRAIN_GRACE_SECONDS: "35"
+      KALY_WORKER_HEALTH_FILE: /var/run/kaly/worker-healthy
+      KALY_MACHINE_DAEMON_BINARY: /usr/local/bin/kapy
+      KALY_MACHINE_DAEMON_ARGS: daemon
+      KALY_MACHINE_LOCAL_ROOT: /var/lib/kaly/machines
+      KALY_MACHINE_OAR_SESSIONS_ROOT: /var/lib/kaly/harness-sessions
       KAPY_INTEGRATION_BASE_URL: http://kapy-backend:8001
       KAPY_INTEGRATION_INTERNAL_TOKEN: ${KAPY_INTERNAL_TOKEN:?Run ./deploy/scripts/init-env.sh first}
     volumes:
-      - voltagent_artifacts_data:/var/lib/voltagent/artifacts
-      - voltagent_worker_machines_data:/var/lib/voltagent/machines
-      - voltagent_worker_oar_data:/var/lib/voltagent/harness-sessions
+      - kaly_artifacts_data:/var/lib/kaly/artifacts
+      - kaly_worker_machines_data:/var/lib/kaly/machines
+      - kaly_worker_oar_data:/var/lib/kaly/harness-sessions
     networks:
-      - voltagent-data
+      - kaly-data
       - kapy-internal
       - worker-egress
     healthcheck:
@@ -198,7 +198,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import os, sys, time; st = os.stat('/var/run/voltagent/worker-healthy'); sys.exit(0 if (time.time() - st.st_mtime) <= 30.0 else 1)",
+          "import os, sys, time; st = os.stat('/var/run/kaly/worker-healthy'); sys.exit(0 if (time.time() - st.st_mtime) <= 30.0 else 1)",
         ]
       interval: 5s
       timeout: 5s
@@ -215,12 +215,12 @@ services:
     depends_on:
       kapy-migrate:
         condition: service_completed_successfully
-      voltagent-gateway:
+      kaly-gateway:
         condition: service_healthy
     environment:
       KAPY_DATABASE_URL: postgresql+psycopg://${KAPY_POSTGRES_USER:-kapy}:${KAPY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@kapy-postgres:5432/${KAPY_POSTGRES_DB:-kapy}
-      KAPY_VOLTAGENT_BASE_URL: http://voltagent-gateway:8000
-      KAPY_VOLTAGENT_API_TOKEN: ${VOLTAGENT_API_TOKEN:?Run ./deploy/scripts/init-env.sh first}
+      KAPY_KALY_BASE_URL: http://kaly-gateway:8000
+      KAPY_KALY_API_TOKEN: ${KALY_API_TOKEN:?Run ./deploy/scripts/init-env.sh first}
       KAPY_INTERNAL_TOKEN: ${KAPY_INTERNAL_TOKEN:?Run ./deploy/scripts/init-env.sh first}
       KAPY_SECRET_ENCRYPTION_KEY: ${KAPY_SECRET_ENCRYPTION_KEY:?Run ./deploy/scripts/init-env.sh first}
       KAPY_WEB_TOKEN: ${KAPY_WEB_TOKEN:-}
@@ -236,7 +236,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8001/readyz?check_voltagent=true', timeout=3); sys.exit(0 if r.status == 200 else 1)",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8001/readyz?check_kaly=true', timeout=3); sys.exit(0 if r.status == 200 else 1)",
         ]
       interval: 5s
       timeout: 5s
@@ -264,7 +264,7 @@ services:
       start_period: 5s
 
 networks:
-  voltagent-data:
+  kaly-data:
     internal: true
   kapy-data:
     internal: true
@@ -280,9 +280,9 @@ networks:
     driver: bridge
 
 volumes:
-  voltagent_pg_data:
-  voltagent_redis_data:
+  kaly_pg_data:
+  kaly_redis_data:
   kapy_pg_data:
-  voltagent_artifacts_data:
-  voltagent_worker_machines_data:
-  voltagent_worker_oar_data:
+  kaly_artifacts_data:
+  kaly_worker_machines_data:
+  kaly_worker_oar_data:

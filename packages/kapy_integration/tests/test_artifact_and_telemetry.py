@@ -13,12 +13,12 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic import SecretStr
 
 import kapy_integration.telemetry as telemetry_mod
+from kaly.spi import KalyMetrics, LocalFsArtifactStore, render_prometheus_metrics
 from kapy_integration import (
     KapyArtifactStore,
     KapyIntegrationSettings,
     KapyTelemetrySink,
 )
-from voltagent.spi import LocalFsArtifactStore, VoltAgentMetrics, render_prometheus_metrics
 
 from .conftest import spy_owned_async_clients
 
@@ -292,7 +292,7 @@ async def test_telemetry_sink_scrubs_secrets_preserves_tokens_and_attributes_own
     """KapyTelemetrySink delegates to OtelTelemetrySink with scrubbing and single shutdown."""
     span_exporter = _CountingSpanExporter()
     metric_reader = InMemoryMetricReader()
-    prom_metrics = VoltAgentMetrics()
+    prom_metrics = KalyMetrics()
 
     settings = KapyIntegrationSettings(otel_service_name="kapy-integration-test")
     sink = KapyTelemetrySink(
@@ -326,10 +326,10 @@ async def test_telemetry_sink_scrubs_secrets_preserves_tokens_and_attributes_own
     prom_bytes, _ = render_prometheus_metrics(sink.metrics)
     prom_text = prom_bytes.decode("utf-8")
     assert (
-        'voltagent_machine_idle_stops_total{backend_type="docker",machine_owner_rg_id="rg_owner"}'
+        'kaly_machine_idle_stops_total{backend_type="docker",machine_owner_rg_id="rg_owner"}'
         " 1.0"
     ) in prom_text
-    assert "voltagent_pending_work_queue_depth 4.0" in prom_text
+    assert "kaly_pending_work_queue_depth 4.0" in prom_text
     assert "sk-secret-do-not-leak" not in prom_text
     assert "internal-auth-token-secret" not in prom_text
 
@@ -356,7 +356,7 @@ async def test_telemetry_sink_scrubs_secrets_preserves_tokens_and_attributes_own
         for rm in metrics_data.resource_metrics
         for sm in rm.scope_metrics
         for m in sm.metrics
-        if m.name == "voltagent.usage.events"
+        if m.name == "kaly.usage.events"
         for pt in m.data.data_points  # type: ignore[union-attr]
     ]
     assert len(points) == 1
@@ -395,11 +395,11 @@ def test_telemetry_sink_forwards_otel_endpoint_and_service_name(
     monkeypatch.setattr(telemetry_mod, "OtelTelemetrySink", _spy_otel_sink)
     settings = KapyIntegrationSettings(
         otel_endpoint="http://otel-collector.local:4318/",
-        otel_service_name="voltagent-kapy-worker",
+        otel_service_name="kaly-kapy-worker",
     )
     sink = KapyTelemetrySink(settings)
     try:
         assert captured_kwargs["otlp_endpoint"] == "http://otel-collector.local:4318"
-        assert captured_kwargs["service_name"] == "voltagent-kapy-worker"
+        assert captured_kwargs["service_name"] == "kaly-kapy-worker"
     finally:
         sink.shutdown()

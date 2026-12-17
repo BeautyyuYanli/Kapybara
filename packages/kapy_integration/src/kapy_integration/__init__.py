@@ -1,4 +1,4 @@
-"""Independent Kapy Outbound SPI integration package loaded by VoltAgent at startup."""
+"""Independent Kapy Outbound SPI integration package loaded by Kaly at startup."""
 
 from __future__ import annotations
 

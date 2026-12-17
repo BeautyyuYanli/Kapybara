@@ -2,7 +2,7 @@
 
 Kapy's independent database stores strictly four Kapy-owned tables:
 ``kapy_providers``, ``kapy_machine_profiles``, ``kapy_agents``, and
-``kapy_channel_bookmarks``. VoltAgent messages, thread events, checkpoints, and
+``kapy_channel_bookmarks``. Kaly messages, thread events, checkpoints, and
 machine runtime state are never persisted or duplicated here.
 """
 
@@ -81,8 +81,8 @@ def compute_agent_snapshot_hash(
 ) -> str:
     """Compute the deterministic ``sha256:<digest>`` for an agent's config.
 
-    Returned as ``config_hash`` from ``POST /internal/voltagent/wake-admission``
-    so VoltAgent detects turn-boundary configuration changes (LD-9) solely from
+    Returned as ``config_hash`` from ``POST /internal/kaly/wake-admission``
+    so Kaly detects turn-boundary configuration changes (LD-9) solely from
     execution-affecting fields.
     """
     payload = {
@@ -173,7 +173,7 @@ class KapyMachineProfile(SQLModel, table=True):
 
 
 class KapyAgent(SQLModel, table=True):
-    """Agent preset owned by Kapy and passed to VoltAgent as opaque ``profile_id``.
+    """Agent preset owned by Kapy and passed to Kaly as opaque ``profile_id``.
 
     ``active_snapshot_hash`` must be recomputed via ``recompute_snapshot_hash()``
     on every create or update affecting execution configuration (including when
@@ -256,7 +256,7 @@ class KapyAgent(SQLModel, table=True):
 
 
 class KapyChannelBookmark(SQLModel, table=True):
-    """Thin UI sidebar navigation bookmark for a VoltAgent Channel.
+    """Thin UI sidebar navigation bookmark for a Kaly Channel.
 
     Intentionally stores only ``channel_id``, ``resource_group_id``, ``title``,
     and timestamps—never message contents, thread states, or runtime events.

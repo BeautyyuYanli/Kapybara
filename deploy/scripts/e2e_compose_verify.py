@@ -6,18 +6,18 @@
 #     "websockets>=15,<17",
 # ]
 # ///
-"""Live production Docker Compose E2E verification suite for Kapy + VoltAgent v3.
+"""Live production Docker Compose E2E verification suite for Kapy + Kaly v3.
 
 Verifies a running production Compose stack strictly through the public Nginx edge
 (`http://<host>:<port>`) plus Docker topology, isolation, artifact-volume sharing,
-and Go `kapy daemon` (embedding `packages/voltagent-machine`) / zero-port Worker
+and Go `kapy daemon` (embedding `packages/kaly-machine`) / zero-port Worker
 invariants via `docker inspect` / `docker exec`:
 1. Topology & isolation invariants (7 healthy services, 2 exited-0 migration jobs,
-   non-root runtimes, zero dev/build toolchains, zero-port `voltagent-worker`,
-   real `opensol` + `kapy_integration` + Go `kapy` binary with no `voltagent-machine` binary,
+   non-root runtimes, zero dev/build toolchains, zero-port `kaly-worker`,
+   real `opensol` + `kapy_integration` + Go `kapy` binary with no `kaly-machine` binary,
    isolated `kapy-backend`, zero host ports on backend/data services).
 2. Frontend Vue SPA delivery (root + nested SPA route fallback), single immutable
-   `Cache-Control` & security headers, and `/api/healthz` + `/api/readyz?check_voltagent=true`.
+   `Cache-Control` & security headers, and `/api/healthz` + `/api/readyz?check_kaly=true`.
 3. Ephemeral mock OpenAI streaming container on `<project>_worker-egress` validating
    decrypted `Authorization: Bearer` credentials and `X-E2E-Run` extra headers
    (guaranteed removal in context manager `finally`).
@@ -27,9 +27,9 @@ invariants via `docker inspect` / `docker exec`:
    - Direct Machine E2E across split `gateway -> Redis RPC -> worker` (`opensol` +
      live Go `kapy daemon` process & `proxy.sock` proof): create, mount, exec,
      files write/list/read/upload/download, keep-awake, snapshot create, cross-container
-     HMAC blob download through `voltagent-gateway`, and snapshot delete.
+     HMAC blob download through `kaly-gateway`, and snapshot delete.
    - Live Agent Turn E2E across all containers: deliver -> Worker `SKIP LOCKED` claim ->
-     Kapy `/internal/voltagent/wake-admission` -> authenticated mock LLM SSE ->
+     Kapy `/internal/kaly/wake-admission` -> authenticated mock LLM SSE ->
      `ephemeral_delta` & committed `live_event` over `WS /api/stream` -> verify non-target
      `thread_b` stays idle -> reconnect `after_seq` lossless replay -> FTS search ->
      credits `auto_wake_paused` toggle/restore -> `PATCH /api/agents/{id}` `config_changed`.
@@ -59,27 +59,27 @@ import httpx
 import websockets
 
 LONG_RUNNING_SERVICES: tuple[str, ...] = (
-    "voltagent-postgres",
-    "voltagent-redis",
+    "kaly-postgres",
+    "kaly-redis",
     "kapy-postgres",
-    "voltagent-gateway",
-    "voltagent-worker",
+    "kaly-gateway",
+    "kaly-worker",
     "kapy-backend",
     "kapy-frontend",
 )
-MIGRATION_SERVICES: tuple[str, ...] = ("voltagent-migrate", "kapy-migrate")
+MIGRATION_SERVICES: tuple[str, ...] = ("kaly-migrate", "kapy-migrate")
 APP_RUNTIME_SERVICES: tuple[str, ...] = (
-    "voltagent-gateway",
-    "voltagent-worker",
+    "kaly-gateway",
+    "kaly-worker",
     "kapy-backend",
     "kapy-frontend",
 )
 NO_HOST_PORT_SERVICES: tuple[str, ...] = (
-    "voltagent-postgres",
-    "voltagent-redis",
+    "kaly-postgres",
+    "kaly-redis",
     "kapy-postgres",
-    "voltagent-gateway",
-    "voltagent-worker",
+    "kaly-gateway",
+    "kaly-worker",
     "kapy-backend",
 )
 FORBIDDEN_BUILD_BINARIES: tuple[str, ...] = ("go", "cargo", "rustc", "gcc", "node", "npm", "uv")
@@ -163,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
         reply_body = f"MockProdReply({model}): acknowledged {marker}"
         full_reply = f"{prefix}{reply_body}"
 
-        # Emit multi-chunk SSE so VoltAgent streams ephemeral_delta before final commit.
+        # Emit multi-chunk SSE so Kaly streams ephemeral_delta before final commit.
         mid = len(prefix) + max(1, len(reply_body) // 2)
         part1 = full_reply[:mid]
         part2 = full_reply[mid:]
@@ -410,10 +410,10 @@ def verify_topology_and_isolation(
     )
     tracker.ok("topology.port_isolation", "only kapy-frontend publishes 8080/tcp")
 
-    # 4. voltagent-worker: zero exposed/listening TCP sockets, opensol + kapy + kapy daemon.
-    worker_cid = containers["voltagent-worker"]
+    # 4. kaly-worker: zero exposed/listening TCP sockets, opensol + kapy + kapy daemon.
+    worker_cid = containers["kaly-worker"]
     worker_exposed = inspected[worker_cid].get("Config", {}).get("ExposedPorts") or {}
-    check(not worker_exposed, f"voltagent-worker must have zero ExposedPorts, got {worker_exposed}")
+    check(not worker_exposed, f"kaly-worker must have zero ExposedPorts, got {worker_exposed}")
 
     # Every container on a user-defined Docker bridge network inherits Docker Engine's
     # embedded DNS listener (127.0.0.11 = 0B00007F, uid=0, not owned by any container PID).
@@ -466,8 +466,8 @@ def verify_topology_and_isolation(
             "python",
             "-c",
             (
-                "import opensol, voltagent, kapy_integration\n"
-                "from voltagent.spi.loader import load_integration\n"
+                "import opensol, kaly, kapy_integration\n"
+                "from kaly.spi.loader import load_integration\n"
                 "name = load_integration('kapy').name\n"
                 "if name != 'kapy':\n"
                 "    raise SystemExit(f'Unexpected integration name: {name!r}')\n"
@@ -485,24 +485,24 @@ def verify_topology_and_isolation(
             "-c",
             (
                 "import shutil\n"
-                "for forbidden in ('voltagent-machine', 'voltagent-daemon'):\n"
+                "for forbidden in ('kaly-machine', 'kaly-daemon'):\n"
                 "    if shutil.which(forbidden) is not None:\n"
                 "        raise SystemExit(f'Forbidden binary {forbidden} found in worker')\n"
-                "print('NO_VOLTAGENT_MACHINE_BIN')\n"
+                "print('NO_KALY_MACHINE_BIN')\n"
             ),
         ],
     ).stdout.strip()
-    check(absent_out == "NO_VOLTAGENT_MACHINE_BIN", f"Unexpected binary check: {absent_out!r}")
+    check(absent_out == "NO_KALY_MACHINE_BIN", f"Unexpected binary check: {absent_out!r}")
     tracker.ok(
         "topology.worker_zero_port_and_binaries",
-        "0 LISTEN sockets, opensol + kapy_integration + kapy daemon (no voltagent-machine bin) OK",
+        "0 LISTEN sockets, opensol + kapy_integration + kapy daemon (no kaly-machine bin) OK",
     )
 
     # 5. kapy-backend isolation: verify both find_spec is None AND direct ModuleNotFoundError.name.
     backend_cid = containers["kapy-backend"]
     isolation_script = (
         "import importlib, importlib.util\n"
-        "for mod in ('voltagent', 'kapy_integration'):\n"
+        "for mod in ('kaly', 'kapy_integration'):\n"
         "    if importlib.util.find_spec(mod) is not None:\n"
         "        raise SystemExit(f'Forbidden module spec present in kapy-backend: {mod}')\n"
         "    try:\n"
@@ -516,7 +516,7 @@ def verify_topology_and_isolation(
     )
     iso_out = docker_exec(backend_cid, ["python", "-c", isolation_script]).stdout.strip()
     check(iso_out == "ISOLATED", f"Unexpected backend isolation output: {iso_out!r}")
-    tracker.ok("topology.kapy_backend_isolation", "voltagent & kapy_integration absent")
+    tracker.ok("topology.kapy_backend_isolation", "kaly & kapy_integration absent")
 
     return containers
 
@@ -674,12 +674,12 @@ async def verify_edge_and_probes(client: httpx.AsyncClient, tracker: CheckTracke
     check(r_hz.status_code == 200, f"/api/healthz failed: {r_hz.status_code} {r_hz.text}")
     check(r_hz.json().get("status") == "ok", f"Unexpected /api/healthz payload: {r_hz.text}")
 
-    r_rz = await client.get("/api/readyz", params={"check_voltagent": "true"})
+    r_rz = await client.get("/api/readyz", params={"check_kaly": "true"})
     check(r_rz.status_code == 200, f"/api/readyz failed: {r_rz.status_code} {r_rz.text}")
     rz_body = r_rz.json()
     check(rz_body.get("checks", {}).get("database") == "ok", f"readyz DB not ok: {rz_body}")
-    check(rz_body.get("checks", {}).get("voltagent") == "ok", f"readyz voltagent not ok: {rz_body}")
-    tracker.ok("edge.health_and_readyz", "database=ok, voltagent=ok")
+    check(rz_body.get("checks", {}).get("kaly") == "ok", f"readyz kaly not ok: {rz_body}")
+    tracker.ok("edge.health_and_readyz", "database=ok, kaly=ok")
 
 
 def _verify_worker_daemon_running(
@@ -689,7 +689,7 @@ def _verify_worker_daemon_running(
     probe = (
         "import os, pathlib, stat, sys\n"
         "ns, mid = sys.argv[1], sys.argv[2]\n"
-        "runtime_dir = pathlib.Path('/var/lib/voltagent/machines') / ns / mid / 'runtime'\n"
+        "runtime_dir = pathlib.Path('/var/lib/kaly/machines') / ns / mid / 'runtime'\n"
         "sock_path = runtime_dir / 'proxy.sock'\n"
         "log_path = runtime_dir / 'daemon.stderr.log'\n"
         "if not sock_path.exists() or not stat.S_ISSOCK(sock_path.stat().st_mode):\n"
@@ -746,7 +746,7 @@ def _verify_worker_daemon_stopped(worker_cid: str, *, machine_id: str) -> None:
         "        continue\n"
         "    if (\n"
         "        parts\n"
-        "        and pathlib.Path(parts[0]).name in ('kapy', 'voltagent-machine')\n"
+        "        and pathlib.Path(parts[0]).name in ('kapy', 'kaly-machine')\n"
         "        and any(mid in arg for arg in parts)\n"
         "    ):\n"
         "        leaked.append((proc.name, parts))\n"
@@ -779,12 +779,12 @@ def _verify_cross_container_artifact_blob(
     signed_url = docker_exec(
         worker_cid, ["python", "-c", mint_script, namespace, snapshot_ref]
     ).stdout.strip()
-    expected_prefix = "http://voltagent-gateway:8000/v3/artifacts/blob/"
+    expected_prefix = "http://kaly-gateway:8000/v3/artifacts/blob/"
     check(
         signed_url.startswith(expected_prefix),
         f"Expected signed URL starting with {expected_prefix!r}, got {signed_url!r}",
     )
-    blob_path = signed_url.removeprefix("http://voltagent-gateway:8000")
+    blob_path = signed_url.removeprefix("http://kaly-gateway:8000")
 
     fetch_script = (
         "import sys, urllib.request\n"
@@ -859,7 +859,7 @@ async def verify_machine_rpc_and_snapshots(
 
     # Prove Go `kapy daemon` actually launched and served files/write (not silent fallback).
     _verify_worker_daemon_running(
-        containers["voltagent-worker"], namespace=namespace, machine_id=machine_id
+        containers["kaly-worker"], namespace=namespace, machine_id=machine_id
     )
 
     r_ls = await client.post(f"/api/machines/{machine_id}/files/list", json={"path": "notes"})
@@ -904,10 +904,10 @@ async def verify_machine_rpc_and_snapshots(
     check(snap_ref.startswith("artifact://"), f"Unexpected snapshot_ref: {r_snap.json()}")
     snap_id = snap_ref.removeprefix("artifact://")
 
-    # Verify cross-container shared voltagent_artifacts_data + HMAC signing secret on gateway.
+    # Verify cross-container shared kaly_artifacts_data + HMAC signing secret on gateway.
     _verify_cross_container_artifact_blob(
-        worker_cid=containers["voltagent-worker"],
-        gateway_cid=containers["voltagent-gateway"],
+        worker_cid=containers["kaly-worker"],
+        gateway_cid=containers["kaly-gateway"],
         namespace=namespace,
         snapshot_ref=snap_ref,
     )
@@ -1394,7 +1394,7 @@ async def run_live_e2e(
             check(r_th_b.status_code in (200, 201), f"create thread-b failed: {r_th_b.text}")
             thread_b_id = r_th_b.json()["thread_id"]
             tracker.ok(
-                "voltagent.rg_channel_bookmark_threads",
+                "kaly.rg_channel_bookmark_threads",
                 f"rg={rg_id}, ch={channel_id}, threads=({thread_a_id},{thread_b_id})",
             )
 
@@ -1440,7 +1440,7 @@ async def run_live_e2e(
             # Phase 4h-4i: Stage 2 retire (+ Worker GC + kapy daemon stopped) & Stage 3 tombstone.
             await verify_stage2_retire_and_stage3_tombstone(
                 client,
-                worker_cid=containers["voltagent-worker"],
+                worker_cid=containers["kaly-worker"],
                 rg_id=rg_id,
                 channel_id=channel_id,
                 thread_a_id=thread_a_id,
@@ -1454,7 +1454,7 @@ async def run_live_e2e(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Verify a live production Kapy + VoltAgent v3 Docker Compose deployment."
+        description="Verify a live production Kapy + Kaly v3 Docker Compose deployment."
     )
     parser.add_argument(
         "--project",

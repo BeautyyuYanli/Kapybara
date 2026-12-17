@@ -19,16 +19,16 @@ from typing import Any, Literal
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
-from kapy_integration import (
-    KapyIntegrationAdapter,
-    KapyIntegrationSettings,
-    build_adapter,
-)
-from voltagent.spi import (
+from kaly.spi import (
     AdmissionDeniedError,
     AdmissionRequest,
     AdmissionTransientError,
     StreamingModelGateway,
+)
+from kapy_integration import (
+    KapyIntegrationAdapter,
+    KapyIntegrationSettings,
+    build_adapter,
 )
 
 from .conftest import spy_owned_async_clients
@@ -182,7 +182,7 @@ async def test_live_loopback_http_server_end_to_end_contract(
                 )
                 return
 
-            # All /internal/voltagent/* routes enforce fail-closed X-Kapy-Internal-Token
+            # All /internal/kaly/* routes enforce fail-closed X-Kapy-Internal-Token
             if self.headers.get("X-Kapy-Internal-Token") != INTERNAL_TOKEN:
                 self._send_json(
                     401,
@@ -190,7 +190,7 @@ async def test_live_loopback_http_server_end_to_end_contract(
                 )
                 return
 
-            if self.path == "/internal/voltagent/wake-admission":
+            if self.path == "/internal/kaly/wake-admission":
                 try:
                     req_model = _N3WakeAdmissionRequest.model_validate_json(raw_body)
                 except ValidationError as exc:
@@ -252,7 +252,7 @@ async def test_live_loopback_http_server_end_to_end_contract(
                 self._send_json(200, resp_model.model_dump())
                 return
 
-            if self.path == "/internal/voltagent/actor-callbacks":
+            if self.path == "/internal/kaly/actor-callbacks":
                 try:
                     cb_model = _N3ActorCallbackRequest.model_validate_json(raw_body)
                 except ValidationError as exc:

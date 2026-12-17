@@ -6,7 +6,7 @@ import inspect
 from dataclasses import dataclass
 from typing import Any
 
-from voltagent.spi import IntegrationAdapter
+from kaly.spi import IntegrationAdapter
 
 from .admission import KapyAdmissionProvider
 from .artifact_store import KapyArtifactStore
@@ -62,9 +62,9 @@ def build_adapter(
     *,
     host_asgi_app: Any | None = None,
 ) -> KapyIntegrationAdapter:
-    """Build the ``KapyIntegrationAdapter`` registered under ``voltagent.integrations`` ('kapy').
+    """Build the ``KapyIntegrationAdapter`` registered under ``kaly.integrations`` ('kapy').
 
-    Invoked with zero arguments by ``voltagent.spi.loader.load_integration("kapy")``.
+    Invoked with zero arguments by ``kaly.spi.loader.load_integration("kapy")``.
     Succeeds even when ``KAPY_INTEGRATION_INTERNAL_TOKEN`` is unset; fail-closed
     token validation executes on internal Kapy HTTP calls.
     """

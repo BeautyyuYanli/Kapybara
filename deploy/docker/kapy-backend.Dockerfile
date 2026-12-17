@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Production multi-stage image for kapy-migrate and kapy-backend.
-# Enforces strict package isolation: never copies or installs apps/voltagent/server
+# Enforces strict package isolation: never copies or installs apps/kaly/server
 # or packages/kapy_integration, omits all dev/build toolchains from runtime, and runs
 # as non-root UID 10002.
 

@@ -372,7 +372,7 @@ describe("KapyStreamClient state machine", () => {
     sockets[0].triggerMessage({
       type: "error",
       code: "upstream_unavailable",
-      message: "VoltAgent unreachable",
+      message: "Kaly unreachable",
     });
     sockets[0].triggerClose(1011, "upstream_unavailable");
     expect(client.reconnectAttempt.value).toBe(1);
@@ -388,7 +388,7 @@ describe("KapyStreamClient state machine", () => {
     sockets[1].triggerMessage({
       type: "error",
       code: "upstream_unavailable",
-      message: "VoltAgent unreachable",
+      message: "Kaly unreachable",
     });
     sockets[1].triggerClose(1011, "upstream_unavailable");
     expect(client.reconnectAttempt.value).toBe(2);

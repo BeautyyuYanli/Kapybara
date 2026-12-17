@@ -1,8 +1,8 @@
 """Internal SPI callback endpoints called by ``packages/kapy_integration``.
 
-All routes under ``/internal/voltagent/*`` are protected fail-closed by
-``X-Kapy-Internal-Token``. Neither endpoint imports ``voltagent.*`` or
-``kapy_integration.*``, keeping Kapy and VoltAgent decoupled across an explicit
+All routes under ``/internal/kaly/*`` are protected fail-closed by
+``X-Kapy-Internal-Token``. Neither endpoint imports ``kaly.*`` or
+``kapy_integration.*``, keeping Kapy and Kaly decoupled across an explicit
 HTTP boundary.
 """
 
@@ -30,8 +30,8 @@ from .schemas import (
 logger = logging.getLogger("kapy.api.internal")
 
 router = APIRouter(
-    prefix="/internal/voltagent",
-    tags=["internal-voltagent"],
+    prefix="/internal/kaly",
+    tags=["internal-kaly"],
     dependencies=[Depends(require_internal_auth)],
 )
 
@@ -52,17 +52,17 @@ async def wake_admission(
     repo: Annotated[KapyRepository, Depends(get_repository)],
     secrets: Annotated[SecretManager, Depends(get_secret_manager)],
 ) -> WakeAdmissionResponse | JSONResponse:
-    """Resolve active agent config snapshot and ephemeral credentials for VoltAgent (LD-6/LD-9).
+    """Resolve active agent config snapshot and ephemeral credentials for Kaly (LD-6/LD-9).
 
     Error codes:
     - ``404`` ``agent_not_found``: ``profile_id`` omitted or unknown in ``kapy_agents``
-      (permanent denial -> VoltAgent ``admission_denied``).
+      (permanent denial -> Kaly ``admission_denied``).
     - ``403`` ``agent_archived``: agent ``status != "active"``
-      (permanent denial -> VoltAgent ``admission_denied``).
+      (permanent denial -> Kaly ``admission_denied``).
     - ``404`` ``provider_not_found``: linked ``kapy_providers`` record missing
       (permanent denial).
     - ``503`` ``secret_resolution_failed``: ``env://``, ``file://``, or Fernet
-      ``enc:v1:`` resolution failed (transient -> VoltAgent exponential backoff).
+      ``enc:v1:`` resolution failed (transient -> Kaly exponential backoff).
 
     Success (``200``) response shape enforces LD-6 separation:
     - ``runtime_config["provider"]`` carries only ``{id, name, kind, base_url}``
@@ -193,9 +193,9 @@ async def wake_admission(
 
 @router.post("/actor-callbacks", response_model=ActorCallbackResponse)
 async def actor_callbacks(body: ActorCallbackRequest) -> ActorCallbackResponse:
-    """Receive and log VoltAgent ExecutionActor callbacks idempotently without DB persistence."""
+    """Receive and log Kaly ExecutionActor callbacks idempotently without DB persistence."""
     logger.info(
-        "voltagent_actor_callback_received",
+        "kaly_actor_callback_received",
         extra={
             "event_type": body.event_type,
             "event_id": body.event_id,

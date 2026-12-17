@@ -82,7 +82,7 @@ const keepAwakeSeconds = ref("300");
 const keepAwakeResult = ref<MachineKeepAwakeResponse | null>(null);
 const runningKeepAwake = ref(false);
 
-// VoltAgent API v3 exposes create/delete snapshot endpoints without a list
+// Kaly API v3 exposes create/delete snapshot endpoints without a list
 // endpoint, so snapshots created in this browser session are tracked locally
 // alongside the manual delete-by-snapshot_id input.
 const snapshotLabel = ref("");
@@ -344,7 +344,7 @@ async function submitCreateMachine(): Promise<void> {
     const selectedProfile = machineProfiles.value.find(
       (p) => p.id === selectedProfileId.value,
     );
-    // VoltAgent CreateMachineRequest uses `extra="forbid"`; map Machine Profile
+    // Kaly CreateMachineRequest uses `extra="forbid"`; map Machine Profile
     // settings into allowed `options` rather than sending unsupported top-level keys.
     let mergedOptions: Record<string, unknown> | undefined;
     if (selectedProfile) {
@@ -475,7 +475,7 @@ async function handleDeleteSnapshot(snapshotId: string): Promise<void> {
   if (!raw) {
     return;
   }
-  // VoltAgent returns `artifact://<id>` in `snapshot_id`/`snapshot_ref`, while
+  // Kaly returns `artifact://<id>` in `snapshot_id`/`snapshot_ref`, while
   // `DELETE /api/snapshots/{snapshot_id}` matches a single path segment without the scheme.
   const normalizedId = raw.replace(/^artifact:\/\//, "");
   snapshotBusy.value = true;

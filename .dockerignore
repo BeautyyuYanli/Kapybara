@@ -44,11 +44,11 @@ build
 *.sqlite3
 *.sqlite3-*
 *.log
-.voltagent-data
-**/.voltagent-data
+.kaly-data
+**/.kaly-data
 
 # Python test suites not required for production wheels
-apps/voltagent/server/tests
+apps/kaly/server/tests
 apps/kapy/backend/tests
 packages/kapy_integration/tests
 packages/opensol/bindings/python/tests

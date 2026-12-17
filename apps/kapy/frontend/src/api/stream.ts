@@ -1,5 +1,5 @@
 /**
- * Multiplexed WebSocket client for `WS /api/stream` (relayed to VoltAgent `WS /v3/stream`).
+ * Multiplexed WebSocket client for `WS /api/stream` (relayed to Kaly `WS /v3/stream`).
  *
  * State machine & protocol invariants (LD-1, LD-10):
  * - Connects to relative `ws(s)://<host>/api/stream` with zero query parameters
@@ -74,7 +74,7 @@ export interface SubscriptionError {
 export interface SubscribeOptions {
   /** Caller-chosen subscription ID (auto-generated as `sub_<n>` when omitted). */
   subId?: string;
-  /** Canonical VoltAgent stream target (`channel`, `thread`, or `resource_group`). */
+  /** Canonical Kaly stream target (`channel`, `thread`, or `resource_group`). */
   target: StreamTarget;
   /** Starting cursor (defaults to `0`; clamped to `>= 0`). */
   afterSeq?: number;
@@ -517,9 +517,9 @@ export class KapyStreamClient {
   }
 
   /**
-   * Mark upstream VoltAgent relay healthy and reset reconnect backoff.
+   * Mark upstream Kaly relay healthy and reset reconnect backoff.
    * Deferred past local `auth_ok` because `kapy-backend` emits `auth_ok` before
-   * dialing upstream `WS /v3/stream` and closes `1011` if VoltAgent is unreachable.
+   * dialing upstream `WS /v3/stream` and closes `1011` if Kaly is unreachable.
    */
   private markUpstreamConfirmed(): void {
     if (this.upstreamConfirmed) {

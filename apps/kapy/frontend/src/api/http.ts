@@ -2,8 +2,8 @@
  * Typed HTTP client for all Kapy backend `/api/*` endpoints.
  *
  * Boundary invariants:
- * - Calls only `/api/*` on `kapy-backend`; never contacts VoltAgent directly
- *   and never receives `KAPY_VOLTAGENT_API_TOKEN` or provider secrets.
+ * - Calls only `/api/*` on `kapy-backend`; never contacts Kaly directly
+ *   and never receives `KAPY_KALY_API_TOKEN` or provider secrets.
  * - Percent-encodes every dynamic path segment with `encodeURIComponent`.
  * - Injects `Authorization: Bearer <token>` only when a non-empty web token
  *   is configured, and invokes `onUnauthorized` on HTTP `401` before throwing.
@@ -295,7 +295,7 @@ function toArrayBufferPayload(body: File | Blob | Uint8Array | ArrayBuffer): Bod
 }
 
 /**
- * Stateless HTTP client covering Kapy's `/api/*` CRUD and VoltAgent v3 proxy routes.
+ * Stateless HTTP client covering Kapy's `/api/*` CRUD and Kaly v3 proxy routes.
  *
  * Shared contract across all methods:
  * - Dynamic path segments are percent-encoded with `encodeURIComponent`.
@@ -532,7 +532,7 @@ export class KapyHttpClient {
   }
 
   // -------------------------------------------------------------------------
-  // VoltAgent Proxy: ResourceGroups (`/api/resource-groups`)
+  // Kaly Proxy: ResourceGroups (`/api/resource-groups`)
   // -------------------------------------------------------------------------
 
   createResourceGroup(payload: ResourceGroupCreateRequest = {}): Promise<ResourceGroup> {
@@ -566,11 +566,11 @@ export class KapyHttpClient {
   }
 
   // -------------------------------------------------------------------------
-  // VoltAgent Proxy: Channels (`/api/channels`)
+  // Kaly Proxy: Channels (`/api/channels`)
   // -------------------------------------------------------------------------
 
   /**
-   * Create a VoltAgent Channel. Optional `title` (`<= 255` chars) is stripped by
+   * Create a Kaly Channel. Optional `title` (`<= 255` chars) is stripped by
    * `kapy-backend` before forwarding and persisted locally in `kapy_channel_bookmarks`.
    */
   createChannel(payload: ChannelCreateRequest): Promise<Channel> {
@@ -602,7 +602,7 @@ export class KapyHttpClient {
     });
   }
 
-  /** Remove a channel member via optional JSON body and/or query parameters forwarded to VoltAgent. */
+  /** Remove a channel member via optional JSON body and/or query parameters forwarded to Kaly. */
   deleteChannelMember(
     channelId: string,
     payload?: ChannelMemberMutationRequest,
@@ -664,11 +664,11 @@ export class KapyHttpClient {
   }
 
   // -------------------------------------------------------------------------
-  // VoltAgent Proxy: Threads (`/api/threads`)
+  // Kaly Proxy: Threads (`/api/threads`)
   // -------------------------------------------------------------------------
 
   /**
-   * Create a VoltAgent Thread. When VoltAgent returns `channel_id` and
+   * Create a Kaly Thread. When Kaly returns `channel_id` and
    * `resource_group_id`, `kapy-backend` ensures a thin bookmark exists without
    * overwriting any existing bookmark title.
    */
@@ -757,7 +757,7 @@ export class KapyHttpClient {
   }
 
   // -------------------------------------------------------------------------
-  // VoltAgent Proxy: Machines & Snapshots (`/api/machines`, `/api/snapshots`)
+  // Kaly Proxy: Machines & Snapshots (`/api/machines`, `/api/snapshots`)
   // -------------------------------------------------------------------------
 
   createMachine(groupId: string, payload: MachineCreateRequest): Promise<Machine> {
@@ -931,7 +931,7 @@ export class KapyHttpClient {
   }
 
   // -------------------------------------------------------------------------
-  // VoltAgent Proxy: Search & Governance (`/api/messages/search`, `/api/revocations`, `/api/tombstones`)
+  // Kaly Proxy: Search & Governance (`/api/messages/search`, `/api/revocations`, `/api/tombstones`)
   // -------------------------------------------------------------------------
 
   /** Search messages within authorized RG/channel scope, normalizing array or envelope responses. */

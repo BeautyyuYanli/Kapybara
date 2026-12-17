@@ -1,13 +1,13 @@
 [tool.uv.workspace]
 members = [
-    "apps/voltagent/server",
+    "apps/kaly/server",
     "apps/kapy/backend",
     "packages/kapy_integration",
     "packages/mcp_gateway",
 ]
 
 [tool.uv.sources]
-voltagent-server = { workspace = true }
+kaly-server = { workspace = true }
 kapy-backend = { workspace = true }
 kapy-integration = { workspace = true }
 kapy-mcp-gateway = { workspace = true }
@@ -20,19 +20,19 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["voltagent", "kapy", "kapy_integration", "mcp_gateway"]
+known-first-party = ["kaly", "kapy", "kapy_integration", "mcp_gateway"]
 
 [tool.pyrefly]
 project-includes = [
-    "apps/voltagent/server/src",
-    "apps/voltagent/server/tests",
+    "apps/kaly/server/src",
+    "apps/kaly/server/tests",
     "apps/kapy/backend/src",
     "apps/kapy/backend/tests",
     "packages/kapy_integration/src",
     "packages/kapy_integration/tests",
 ]
 search-path = [
-    "apps/voltagent/server/src",
+    "apps/kaly/server/src",
     "apps/kapy/backend/src",
     "packages/kapy_integration/src",
 ]

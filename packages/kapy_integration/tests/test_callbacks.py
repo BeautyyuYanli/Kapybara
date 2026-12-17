@@ -77,7 +77,7 @@ async def test_emit_200_forwards_explicit_and_generated_ids() -> None:
     assert len(received) == 3
     for entry in received:
         assert entry["method"] == "POST"
-        assert entry["url"] == "http://kapy.test:8001/internal/voltagent/actor-callbacks"
+        assert entry["url"] == "http://kapy.test:8001/internal/kaly/actor-callbacks"
         assert entry["token"] == "kapy-cbk-internal-secret"
 
     assert received[0]["body"]["event_id"] == "evt_explicit_1"

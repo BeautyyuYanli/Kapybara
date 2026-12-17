@@ -1,7 +1,7 @@
 """Independent lightweight SQLModel database layer for Kapy.
 
 Stores only Kapy-owned product configuration (providers, machine profiles,
-agents) and thin channel bookmarks. Never duplicates VoltAgent runtime state.
+agents) and thin channel bookmarks. Never duplicates Kaly runtime state.
 Importing this package registers all four SQLModel tables on ``target_metadata``
 so Alembic autogenerate and runtime initialization see the complete schema.
 """

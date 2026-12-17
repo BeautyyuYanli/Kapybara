@@ -4,7 +4,7 @@
   ``Authorization: Bearer <token>`` using constant-time comparison.
 - ``WS /api/stream``: first-frame JSON authentication
   ``{"type": "auth", "token": "..."}`` -> ``{"type": "auth_ok"}`` (or ``4001``).
-- ``/internal/voltagent/*``: strictly fail-closed ``X-Kapy-Internal-Token``
+- ``/internal/kaly/*``: strictly fail-closed ``X-Kapy-Internal-Token``
   validated with constant-time comparison (always ``401`` when unset).
 """
 
@@ -63,7 +63,7 @@ async def require_internal_auth(
         str | None, Header(alias="X-Kapy-Internal-Token")
     ] = None,
 ) -> None:
-    """Enforce fail-closed ``X-Kapy-Internal-Token`` auth on ``/internal/voltagent/*``."""
+    """Enforce fail-closed ``X-Kapy-Internal-Token`` auth on ``/internal/kaly/*``."""
     settings: KapySettings = request.app.state.settings
     if settings.internal_token is None or not x_kapy_internal_token:
         raise UnauthorizedError("Invalid or missing internal token")
@@ -116,7 +116,7 @@ async def authenticate_websocket(
       replies ``{"type": "auth_ok"}`` on constant-time match, or rejects
       timeouts, binary frames, malformed JSON, and invalid tokens with ``4001``.
     - When ``KAPY_WEB_TOKEN`` is unset: waits for the client's first frame
-      before opening the upstream VoltAgent stream so an optional
+      before opening the upstream Kaly stream so an optional
       ``{"type": "auth", ...}`` frame can be answered with ``{"type": "auth_ok"}``
       and never leaked upstream; any non-auth text frame (such as ``subscribe``
       or ``ping``) is returned in ``initial_frames`` for immediate relay, while
@@ -167,7 +167,7 @@ async def authenticate_websocket(
         return (True, [])
 
     # Unauthenticated local-dev mode: wait for first client frame so an optional
-    # auth handshake is answered locally and never forwarded to VoltAgent /v3/stream.
+    # auth handshake is answered locally and never forwarded to Kaly /v3/stream.
     try:
         message = await websocket.receive()
     except WebSocketDisconnect:

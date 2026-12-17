@@ -3,8 +3,8 @@
  *
  * Strictly mirrors:
  * - Kapy-owned CRUD schemas in `apps/kapy/backend/src/kapy/api/schemas.py`
- * - VoltAgent v3 proxied runtime primitives in `design/voltagent/05-interfaces.md`
- *   and `design/voltagent/03-egress-and-messaging.md`
+ * - Kaly v3 proxied runtime primitives in `design/kaly/05-interfaces.md`
+ *   and `design/kaly/03-egress-and-messaging.md`
  *
  * PATCH invariants (enforced by `kapy-backend` Pydantic models):
  * - Omitted properties leave stored values unchanged.
@@ -185,7 +185,7 @@ export interface BookmarkResponse {
 }
 
 // ---------------------------------------------------------------------------
-// 2. VoltAgent v3 Proxied Primitives
+// 2. Kaly v3 Proxied Primitives
 // ---------------------------------------------------------------------------
 
 export type ResourceGroupStatus = "active" | "retired";
@@ -249,7 +249,7 @@ export interface Channel {
 
 export interface ChannelCreateRequest {
   resource_group_id: string;
-  /** Kapy-only bookmark title stripped by `kapy-backend` before forwarding to VoltAgent. */
+  /** Kapy-only bookmark title stripped by `kapy-backend` before forwarding to Kaly. */
   title?: string;
   dispatch_policy?: DispatchPolicy;
   default_responder?: string | null;
@@ -641,7 +641,7 @@ export interface StreamTarget {
 /**
  * Kapy-edge-only first-frame WebSocket authentication message consumed locally
  * by `apps/kapy/backend/src/kapy/api/auth.py` and never forwarded upstream to
- * VoltAgent `WS /v3/stream`.
+ * Kaly `WS /v3/stream`.
  */
 export interface StreamAuthFrame {
   type: "auth";

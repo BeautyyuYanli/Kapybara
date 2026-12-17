@@ -104,10 +104,10 @@ func TestDaemonRunsEndToEndWithKapyEnvPrecedence(t *testing.T) {
 		t.Fatalf("mkdir filesRoot: %v", err)
 	}
 
-	// Verify KAPY_DAEMON_* takes precedence over VOLTAGENT_MACHINE_*.
+	// Verify KAPY_DAEMON_* takes precedence over KALY_MACHINE_*.
 	env := map[string]string{
 		"KAPY_DAEMON_CONTROL_TOKEN":       "kapy-secret-token",
-		"VOLTAGENT_MACHINE_CONTROL_TOKEN": "voltagent-fallback-token",
+		"KALY_MACHINE_CONTROL_TOKEN": "kaly-fallback-token",
 		"KAPY_DAEMON_CONTROL_LISTEN":         "127.0.0.1:0",
 		"KAPY_DAEMON_PROXY_LISTEN":           "127.0.0.1:0",
 		"KAPY_DAEMON_RUNTIME_DIR":            runtimeDir,
@@ -168,9 +168,9 @@ func TestDaemonRunsEndToEndWithKapyEnvPrecedence(t *testing.T) {
 		t.Fatalf("unexpected /healthz response: status=%d body=%v", resp.StatusCode, health)
 	}
 
-	// 2. Fallback VOLTAGENT_MACHINE_CONTROL_TOKEN is rejected because KAPY_DAEMON_CONTROL_TOKEN won.
+	// 2. Fallback KALY_MACHINE_CONTROL_TOKEN is rejected because KAPY_DAEMON_CONTROL_TOKEN won.
 	reqBad, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/files/list?path=.", nil)
-	reqBad.Header.Set("Authorization", "Bearer voltagent-fallback-token")
+	reqBad.Header.Set("Authorization", "Bearer kaly-fallback-token")
 	respBad, err := client.Do(reqBad)
 	if err != nil {
 		t.Fatalf("GET /v1/files/list (bad token): %v", err)

@@ -510,7 +510,7 @@ async function confirmArchiveChannel(): Promise<void> {
 // Quick Message Search
 // ---------------------------------------------------------------------------
 
-// VoltAgent `POST /v3/messages/search` requires a non-empty `message_kinds` filter
+// Kaly `POST /v3/messages/search` requires a non-empty `message_kinds` filter
 // scope, so prevent unchecking the last remaining kind.
 function toggleSearchKind(kind: MessageKind): void {
   if (searchKinds.value.includes(kind)) {

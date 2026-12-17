@@ -1,8 +1,8 @@
 """``AdmissionProvider`` SPI implementation calling Kapy's internal wake-admission endpoint.
 
-Communicates strictly over HTTP with ``POST {kapy_base_url}/internal/voltagent/wake-admission``
+Communicates strictly over HTTP with ``POST {kapy_base_url}/internal/kaly/wake-admission``
 authenticated via ``X-Kapy-Internal-Token``. Never imports ``kapy.*`` or accesses
-Kapy/VoltAgent databases directly.
+Kapy/Kaly databases directly.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel
 
-from voltagent.spi import (
+from kaly.spi import (
     AdmissionDeniedError,
     AdmissionProvider,
     AdmissionRequest,
@@ -31,12 +31,12 @@ from .config import KapyIntegrationSettings
 
 logger = logging.getLogger(__name__)
 
-_WAKE_ADMISSION_PATH = "/internal/voltagent/wake-admission"
+_WAKE_ADMISSION_PATH = "/internal/kaly/wake-admission"
 _MAX_DETAIL_CHARS = 500
 
 
 class _WakeAdmissionResponse(BaseModel):
-    """Wire schema for Kapy's ``200`` ``/internal/voltagent/wake-admission`` response."""
+    """Wire schema for Kapy's ``200`` ``/internal/kaly/wake-admission`` response."""
 
     config_hash: str
     runtime_config: dict[str, Any]
@@ -101,10 +101,10 @@ def _non_empty_str(value: Any) -> str | None:
 
 
 def _normalize_runtime_config(runtime_config: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize Kapy wire keys onto VoltAgent's expected runtime_config shape.
+    """Normalize Kapy wire keys onto Kaly's expected runtime_config shape.
 
-    Kapy's ``/internal/voltagent/wake-admission`` emits ``provider.kind`` and a
-    top-level string ``harness``, whereas VoltAgent core reads ``provider.type``
+    Kapy's ``/internal/kaly/wake-admission`` emits ``provider.kind`` and a
+    top-level string ``harness``, whereas Kaly core reads ``provider.type``
     and ``harness_type``. Original keys are preserved verbatim without mutating
     the caller's mapping.
     """

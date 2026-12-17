@@ -1,7 +1,7 @@
 """Pydantic schemas strictly for Kapy-owned CRUD and internal SPI endpoints.
 
-VoltAgent proxy endpoints under ``/api/*`` intentionally pass JSON payloads and
-responses through directly without duplicating VoltAgent DTO models.
+Kaly proxy endpoints under ``/api/*`` intentionally pass JSON payloads and
+responses through directly without duplicating Kaly DTO models.
 
 PATCH semantics across all ``*Update`` models:
 - Omitted fields are excluded by ``model_dump(exclude_unset=True)`` and leave
@@ -237,7 +237,7 @@ class AgentResponse(BaseModel):
 
 
 class BookmarkCreate(BaseModel):
-    """Payload to create a thin sidebar navigation bookmark for a VoltAgent Channel."""
+    """Payload to create a thin sidebar navigation bookmark for a Kaly Channel."""
 
     channel_id: str = Field(min_length=1, max_length=128)
     resource_group_id: str = Field(min_length=1, max_length=128)
@@ -269,7 +269,7 @@ class BookmarkResponse(BaseModel):
 
 
 # ------------------------------------------------------------------
-# Internal SPI (/internal/voltagent/*)
+# Internal SPI (/internal/kaly/*)
 # ------------------------------------------------------------------
 
 

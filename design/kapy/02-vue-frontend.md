@@ -1,6 +1,6 @@
-# Kapy 前端设计（`apps/kapy/frontend`）：Vue 3 直接呈现 VoltAgent 核心能力
+# Kapy 前端设计（`apps/kapy/frontend`）：Vue 3 直接呈现 Kaly 核心能力
 
-返回 Kapy 总览：[README.md](./README.md) · 后端设计：[01-backend-and-storage.md](./01-backend-and-storage.md) · VoltAgent v3 接口协议：[../voltagent/05-interfaces.md](../voltagent/05-interfaces.md)
+返回 Kapy 总览：[README.md](./README.md) · 后端设计：[01-backend-and-storage.md](./01-backend-and-storage.md) · Kaly v3 接口协议：[../kaly/05-interfaces.md](../kaly/05-interfaces.md)
 
 ---
 
@@ -9,15 +9,15 @@
 `apps/kapy/frontend/` 使用 **Vue 3 + TypeScript + Vite**（与仓库既有前端栈一致：`vue` 3.5+、`vue-router`、`vite`、`vue-tsc`、`vitest`）。
 
 核心原则：
-1. **零概念扭曲**：界面直接围绕 VoltAgent 的核心原语组织（`Channel` / `Thread` / `Machine` / `ResourceGroup`），不做冗余的业务概念包装；
-2. **单一数据源**：前端仅调用 `apps/kapy/backend` 的 `/api/*` 与 `WS /api/stream`，浏览器永不直接接触 `KAPY_VOLTAGENT_API_TOKEN` 或任何模型/沙盒密钥；
+1. **零概念扭曲**：界面直接围绕 Kaly 的核心原语组织（`Channel` / `Thread` / `Machine` / `ResourceGroup`），不做冗余的业务概念包装；
+2. **单一数据源**：前端仅调用 `apps/kapy/backend` 的 `/api/*` 与 `WS /api/stream`，浏览器永不直接接触 `KAPY_KALY_API_TOKEN` 或任何模型/沙盒密钥；
 3. **单 WS 多路复用 + 无损断线恢复**：维护按 `sub_id` 隔离的 `last_seq` 游标，在断线、`1001 going_away` 或 `4008 slow_consumer` 时自动重连并携带 `after_seq` 无损追平（**LD-1**）。
 
 ---
 
-## 2. 界面视图规划（4 个 VoltAgent 核心视图 + 1 个极简设置页）
+## 2. 界面视图规划（4 个 Kaly 核心视图 + 1 个极简设置页）
 
-| 视图 | 路由 | 直接呈现的 VoltAgent 核心能力 |
+| 视图 | 路由 | 直接呈现的 Kaly 核心能力 |
 | --- | --- | --- |
 | **1. Channels（主视图：1:1 与多 Agent 频道）** | `/channels/:channelId?` | - 侧边栏展示 `ResourceGroup` / `Channel` 书签列表与新建入口；<br/>- 消息时间线合并渲染 `chat`、`system`、`action_card` 与可折叠的 `execution_step`（工具调用与思考轨迹）；<br/>- Turn 运行中直接发送消息注入 `steer`（`when=now`），支持撤回未消费输入（`withdraw`）及 `cooperative` / `force` 取消（`cancel`）；<br/>- `action_card` 行内展示冻结参数与 **Approve（支持参数微调）/ Deny** 按钮（**LD-2**）；<br/>- 一键向当前 `Channel` 添加第 2..N 个 `member` `Thread`，无缝升级为多 Agent `@mention` 协作频道（**LD-11**） |
 | **2. Thread Inspector（右栏 / 抽屉）** | 嵌于 Channel 视图 | - 展示每个 `Thread` 的 4 态状态（`idle \| running \| interrupted \| archived`）、`profile_id`、`last_config_hash`、`harness`（`pydantic_ai \| oar`）与挂载的 `Machine` 列表；<br/>- 提供手动 **`compact`**、**`rebuild-context`**（演示丢弃 `Checkpoint` 从 `Channel` 重建上下文）与单 Thread **`archive`** 操作 |

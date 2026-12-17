@@ -1,6 +1,6 @@
-"""``TelemetrySink`` SPI implementation delegating to VoltAgent's ``OtelTelemetrySink``.
+"""``TelemetrySink`` SPI implementation delegating to Kaly's ``OtelTelemetrySink``.
 
-Composes ``voltagent.spi.OtelTelemetrySink`` without importing ``opentelemetry.*``
+Composes ``kaly.spi.OtelTelemetrySink`` without importing ``opentelemetry.*``
 directly inside ``packages/kapy_integration``. ``OtelTelemetrySink.record_usage()``
 enforces ``scrub_telemetry_attributes`` on every call so credentials are redacted,
 LLM token counters are preserved, and ``machine_owner_rg_id`` billing attribution
@@ -12,10 +12,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from voltagent.spi import (
+from kaly.spi import (
+    KalyMetrics,
     OtelTelemetrySink,
     TelemetrySink,
-    VoltAgentMetrics,
 )
 
 from .config import KapyIntegrationSettings
@@ -28,7 +28,7 @@ class KapyTelemetrySink(TelemetrySink):
         self,
         settings: KapyIntegrationSettings | None = None,
         *,
-        metrics: VoltAgentMetrics | None = None,
+        metrics: KalyMetrics | None = None,
         span_exporter: Any = None,
         metric_reader: Any = None,
     ) -> None:
@@ -43,8 +43,8 @@ class KapyTelemetrySink(TelemetrySink):
         )
 
     @property
-    def metrics(self) -> VoltAgentMetrics:
-        """Prometheus ``VoltAgentMetrics`` instance updated by this sink."""
+    def metrics(self) -> KalyMetrics:
+        """Prometheus ``KalyMetrics`` instance updated by this sink."""
         return self._sink.metrics
 
     async def record_usage(self, *, metrics: Mapping[str, Any]) -> None:

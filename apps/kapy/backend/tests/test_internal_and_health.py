@@ -1,4 +1,4 @@
-"""Internal VoltAgent SPI callback, fail-closed auth, persistence, health, and logging tests."""
+"""Internal Kaly SPI callback, fail-closed auth, persistence, health, and logging tests."""
 
 from __future__ import annotations
 
@@ -24,14 +24,14 @@ def test_internal_routes_fail_closed_when_token_unset_or_invalid(tmp_path: Path)
     with TestClient(app_unset) as client:
         for headers in ({}, {"X-Kapy-Internal-Token": "anything"}):
             r1 = client.post(
-                "/internal/voltagent/wake-admission",
+                "/internal/kaly/wake-admission",
                 json={"resource_group_id": "rg_1", "thread_id": "th_1", "profile_id": "agt_1"},
                 headers=headers,
             )
             assert r1.status_code == 401
             assert r1.json()["code"] == "unauthorized"
             r2 = client.post(
-                "/internal/voltagent/actor-callbacks",
+                "/internal/kaly/actor-callbacks",
                 json={"event_type": "turn_ended", "payload": {}},
                 headers=headers,
             )
@@ -43,7 +43,7 @@ def test_internal_routes_fail_closed_when_token_unset_or_invalid(tmp_path: Path)
     with TestClient(app_set) as client:
         for bad_headers in ({}, {"X-Kapy-Internal-Token": "wrong"}):
             wake_resp = client.post(
-                "/internal/voltagent/wake-admission",
+                "/internal/kaly/wake-admission",
                 json={"resource_group_id": "rg_1", "thread_id": "th_1", "profile_id": "agt_1"},
                 headers=bad_headers,
             )
@@ -51,7 +51,7 @@ def test_internal_routes_fail_closed_when_token_unset_or_invalid(tmp_path: Path)
             assert wake_resp.json()["code"] == "unauthorized"
 
             cb_resp = client.post(
-                "/internal/voltagent/actor-callbacks",
+                "/internal/kaly/actor-callbacks",
                 json={"event_type": "turn_ended", "payload": {}},
                 headers=bad_headers,
             )
@@ -68,7 +68,7 @@ def test_internal_routes_fail_closed_when_token_unset_or_invalid(tmp_path: Path)
         good_headers = {"X-Kapy-Internal-Token": "top-secret-internal"}
         for _ in range(2):
             ok = client.post(
-                "/internal/voltagent/actor-callbacks",
+                "/internal/kaly/actor-callbacks",
                 json=payload,
                 headers=good_headers,
             )
@@ -94,7 +94,7 @@ def test_wake_admission_full_decision_matrix(
     with TestClient(app) as client:
         # Missing profile_id -> 404 agent_not_found
         r_missing_pid = client.post(
-            "/internal/voltagent/wake-admission",
+            "/internal/kaly/wake-admission",
             json={"resource_group_id": "rg_1", "thread_id": "th_1"},
             headers=internal_headers,
         )
@@ -103,7 +103,7 @@ def test_wake_admission_full_decision_matrix(
 
         # Unknown agent -> 404 agent_not_found
         r_unknown = client.post(
-            "/internal/voltagent/wake-admission",
+            "/internal/kaly/wake-admission",
             json={"resource_group_id": "rg_1", "thread_id": "th_1", "profile_id": "agt_missing"},
             headers=internal_headers,
         )
@@ -150,7 +150,7 @@ def test_wake_admission_full_decision_matrix(
         # Allowed wake-admission -> 200 with complete runtime_config and ephemeral_credentials.
         before = time.time()
         admit = client.post(
-            "/internal/voltagent/wake-admission",
+            "/internal/kaly/wake-admission",
             json={
                 "namespace": "default",
                 "resource_group_id": "rg_1",
@@ -210,7 +210,7 @@ def test_wake_admission_full_decision_matrix(
             json={"system_prompt": "Help even more clearly."},
         ).json()
         admit_v2 = client.post(
-            "/internal/voltagent/wake-admission",
+            "/internal/kaly/wake-admission",
             json={
                 "resource_group_id": "rg_1",
                 "thread_id": "th_1",
@@ -232,7 +232,7 @@ def test_wake_admission_full_decision_matrix(
             json={"api_key_ref": "env://KAPY_TEST_ADMISSION_ENV_KEY"},
         )
         r_secret_fail = client.post(
-            "/internal/voltagent/wake-admission",
+            "/internal/kaly/wake-admission",
             json={"resource_group_id": "rg_1", "thread_id": "th_1", "profile_id": agent["id"]},
             headers=internal_headers,
         )
@@ -241,7 +241,7 @@ def test_wake_admission_full_decision_matrix(
 
         monkeypatch.setenv("KAPY_TEST_ADMISSION_ENV_KEY", "sk-resolved-from-env")
         r_env_ok = client.post(
-            "/internal/voltagent/wake-admission",
+            "/internal/kaly/wake-admission",
             json={"resource_group_id": "rg_1", "thread_id": "th_1", "profile_id": agent["id"]},
             headers=internal_headers,
         )
@@ -257,7 +257,7 @@ def test_wake_admission_full_decision_matrix(
         )
         client.patch(f"/api/agents/{agent['id']}", json={"machine_profile_id": None})
         admit_file = client.post(
-            "/internal/voltagent/wake-admission",
+            "/internal/kaly/wake-admission",
             json={"resource_group_id": "rg_1", "thread_id": "th_1", "profile_id": agent["id"]},
             headers=internal_headers,
         )
@@ -269,7 +269,7 @@ def test_wake_admission_full_decision_matrix(
         # Provider with api_key_ref=None -> 200 with ephemeral_credentials.api_key == None.
         client.patch(f"/api/providers/{prov['id']}", json={"api_key_ref": None})
         admit_nokey = client.post(
-            "/internal/voltagent/wake-admission",
+            "/internal/kaly/wake-admission",
             json={"resource_group_id": "rg_1", "thread_id": "th_1", "profile_id": agent["id"]},
             headers=internal_headers,
         )
@@ -279,7 +279,7 @@ def test_wake_admission_full_decision_matrix(
         # Archived agent -> 403 agent_archived.
         client.patch(f"/api/agents/{agent['id']}", json={"status": "archived"})
         r_archived = client.post(
-            "/internal/voltagent/wake-admission",
+            "/internal/kaly/wake-admission",
             json={
                 "resource_group_id": "rg_1",
                 "thread_id": "th_1",
@@ -336,7 +336,7 @@ def test_restart_persistence_across_app_instances(tmp_path: Path) -> None:
         assert second_client.get("/api/bookmarks/ch_persist").json()["title"] == "Saved"
 
         admit = second_client.post(
-            "/internal/voltagent/wake-admission",
+            "/internal/kaly/wake-admission",
             json={"resource_group_id": "rg_p", "thread_id": "th_p", "profile_id": agent["id"]},
             headers={"X-Kapy-Internal-Token": "restart-int-secret"},
         )
@@ -345,14 +345,14 @@ def test_restart_persistence_across_app_instances(tmp_path: Path) -> None:
 
 
 def test_healthz_readyz_and_structured_logging(tmp_path: Path) -> None:
-    """Verify /healthz, /readyz (DB + check_voltagent + real unready DB), and JSON logging."""
+    """Verify /healthz, /readyz (DB + check_kaly + real unready DB), and JSON logging."""
     va_healthy = True
 
     def va_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/healthz":
             if va_healthy:
                 return httpx.Response(200, json={"status": "ok"})
-            raise httpx.ConnectError("VoltAgent down", request=request)
+            raise httpx.ConnectError("Kaly down", request=request)
         raise AssertionError(f"Unexpected path: {request.url.path}")
 
     app = build_test_app(tmp_path / "health.sqlite3", handler=va_handler)
@@ -362,7 +362,7 @@ def test_healthz_readyz_and_structured_logging(tmp_path: Path) -> None:
         assert hz.json() == {
             "status": "ok",
             "service": "kapy-backend",
-            "voltagent_base_url": "http://voltagent.test:8000",
+            "kaly_base_url": "http://kaly.test:8000",
         }
 
         rz = client.get("/readyz")
@@ -370,14 +370,14 @@ def test_healthz_readyz_and_structured_logging(tmp_path: Path) -> None:
         assert rz.json()["status"] == "ready"
         assert rz.json()["checks"] == {"database": "ok"}
 
-        rz_va = client.get("/readyz", params={"check_voltagent": "true"})
+        rz_va = client.get("/readyz", params={"check_kaly": "true"})
         assert rz_va.status_code == 200
-        assert rz_va.json()["checks"] == {"database": "ok", "voltagent": "ok"}
+        assert rz_va.json()["checks"] == {"database": "ok", "kaly": "ok"}
 
         va_healthy = False
-        rz_va_fail = client.get("/readyz", params={"check_voltagent": "true"})
+        rz_va_fail = client.get("/readyz", params={"check_kaly": "true"})
         assert rz_va_fail.status_code == 503
-        assert rz_va_fail.json()["checks"] == {"database": "ok", "voltagent": "error"}
+        assert rz_va_fail.json()["checks"] == {"database": "ok", "kaly": "error"}
 
     # Real behavior-boundary DB failure: SQLite URL pointing inside a nonexistent directory.
     unready_url = f"sqlite+aiosqlite:///{tmp_path / 'missing_parent_dir' / 'kapy.sqlite3'}"

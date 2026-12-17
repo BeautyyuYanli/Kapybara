@@ -1,9 +1,9 @@
 # 修改 Memo：`packages/mcp_gateway` 支持常驻（Resident / Persistent）会话模式
 
-关联文档：[VoltAgent MCP-over-Tunnel 规范](../voltagent/06-transport-mcp-and-oar.md) §2 · [Kapy SPI 集成包](../voltagent_kapy_integration/README.md) · 目标包：[packages/mcp_gateway/README.md](../../packages/mcp_gateway/README.md)
+关联文档：[Kaly MCP-over-Tunnel 规范](../kaly/06-transport-mcp-and-oar.md) §2 · [Kapy SPI 集成包](../kaly_kapy_integration/README.md) · 目标包：[packages/mcp_gateway/README.md](../../packages/mcp_gateway/README.md)
 
-> **状态**：延后改造备忘录（`packages/mcp_gateway` **已移出当前 VoltAgent 设计范围**，尚未修改 `packages/mcp_gateway/` 代码；待后续具备精力落地常驻会话模式后再接入 VoltAgent）  
-> **目标包范围**：仅改动 `packages/mcp_gateway` 内部实现，保持其**零 VoltAgent / 零 PostgreSQL / 零 Redis 反向依赖**的独立包边界。
+> **状态**：延后改造备忘录（`packages/mcp_gateway` **已移出当前 Kaly 设计范围**，尚未修改 `packages/mcp_gateway/` 代码；待后续具备精力落地常驻会话模式后再接入 Kaly）  
+> **目标包范围**：仅改动 `packages/mcp_gateway` 内部实现，保持其**零 Kaly / 零 PostgreSQL / 零 Redis 反向依赖**的独立包边界。
 
 ---
 
@@ -14,10 +14,10 @@
 1. [gateway.py:150-156](../../packages/mcp_gateway/src/mcp_gateway/gateway.py#L150-L156)：`StdioTransport(..., keep_alive=False)`，每次 MCP 请求（`list_tools`、`call_tool`、`read_resource`）都会重新拉起上游 `stdio` 子进程并在该次调用返回时立即关闭；
 2. [gateway.py:182-194](../../packages/mcp_gateway/src/mcp_gateway/gateway.py#L182-L194)：`GrantedProvider._proxy()` 在每次查询和调用时都新建一个 `ProxyProvider(lambda: _client(...), cache_ttl=0)`，每次调用都会对上游 HTTP/SSE MCP 重新发起 `initialize` 握手并在调用结束后关闭会话。
 
-这一设计在无状态多副本 HTTP/JWE 场景下保证了零跨用户缓存与零跨租户凭据串流，但接入 VoltAgent 运行时后暴露出三个明确短板：
+这一设计在无状态多副本 HTTP/JWE 场景下保证了零跨用户缓存与零跨租户凭据串流，但接入 Kaly 运行时后暴露出三个明确短板：
 - **无法承载有状态上游 MCP**：依赖跨多次 `tools/call` 维持内存状态的上游（如浏览器会话、交互式 REPL、有状态数据库连接/事务）在 `per_request` 模式下每次调用都会丢状态；
 - **重型 `stdio` 上游冷启动开销过高**：例如基于 `uvx` / `npx` 的 `stdio` 上游在一次 Agent Turn 内被调用 10 次就会冷启动 10 次进程，且 `list_tools` 与 `call_tool` 分别建连；
-- **VoltAgent 内嵌 ASGI 模式缺少无 JWE 凭据注入与显式会话回收钩子**：在 `voltagent-worker` 的 Reverse-H2 隧道后方（模式 A），请求已经过 `TunnelContext` 认证，需要复用长驻 `FastMCP` 实例和会话池，并在 `TransportTunnel` 关闭或撤销时立即释放该隧道对应的全部上游会话。
+- **Kaly 内嵌 ASGI 模式缺少无 JWE 凭据注入与显式会话回收钩子**：在 `kaly-worker` 的 Reverse-H2 隧道后方（模式 A），请求已经过 `TunnelContext` 认证，需要复用长驻 `FastMCP` 实例和会话池，并在 `TransportTunnel` 关闭或撤销时立即释放该隧道对应的全部上游会话。
 
 ---
 
@@ -29,7 +29,7 @@
 2. **绝不跨用户 / 跨令牌泄漏凭据或组件缓存**：
    - `downstream_session` 模式下，上游会话、子进程与会话内工具列表缓存严格绑定 `(downstream_session_id, jti, namespace)`（HTTP/JWE）或 `(session_key, namespace)`（嵌入式 / inline）；
    - `gateway`（进程级共享常驻）模式**强制 fail-closed**：严禁配置任何按客户端下发的凭据（`credential_env`、`auth_factory` 或任意非空 `UpstreamCredentials`）；
-3. **诚实故障，绝不静默重放有副作用调用**：上游断连或子进程崩溃时，当次在途 RPC 立即返回错误（契合 VoltAgent `voltagent_tool_effects` 诚实记录契约），绝不自动重试；
+3. **诚实故障，绝不静默重放有副作用调用**：上游断连或子进程崩溃时，当次在途 RPC 立即返回错误（契合 Kaly `kaly_tool_effects` 诚实记录契约），绝不自动重试；
 4. **生命周期确定可回收**：所有常驻上游客户端与 `stdio` 子进程统一纳入 `UpstreamSessionPool`，受 FastMCP `lifespan`、下游 `DELETE /mcp`、`token.exp` 到期、`idle_timeout`、显式 `close_session()` 与硬上限配额共同托管，不产生僵尸进程或泄漏连接。
 
 ---
@@ -77,7 +77,7 @@ ReconnectPolicy = Literal["on_next_request", "fail_session"]
 | 运行形态 | `session_mode` | `SessionKey` | 宿主 / 终止触发源 |
 | --- | --- | --- | --- |
 | **HTTP / JWE（`create_gateway`）** | `downstream_session` | `("http", mcp_session_id, token.client_id [jti], namespace)` | 下游 `DELETE /mcp`、FastMCP 会话关闭、`token.exp` 到期、`idle_timeout`、Gateway lifespan 关闭 |
-| **内嵌 `grant_resolver`（VoltAgent 模式 A）** | `downstream_session` | `("embedded", resolved.session_key [tunnel_id], namespace)` | 宿主显式调用 `await pool.close_session(tunnel_id)`（`TransportTunnel` 销毁 / `force` cancel / 撤销）、`resolved.expires_at` 到期、`idle_timeout`、lifespan 关闭 |
+| **内嵌 `grant_resolver`（Kaly 模式 A）** | `downstream_session` | `("embedded", resolved.session_key [tunnel_id], namespace)` | 宿主显式调用 `await pool.close_session(tunnel_id)`（`TransportTunnel` 销毁 / `force` cancel / 撤销）、`resolved.expires_at` 到期、`idle_timeout`、lifespan 关闭 |
 | **Inline `stdio`（`create_stdio_gateway`）** | `downstream_session` | `("stdio", "inline", namespace)` | `stdio` 管道 EOF / `SIGTERM` / `gateway` 退出、`idle_timeout` |
 | **任意形态（仅无个体凭据上游）** | `gateway` | `("gateway", "__shared__", namespace)` | Gateway lifespan 关闭（懒初始化或可选预热） |
 
@@ -138,15 +138,15 @@ flowchart LR
 
 ---
 
-## 5. 协同补齐 VoltAgent 内嵌所需的两处轻量接口扩展
+## 5. 协同补齐 Kaly 内嵌所需的两处轻量接口扩展
 
-为避免 `voltagent-worker` 在模式 A（Reverse-H2 隧道内嵌 `mcp_gateway`）绕路编解码 JWE 或每 Turn 重建 `FastMCP` 对象，本次改造同步在 `gateway.py` 提供两项零侵入扩展：
+为避免 `kaly-worker` 在模式 A（Reverse-H2 隧道内嵌 `mcp_gateway`）绕路编解码 JWE 或每 Turn 重建 `FastMCP` 对象，本次改造同步在 `gateway.py` 提供两项零侵入扩展：
 
 1. **嵌入式 `grant_resolver` 入口（`create_embedded_gateway`）**：
    ```python
    @dataclass(frozen=True)
    class ResolvedGrantContext:
-       session_key: str                                   # 如 VoltAgent 的 tunnel_id
+       session_key: str                                   # 如 Kaly 的 tunnel_id
        upstreams: Mapping[str, UpstreamCredentials]
        expires_at: float | None = None
 
@@ -160,10 +160,10 @@ flowchart LR
        pool: UpstreamSessionPool | None = None,
    ) -> tuple[FastMCP, UpstreamSessionPool]: ...
    ```
-   - `voltagent-worker` 在 Reverse-H2 ASGI Router 中通过 `contextvars` 注入当前 `TunnelContext` 供 `grant_resolver` 读取；
-   - `TransportTunnel` 销毁、`force` cancel 或收到 `POST /v3/revocations` 时，`voltagent-worker` 直接调用 `await pool.close_session(tunnel_id)` 即时释放该隧道的全部常驻上游连接与 `stdio` 子进程。
-2. **单命名空间视图辅助（服务 VoltAgent `/mcp/ext/{server_id}`）**：
-   - 在 `GrantedProvider` / `create_embedded_gateway` 支持可选 `strip_namespace: bool = False`（仅在单上游视图下允许），或由 VoltAgent 路由层在 `grant_resolver` 中仅授权 `{server_id: grant}`，复用同一套 `UpstreamSessionPool` 与隔离键逻辑，避免重复造第二套代理。
+   - `kaly-worker` 在 Reverse-H2 ASGI Router 中通过 `contextvars` 注入当前 `TunnelContext` 供 `grant_resolver` 读取；
+   - `TransportTunnel` 销毁、`force` cancel 或收到 `POST /v3/revocations` 时，`kaly-worker` 直接调用 `await pool.close_session(tunnel_id)` 即时释放该隧道的全部常驻上游连接与 `stdio` 子进程。
+2. **单命名空间视图辅助（服务 Kaly `/mcp/ext/{server_id}`）**：
+   - 在 `GrantedProvider` / `create_embedded_gateway` 支持可选 `strip_namespace: bool = False`（仅在单上游视图下允许），或由 Kaly 路由层在 `grant_resolver` 中仅授权 `{server_id: grant}`，复用同一套 `UpstreamSessionPool` 与隔离键逻辑，避免重复造第二套代理。
 
 ---
 
@@ -174,7 +174,7 @@ flowchart LR
 | 配置情况 | 多副本 LB 要求 | 故障转移行为 |
 | --- | --- | --- |
 | 全部上游为 `session_mode="per_request"` | **无需 Sticky Session**（完全无状态） | 任意副本无感切换 |
-| 存在 `session_mode="downstream_session"` 上游 | **必须按 `Mcp-Session-Id` 请求头配置 Sticky Routing**（或单实例部署，或改用 `voltagent-worker` 内嵌模式 A） | 某副本重启后，下游收到会话不存在错误并重建 MCP Session；VoltAgent 侧对在途失败保留诚实 `ToolEffect` |
+| 存在 `session_mode="downstream_session"` 上游 | **必须按 `Mcp-Session-Id` 请求头配置 Sticky Routing**（或单实例部署，或改用 `kaly-worker` 内嵌模式 A） | 某副本重启后，下游收到会话不存在错误并重建 MCP Session；Kaly 侧对在途失败保留诚实 `ToolEffect` |
 | 存在 `session_mode="gateway"` 上游 | 无需 Sticky Session（每副本各自持有无状态/只读共享常驻连接） | 副本独立重启自愈 |
 
 ---

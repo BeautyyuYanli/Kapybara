@@ -93,7 +93,7 @@ class KapyRepository:
 
     Each method opens a short-lived ``AsyncSession`` from ``session_maker``
     (configured with ``expire_on_commit=False``) so handlers never hold database
-    connections open across upstream VoltAgent network calls.
+    connections open across upstream Kaly network calls.
     """
 
     def __init__(

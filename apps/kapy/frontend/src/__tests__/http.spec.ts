@@ -274,7 +274,7 @@ describe("KapyHttpClient", () => {
     expect(parseContentDispositionFilename(null, "/workspace/nested/data.csv")).toBe("data.csv");
   });
 
-  it("normalizes query parameters, bodies, and array/envelope responses across Kapy and VoltAgent endpoints", async () => {
+  it("normalizes query parameters, bodies, and array/envelope responses across Kapy and Kaly endpoints", async () => {
     const requests: Array<{ method: string; url: string; body: unknown }> = [];
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);

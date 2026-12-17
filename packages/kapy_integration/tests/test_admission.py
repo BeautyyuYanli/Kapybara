@@ -10,14 +10,14 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from kapy_integration import KapyAdmissionProvider, KapyIntegrationSettings
-from voltagent.spi import (
+from kaly.spi import (
     AdmissionDeniedError,
     AdmissionGuard,
     AdmissionPurpose,
     AdmissionRequest,
     AdmissionTransientError,
 )
+from kapy_integration import KapyAdmissionProvider, KapyIntegrationSettings
 
 from .conftest import spy_owned_async_clients
 
@@ -102,7 +102,7 @@ async def test_admit_200_success_and_admission_guard_integration() -> None:
 
     assert len(captured) == 1
     assert captured[0]["method"] == "POST"
-    assert captured[0]["url"] == "http://kapy.test:8001/internal/voltagent/wake-admission"
+    assert captured[0]["url"] == "http://kapy.test:8001/internal/kaly/wake-admission"
     assert captured[0]["token"] == "kapy-internal-secret-token"
     assert captured[0]["content_type"] == "application/json"
     assert captured[0]["body"] == {
@@ -562,7 +562,7 @@ async def test_admit_aclose_closes_materialized_owned_client_only(
 
 
 async def test_admit_normalizes_provider_kind_and_string_harness_preserving_originals() -> None:
-    """Kapy wire keys (provider.kind, string harness) normalize to VoltAgent keys verbatim."""
+    """Kapy wire keys (provider.kind, string harness) normalize to Kaly keys verbatim."""
     responses = [
         # Case 1: Kapy canonical shape adds provider.type & harness_type, keeping originals.
         {

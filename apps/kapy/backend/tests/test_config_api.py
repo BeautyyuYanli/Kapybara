@@ -317,7 +317,7 @@ def test_optional_web_token_enforced_on_config_and_proxy_routes_and_cors(tmp_pat
             assert bad_auth.status_code == 401
             assert bad_auth.headers.get("www-authenticate") == "Bearer"
 
-        # Rejected proxy requests must never hit upstream VoltAgent.
+        # Rejected proxy requests must never hit upstream Kaly.
         assert upstream_calls == []
 
         auth_headers = {

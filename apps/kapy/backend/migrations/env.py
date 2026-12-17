@@ -1,8 +1,8 @@
 """Alembic migration environment for Kapy's independent lightweight database.
 
-Completely isolated from apps/voltagent/server/migrations/. Stores only
+Completely isolated from apps/kaly/server/migrations/. Stores only
 Kapy-owned product configuration and lightweight UI bookmarks, never
-duplicating VoltAgent messages, thread events, checkpoints, or machine runtime
+duplicating Kaly messages, thread events, checkpoints, or machine runtime
 records.
 
 Database URL resolution precedence (highest to lowest):

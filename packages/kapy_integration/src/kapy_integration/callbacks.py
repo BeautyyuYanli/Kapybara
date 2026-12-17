@@ -1,6 +1,6 @@
 """``ActorCallbackSink`` SPI implementation forwarding actor callbacks to Kapy over HTTP.
 
-Posts lifecycle events to ``POST {kapy_base_url}/internal/voltagent/actor-callbacks``
+Posts lifecycle events to ``POST {kapy_base_url}/internal/kaly/actor-callbacks``
 authenticated via ``X-Kapy-Internal-Token``. Never imports ``kapy.*`` or accesses
 Kapy databases directly.
 """
@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from voltagent.spi import (
+from kaly.spi import (
     ActorCallbackSink,
     ManagedAsyncClient,
     compute_backoff_seconds,
@@ -26,7 +26,7 @@ from .config import KapyIntegrationSettings
 
 logger = logging.getLogger(__name__)
 
-_ACTOR_CALLBACKS_PATH = "/internal/voltagent/actor-callbacks"
+_ACTOR_CALLBACKS_PATH = "/internal/kaly/actor-callbacks"
 
 
 def _resolve_callback_ids(payload: Mapping[str, Any]) -> tuple[str, str]:
@@ -46,7 +46,7 @@ def _resolve_callback_ids(payload: Mapping[str, Any]) -> tuple[str, str]:
 
 
 class KapyActorCallbackSink(ActorCallbackSink):
-    """Delivers VoltAgent ExecutionActor callbacks to Kapy's internal HTTP endpoint.
+    """Delivers Kaly ExecutionActor callbacks to Kapy's internal HTTP endpoint.
 
     Behavior and invariants:
     - Fail-closed pre-flight check: raises ``ValueError`` before issuing any HTTP

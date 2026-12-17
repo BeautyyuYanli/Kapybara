@@ -21,11 +21,11 @@ npm run preview        # Preview production dist/ bundle locally
 - **Optional `KAPY_WEB_TOKEN` flow**:
   - When `kapy-backend` enables `KAPY_WEB_TOKEN`, HTTP `401` or WS `4001`/`4003` opens `AuthModal.vue`.
   - Saving a token stores it in browser `sessionStorage` (`kapy_web_token`, with in-memory fallback), injects `Authorization: Bearer <token>` on `/api/*` requests, and sends a uniform first-frame `{"type": "auth", "token": "..."}` -> `{"type": "auth_ok"}` handshake on `WS /api/stream` (never placing tokens in URL query strings, LD-1).
-  - The browser never touches `KAPY_VOLTAGENT_API_TOKEN`, `KAPY_INTERNAL_TOKEN`, or plaintext LLM provider API keys.
+  - The browser never touches `KAPY_KALY_API_TOKEN`, `KAPY_INTERNAL_TOKEN`, or plaintext LLM provider API keys.
 
 ## Routes & Module Layout
 
-| Route | View | VoltAgent / Kapy Surface |
+| Route | View | Kaly / Kapy Surface |
 | --- | --- | --- |
 | `/` | Redirect -> `/channels` | Default landing route (unknown paths also redirect to `/channels`) |
 | `/channels/:channelId?` | `src/views/ChannelsView.vue` | ResourceGroup filter & bookmarks, quick search, `ResourceGroupBar`, `MessageTimeline`, inline `ActionCard` / `ExecutionSteps`, multi-agent `@mention` composer (`steer`, `withdraw`, `cancel`), `ThreadInspector` |
@@ -38,7 +38,7 @@ src/
 ├── styles/theme.css                 # Self-contained CSS system (no external CDNs/UI libs)
 ├── api/
 │   ├── auth.ts                      # Optional KAPY_WEB_TOKEN reactive state + sessionStorage
-│   ├── types.ts                     # Kapy CRUD schemas & VoltAgent v3 wire contracts
+│   ├── types.ts                     # Kapy CRUD schemas & Kaly v3 wire contracts
 │   ├── http.ts                      # Typed /api/* client + KapyApiError + raw binary files
 │   └── stream.ts                    # Multiplexed WS /api/stream cursor & reconnect client
 ├── utils/helpers.ts                 # Shared integer/JSON parsers, harness, thread & execution-step helpers
