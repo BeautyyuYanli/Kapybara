@@ -5,7 +5,8 @@
 > - [../concepts.md](../concepts.md)（§2 `Machine` 定义、§3 所有权边、§4 生命周期）
 > - [../04-machine-and-stub.md](../04-machine-and-stub.md)（§1 资源模型、§2 逻辑 `Machine` / `MachineLease` / `keep_awake` / 统一 `Fork` & 逻辑 `Snapshot`、§3 挂载与提示）
 > - [../05-interfaces.md](../05-interfaces.md)（§1.2 `Machine` API、§4 Agent 工具面）
-> - [../07-machine-opensol-and-transport.md](../07-machine-opensol-and-transport.md)（§1 边界、§2 OpenSOL 通用运行时与能力对接、§3 机内守护进程对接；移除旧 §2.5 将快照绑死于 `tar.zst` 文件打包的定义）
+> - [../06-transport-mcp-and-oar.md](../06-transport-mcp-and-oar.md)（§1–3 移除机内 Linux Landlock 需求，补充机内能力自省与分叉瞬态重置契约）
+> - [../07-machine-opensol-and-transport.md](../07-machine-opensol-and-transport.md)（§1 边界、§2 OpenSOL 通用运行时与能力对接、§3 机内守护进程对接与可选模块化；移除旧 §2.5 将快照绑死于 `tar.zst` 文件打包的定义及旧 §2/§3 中的 Landlock 包装需求）
 > - [../../decisions.md](../../decisions.md)（**LD-7**、**LD-12**、**LD-13**）
 >
 > **上游底座参考**：[packages/opensol/README.md](../../../packages/opensol/README.md) · [packages/opensol/crates/core/src/capabilities.rs](../../../packages/opensol/crates/core/src/capabilities.rs) · [packages/voltagent-machine/README.md](../../../packages/voltagent-machine/README.md)
@@ -29,6 +30,8 @@
 - **移除**把 `Snapshot` 绑定为“基于文件系统 `tar.zst` 打包”的实现耦合定义与顶层 `CreateMachineRequest.snapshot_ref` 散装字段：保留纯逻辑的 **`Snapshot`（不可变分叉点）** 与统一 `source`（`None | machine | snapshot`），具体实现机制交由底层后端按能力承接。
 - **废除** `04`/`07` 旧文档中的 `sleep_behavior: none | terminate_processes | freeze_memory`，统一为 `never | ephemeral | hibernate_on_idle`。
 - **废除** 每次 `exec()` 新建 `opensol.AsyncBackend` 的无池化写法，统一收口到池化 `AsyncBackend` + `MachineLease`。
+- **删除** 全部 Linux Landlock 需求与实现（含 `packages/voltagent-machine/oar/landlock*.go`、`--oar-landlock` / `*_OAR_LANDLOCK`、`Config.OARLandlock`、`oar.Config.EnableLandlock`、`CreateSessionResponse.Landlock`、`DaemonDialConfig.oar_landlock` 以及旧文档中用 Landlock 包装 `local` 后端的设计）——Landlock 本质上是独立的 OS 级沙盒实现，不属于 OpenSOL `LocalConfig` 或机内控制库 `packages/voltagent-machine` 的职责。
+- **删除** `packages/voltagent-machine` 中把 `FilesRoot` / `OARSessionsRoot` 绑死为全局必选的强制校验，以及 `oar/manager.go` 硬编码的 `controlTokenEnvVar`。
 
 ---
 
@@ -51,9 +54,10 @@ flowchart TB
     end
 
     subgraph GUEST["机内 Agent 运行时面 (packages/voltagent-machine · Go 纯库 -> kapy daemon)"]
-        TUN["Reverse-H2 反向隧道 & 本地代理<br/>/llm/* · /mcp/* · /artifacts/* · /host/*"]
-        FS["os.Root 交互式流式文件面<br/>/v1/files/* (list / read / write / upload / download)"]
-        OAR["OAR Runner 管控 & Linux Landlock<br/>/v1/oar/sessions/*"]
+        CTRL["控制面元端点 (Bearer)<br/>/v1/capabilities · /v1/state · /v1/reset-ephemeral"]
+        TUN["Reverse-H2 反向隧道 & 本地代理<br/>/v1/tunnels/* · /llm/* · /mcp/* · /artifacts/* · /host/*"]
+        FS["[可选] os.Root 交互式流式文件面<br/>/v1/files/* (list / read / write / upload / download)"]
+        OAR["[可选] OAR Runner 管控 & 进程组隔离<br/>/v1/oar/sessions/*"]
     end
 
     LEASE -- "Layer 1/2/3 正向原语" --> SUB
@@ -151,7 +155,7 @@ flowchart TB
 | OpenSOL `capabilities.sandbox.stop` | `sleep_behavior` | `supports_keep_awake` | 物理存活与休眠机制 |
 | --- | --- | --- | --- |
 | `None`（含全部 `attached`） | `never` | `false` | 无物理休眠；`keep_awake` 诚实返回 `supported: false` |
-| `{"preserves_memory": true}` | `hibernate_on_idle` | `true` | 原生内存休眠；`keep_awake` 调用原生 `set_timeout`（§7 **O1**） |
+| `{"preserves_memory": true}` | `hibernate_on_idle` | `true` | 原生内存休眠；`keep_awake` 调用原生 `set_timeout`（§8 **O1**） |
 | `{"preserves_memory": false}` | `ephemeral` | `true` | Generalized Worker Idle Stopper 调用 `sandbox.stop()`；`keep_awake` 在 `awake_until` 前豁免停机 |
 
 `keep_awake` 严格定义在 **Layer 1 物理沙箱存活 / 休眠控制**，与是否启用 Layer 3 `ProcessManager` 无关。
@@ -201,7 +205,7 @@ flowchart TB
 
 ### 6.1 通用 `OpenSolMachineRuntime`（承接 OpenSOL 后端与协议演进）
 
-- **单一通用运行时**：废除按厂商拆分的硬编码类表，由单一 `OpenSolMachineRuntime` 通过 OpenSOL 多态入口 **`opensol.BackendConfig.from_dict()`** + **`opensol.SandboxSpec.from_dict()`** 驱动全部 OpenSOL 后端（配合 `voltagent_machines.backend_type: TEXT` 与 §7 **O3** `opensol.list_backends()`）。
+- **单一通用运行时**：废除按厂商拆分的硬编码类表，由单一 `OpenSolMachineRuntime` 通过 OpenSOL 多态入口 **`opensol.BackendConfig.from_dict()`** + **`opensol.SandboxSpec.from_dict()`** 驱动全部 OpenSOL 后端（配合 `voltagent_machines.backend_type: TEXT` 与 §8 **O3** `opensol.list_backends()`）。
 - **全谓词驱动**：生命周期、休眠、保活、分叉、执行取消、可选进程管理全部由 `.capabilities()` 谓词驱动，零 `if backend == "e2b"` / `"docker"` / `"agent-sandbox"` 分支。
 - **三段正交配置 + 池化 `MachineLease`**：
   ```python
@@ -218,7 +222,6 @@ flowchart TB
       daemon_args: tuple[str, ...] = ()
       oar_sessions_root: str | None = None
       oar_runner_cmd: str = "voltagent-oar-runner"
-      oar_landlock: bool = True
 
   @dataclass(frozen=True)
   class MachineBackendProfile:
@@ -274,7 +277,59 @@ Removed since last turn:
 
 ---
 
-## 7. `packages/opensol` 上游能力需求清单（VoltAgent 需要但 OpenSOL 尚未提供）
+## 7. 机内 `packages/voltagent-machine`（Go 库）联动变更
+
+> 覆写 [../06-transport-mcp-and-oar.md](../06-transport-mcp-and-oar.md) §1–3、[../07-machine-opensol-and-transport.md](../07-machine-opensol-and-transport.md) §3。
+
+在统一架构中，`packages/voltagent-machine`（纯 Go 可组合库，由 Kapy 等宿主产品打包进 `kapy daemon` 等品牌可执行文件）的职责收束为纯粹的**机内 Agent 运行时面**（Reverse-H2 反向隧道与本地反代 + 可选交互式 `os.Root` 文件面 + 可选 OAR runner 进程管控），联动改造如下：
+
+### 7.1 新增（Add）
+
+1. **机内静态能力自省端点：`GET /v1/capabilities`（Bearer 鉴权）**
+   - 现状仅提供无鉴权 `GET /healthz`（固定返回 `{"status":"ok"}`），Worker 连上远端容器内的 `kapy daemon` 后只能凭静态 Profile 猜测启用的模块与 `rw`/`ro` 权限。
+   - 新增 `GET /v1/capabilities`，让 Server 侧 `MachineCapabilities`（§5.2）在机内段也保持**单一真相投影**（不含任何 Landlock 字段）：
+     ```json
+     {
+       "app_name": "kapy daemon",
+       "tunnel": { "enabled": true, "proxy_uds_enabled": true },
+       "files": { "enabled": true, "mode": "rw" },
+       "oar": { "enabled": true },
+       "extra_capabilities": {}
+     }
+     ```
+   - `machine.Config` 新增可选 `ExtraCapabilities map[string]any`（与现有 `ExtraControlRoutes` 对称），供宿主二进制透出扩展能力元数据。
+
+2. **面向 `memory_and_fs` 原生分叉的活跃态检查与瞬态重置：`GET /v1/state` + `POST /v1/reset-ephemeral`（Bearer 鉴权）**
+   - **背景**：当后端执行 `memory_and_fs` 原生 `fork`（如 E2B）时，容器内 PID 1 的 `kapy daemon` 会连同内存一并克隆进子沙盒，导致子机内存中残留父机的 `byTokenHash` 隧道表、断连重连宽限计时器及克隆出的 OAR 子进程。
+   - **`GET /v1/state`**：返回轻量只读活跃计数（`{"active_tunnels": N, "active_oar_sessions": M}`），供 Worker 在分叉或创建 `memory_and_fs` `Snapshot` 前执行 §4.3 卫生护栏（非零时默认返回 `409 machine_busy`）。
+   - **`POST /v1/reset-ephemeral`**：由 Worker 在首次接管 `memory_and_fs` 衍生出的新子机时调用，接收可选 `{"purge_oar_session_dirs": true}`，在不关闭守护进程监听器的前提下完成内存与瞬态文件清零：
+     1. `tunnel.Manager.Reset()`：立即撤销全部继承的活跃隧道、取消克隆出的 WS/H2 流与宽限计时器、清空 `byID`/`byTokenHash` 并删除 `<RuntimeDir>/tunnels/*` 下所有 `0600` token 文件；
+     2. `oar.Manager.Reset(purgeSessionDirs)`（仅当启用 `oar`）：以 `SIGTERM -> SIGKILL` 终止全部继承的 OAR 子进程组并清空内存会话表；当 `purge_oar_session_dirs=true` 时清空 `<OARSessionsRoot>/*`，确保衍生子机不继承源机其他 `Thread` 的 `machine_local` Checkpoint（严格兑现 §4.3 护栏）；
+     3. 控制面 HTTP、Loopback TCP 反代与可选 UDS 反代保持存活，立即可服务子机的新隧道与新 OAR 会话。
+
+### 7.2 改变（Change）
+
+1. **`files` 与 `oar` 改为可插拔的可选模块**
+   - 现状 `Config.Validate()`、`NewDaemon()` 与 `BuildControlHandler()` 将 `files` 和 `oar` 写死为全局必选组件，宿主无法组装“仅反向隧道代理（供纯内置 Agent Loop 使用）”或“隧道 + 文件面（无 OAR）”的轻量二进制。
+   - 改为支持显式模块开关（未启用时 `NewDaemon()` 不打开对应目录与管理器，`BuildControlHandler()` 允许对应处理器为 `nil` 且不注册 `/v1/files/*` 或 `/v1/oar/*` 路由，`GET /v1/capabilities` 诚实上报 `enabled: false`）。
+2. **`files` 子包定位聚焦为“交互式强边界工作区文件面”**
+   - 配合 OpenSOL **O4**（`Connection.transfer` 负责无 daemon 纯 OpenSOL 沙盒的单文件/归档流传输与 `ArtifactStore` 桥接），`packages/voltagent-machine/files` 聚焦提供 OpenSOL 刻意不做的目录浏览 `list`、局部 `offset`/`limit` 预览以及基于 `os.Root` 的路径防逃逸读写。
+3. **移除库内隐式环境变量前缀硬编码**
+   - 移除 `packages/voltagent-machine/oar/manager.go` 中硬编码的 `controlTokenEnvVar = "VOLTAGENT_MACHINE_CONTROL_TOKEN"`，使 OAR 子进程禁止传入/继承的环境变量列表完全由 `Config.ForbiddenOAREnvVars` / `oar.Config.ForbiddenEnvVars` 驱动（`ParseConfig` 自动将 `EnvPrefixes` 对应的全部 `<PREFIX>_CONTROL_TOKEN` 注入）。
+
+### 7.3 删除（Delete）与明确边界
+
+- **删除全部 Linux Landlock 需求与实现**：
+  - 删除 `packages/voltagent-machine/oar/landlock.go`、`landlock_linux.go`、`landlock_linux_test.go`、`landlock_other.go`；
+  - 删除 `DefaultOARLandlock`、`Config.OARLandlock`、`--oar-landlock` / `*_OAR_LANDLOCK`、`oar.Config.EnableLandlock`、`oar.CreateSessionResponse.Landlock`、`Run()` 启动日志中的 `landlock_*` 字段、`DaemonDialConfig.oar_landlock`，以及因 Landlock 施加的“禁止 `/tmp` 路径”特殊约束；
+  - **边界说明**：与 §8 不把 Landlock 揉进 OpenSOL `LocalConfig` 一致，Landlock 本质上是独立的 OS 级沙盒实现，不属于机内控制库职责；`oar` 仅保留清晰的进程级隔离（独立 Unix `Setpgid` 进程组、`0700` 且位于 `$HOME` 之外的每线程 `session_dir`、最小化子进程环境变量与禁止控制面 token 透传）。
+- **删除全局必选模块校验**：移除 `Config.Validate()` 对 `FilesRoot`、`FilesMode`、`OARSessionsRoot` 的无条件必选校验，改为仅在对应模块启用时强制校验。
+- **明确保留**：`tunnel`、`proxy`、`files`、`oar`、`httpx` 五个公开 Go 子包全部保留并支持独立组合。
+- **明确不做**：**绝不在 `packages/voltagent-machine` 中新增 `/v1/exec` 或 `/v1/processes/*`**；正向命令执行、长进程与终端全部归属 OpenSOL Layer 2 / Layer 3，杜绝容器内双轨执行引擎。
+
+---
+
+## 8. `packages/opensol` 上游能力需求清单（VoltAgent 需要但 OpenSOL 尚未提供）
 
 为了不让 VoltAgent 在外围打补丁或重复造底层轮子，以下 6 项能力**按职责天然属于 `packages/opensol`**（严格维持 OpenSOL 三层边界，100% 零 VoltAgent/Kapy 概念、零控制面、OpenDAL 式诚实能力门控）：
 
@@ -288,25 +343,26 @@ Removed since last turn:
 | **O6** | **结构化 `ForkCapabilities`（对称 `StopCapabilities`）** | `SandboxCapabilities.fork` 目前仅为 `bool` | 当不同云沙盒/本地后端接入原生分叉或不可变分叉点时，以结构化能力诚实区分保留语义与是否支持不可变分叉点 | `SandboxCapabilities.fork: Option<ForkCapabilities { preserves_memory: bool, supports_immutable_point: bool }>`（与 `StopCapabilities` 对称） |
 
 > **显式不纳入 OpenSOL 的两项边界**：
-> - **Landlock**：本质上是独立的 OS 级沙盒实现，不作为策略开关揉进明确非沙盒的 `LocalConfig`（如需 Landlock 沙盒，应视为独立沙盒后端实现，而非 `Local` 的附属配置）；
+> - **Landlock**：本质上是独立的 OS 级沙盒实现，既不作为策略开关揉进明确非沙盒的 `LocalConfig`，也已从 `packages/voltagent-machine` 中整体移除（§7.3）；如需 Landlock 沙盒，应视为独立沙盒后端实现，而非附属配置；
 > - **完整 POSIX FileSystem（第四层）**：OpenSOL 保持 `SandboxManager` / `Connection` / `ProcessManager` 严格三层，不扩出第四层对象，也不在 `Connection` 上模拟 `list`/`stat`/`chmod`/`os.Root` 权限或排除过滤策略；`Connection` 仅承载克制的字节/归档流传输（**O4** `transfer`），交互式目录浏览与强 `os.Root` 边界仍由机内 `packages/voltagent-machine`（`kapy daemon`）承接。
 
 ---
 
-## 8. 数据模型、API v3 与 Kapy 改造汇总（无兼容包袱终态）
+## 9. 数据模型、API v3 与 Kapy 改造汇总（无兼容包袱终态）
 
 | 模块 | 目标终态 |
 | --- | --- |
 | **PG `voltagent_machines`** | • `ownership_mode TEXT NOT NULL` (`managed \| attached`)<br/>• `status TEXT NOT NULL` (`active \| retired \| destroyed \| detached`)<br/>• `parent_machine_id TEXT NULL`、`base_snapshot_id TEXT NULL`<br/>• `backend_type TEXT NOT NULL`（完全开放，与 OpenSOL 对齐） |
 | **HTTP `/v3/*` API** | • `POST /v3/resource-groups/{id}/machines`：接收 `backend_type`、`ownership_mode`、统一 `source`（`None \| machine \| snapshot`）、`access_mode`、`allow_cross_group_mount`、`keep_awake_seconds`<br/>• `POST /v3/machines/{id}/fork`：接收 `fidelity`（`auto \| memory_and_fs \| filesystem_only`）、可选同 `namespace` `target_resource_group_id`、`keep_awake_seconds`，返回新 Machine 与 `actual_fidelity`<br/>• `POST /v3/machines/{id}/snapshots` & `DELETE /v3/snapshots/{id}`：创建/删除不可变逻辑分叉点 `Snapshot`（返回 `snapshot_id` 与 `actual_fidelity`，概念层不绑定实现方式）<br/>• `GET /v3/machines/{id}`：返回 `ownership_mode`、`status`、`parent_machine_id`、`base_snapshot_id`、`capabilities`（含 `opensol_raw`） |
 | **Agent Loop & `/mcp/runtime`** | • 规范工具目录按 OpenSOL 能力协议声明式组织（含 `machine_fork` 与 `machine_snapshot`），**会话内 `tools` 定义保持稳定**；<br/>• 挂载/能力变化时注入 `<machine_state_update>` Prompt 增量块；<br/>• 执行层按 `capabilities ∩ mount.permissions ∩ tool_policies` fail-closed 强校验 |
+| **机内 `packages/voltagent-machine` & `apps/kapy/daemon`** | • 新增 Bearer 鉴权 `GET /v1/capabilities`（含 `ExtraCapabilities`）、`GET /v1/state` 与 `POST /v1/reset-ephemeral`（`tunnel.Manager.Reset()` / `oar.Manager.Reset()`）；<br/>• `files` 与 `oar` 改为可插拔可选模块；移除 `oar/manager.go` 硬编码前缀；<br/>• 彻底删除 `oar/landlock*.go`、`--oar-landlock` / `OARLandlock` 及全部机内 Landlock 需求 |
 | **Kapy (`packages/kapy_integration` & `apps/kapy`)** | • Machine Profile 切换为三段正交结构，移除后端枚举硬编码（直接读取 OpenSOL `list_backends()`）；<br/>• `MachinesPanel.vue` 展示 `ownership_mode` / 真实 `capabilities`，提供“Fork”与逻辑“Snapshot（不可变分叉点）”入口（均显式标注 `fidelity`） |
 
 ---
 
-## 9. 分阶段实施路线
+## 10. 分阶段实施路线
 
-- **Phase 0（文档合入）**：确认本 Overlay 后直接覆写合入 `design/voltagent/{concepts,04,05,07}.md` 与 `design/decisions.md`。
+- **Phase 0（文档合入）**：确认本 Overlay 后直接覆写合入 `design/voltagent/{concepts,04,05,06,07}.md` 与 `design/decisions.md`。
 - **Phase 1（OpenSOL 上游优先补齐高价值原语）**：在 `packages/opensol` 优先落地 **O1**（E2B `set_timeout`）、**O2**（`expose_port`，覆盖 Docker/E2B/OpenShell）、**O3**（`list_backends` + 聚合静态能力）与 **O4**（`ExecRequest.max_output_bytes` + `Connection` 能力门控 `transfer`）；**O5–O6** 随后续迭代平滑接入（VoltAgent 侧无需改架构，按能力位自动生效）。
-- **Phase 2（VoltAgent Server 底座重构）**：落地单一通用 `OpenSolMachineRuntime`（`from_dict` + `.capabilities()` + `opensol_raw`）、三段式 `MachineBackendProfile`、池化 `AsyncBackend` + `MachineLease`，彻底删除 `OpenSolBackendKind` 硬编码与双轨 fallback。
+- **Phase 2（VoltAgent Server 与机内 `voltagent-machine` 底座重构）**：Server 侧落地单一通用 `OpenSolMachineRuntime`（`from_dict` + `.capabilities()` + `opensol_raw`）、三段式 `MachineBackendProfile`、池化 `AsyncBackend` + `MachineLease`，彻底删除 `OpenSolBackendKind` 硬编码与双轨 fallback；机内 `packages/voltagent-machine` 同步落地 `GET /v1/capabilities`、`GET /v1/state`、`POST /v1/reset-ephemeral`、可选 `files`/`oar` 模块化并彻底删除 Landlock 代码。
 - **Phase 3（Server 概念 + Prompt 状态投影 + Kapy 闭环）**：PG schema 迁移（`ownership_mode` / 四态 / `parent_machine_id`）+ 统一 `source`、`POST /v3/machines/{id}/fork` 与逻辑 `Snapshot` 契约 + 稳定工具目录与 `<machine_state_update>` Prompt 增量注入 + Kapy 后端/前端升级与全量 E2E 验证。
