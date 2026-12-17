@@ -69,8 +69,8 @@ async def wake_admission(
       and strictly omits ``api_key`` and ``extra_headers``.
     - ``ephemeral_credentials`` carries ``{provider_kind, api_key, base_url, extra_headers}``
       with TTL ``ADMISSION_CREDENTIAL_TTL_SECONDS`` for Worker-memory-only use.
-    - ``snapshot_ref`` is extracted from ``machine_profile.default_spec_json["snapshot_ref"]``
-      when present as a string, otherwise ``None``.
+    - Any legacy ``snapshot_ref`` key inside ``default_sandbox_spec_json`` is stripped
+      out before forwarding ``default_sandbox_spec`` to OpenSOL ``SandboxSpec.from_dict()``.
     """
     if not body.profile_id:
         return _admission_error(
@@ -121,6 +121,12 @@ async def wake_admission(
             str(exc),
         )
 
+    clean_default_sandbox_spec: dict[str, Any] = {}
+    raw_snapshot_ref: Any = None
+    if machine_profile is not None:
+        clean_default_sandbox_spec = dict(machine_profile.default_sandbox_spec_json)
+        raw_snapshot_ref = clean_default_sandbox_spec.pop("snapshot_ref", None)
+
     runtime_config: dict[str, Any] = {
         "agent_id": agent.id,
         "agent_name": agent.name,
@@ -138,13 +144,25 @@ async def wake_admission(
         "machine_profile": (
             {
                 "id": machine_profile.id,
+                "profile_id": machine_profile.id,
                 "name": machine_profile.name,
                 "backend": machine_profile.backend,
-                "config": dict(machine_profile.config_json),
-                "default_spec": dict(machine_profile.default_spec_json),
+                "ownership_mode": machine_profile.ownership_mode,
+                "opensol_config": dict(machine_profile.opensol_config_json),
+                "default_sandbox_spec": clean_default_sandbox_spec,
+                "opensol_connection_config": (
+                    dict(machine_profile.opensol_connection_config_json)
+                    if machine_profile.opensol_connection_config_json is not None
+                    else None
+                ),
+                "opensol_process_manager_config": (
+                    dict(machine_profile.opensol_process_manager_config_json)
+                    if machine_profile.opensol_process_manager_config_json is not None
+                    else None
+                ),
+                "daemon_dial": dict(machine_profile.daemon_dial_json),
                 "idle_stop_ttl_seconds": machine_profile.idle_stop_ttl_seconds,
                 "max_keep_awake_seconds": machine_profile.max_keep_awake_seconds,
-                "transport_dial_mode": machine_profile.transport_dial_mode,
             }
             if machine_profile is not None
             else None
@@ -158,11 +176,6 @@ async def wake_admission(
         "extra_headers": dict(provider.extra_headers_json),
     }
 
-    raw_snapshot_ref = (
-        machine_profile.default_spec_json.get("snapshot_ref")
-        if machine_profile is not None
-        else None
-    )
     snapshot_ref = raw_snapshot_ref if isinstance(raw_snapshot_ref, str) else None
     expires_at_epoch = time.time() + ADMISSION_CREDENTIAL_TTL_SECONDS
 

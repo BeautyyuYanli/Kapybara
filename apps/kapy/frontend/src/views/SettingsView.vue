@@ -10,6 +10,7 @@ import { formatApiError, kapyApi } from "../api/http";
 import type {
   AgentResponse,
   MachineProfileResponse,
+  OpenSolBackendDescriptor,
   ProviderResponse,
 } from "../api/types";
 import SettingsAgentsTab from "../components/SettingsAgentsTab.vue";
@@ -21,6 +22,7 @@ type SettingsTab = "providers" | "machine-profiles" | "agents";
 const activeTab = ref<SettingsTab>("providers");
 const providers = ref<ProviderResponse[]>([]);
 const machineProfiles = ref<MachineProfileResponse[]>([]);
+const machineBackends = ref<OpenSolBackendDescriptor[]>([]);
 const agents = ref<AgentResponse[]>([]);
 
 const loading = ref(false);
@@ -31,14 +33,16 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   pageError.value = null;
   try {
-    const [provs, profs, agts] = await Promise.all([
+    const [provs, profs, agts, backends] = await Promise.all([
       kapyApi.listProviders(),
       kapyApi.listMachineProfiles(),
       kapyApi.listAgents(),
+      kapyApi.listMachineBackends().catch(() => [] as OpenSolBackendDescriptor[]),
     ]);
     providers.value = provs;
     machineProfiles.value = profs;
     agents.value = agts;
+    machineBackends.value = backends;
   } catch (err) {
     pageError.value = formatApiError(err, "Failed to load settings");
   } finally {
@@ -181,6 +185,7 @@ function handleAgentDeleted(agentId: string): void {
     <SettingsMachineProfilesTab
       v-if="activeTab === 'machine-profiles'"
       :machine-profiles="machineProfiles"
+      :available-backends="machineBackends"
       @created="handleProfileCreated"
       @updated="handleProfileUpdated"
       @deleted="handleProfileDeleted"

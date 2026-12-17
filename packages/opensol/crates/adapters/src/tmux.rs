@@ -200,6 +200,7 @@ impl Tmux {
                 command,
                 stdin,
                 timeout: Some(self.config.request_timeout),
+                max_output_bytes: None,
             })
             .await
             .map_err(|mut error| {
@@ -554,41 +555,54 @@ fn supported_version(version: &str) -> bool {
     matches!((major.parse::<u32>(), minor.parse::<u32>()), (Ok(a), Ok(b)) if (a,b) >= (3,5))
 }
 
+fn tmux_capabilities(input: Option<ProcessInputCapabilities>) -> ProcessManagerCapabilities {
+    let mut spawn_modes = vec![SpawnMode {
+        pty: true,
+        stdin: false,
+    }];
+    if input.is_some() {
+        spawn_modes.push(SpawnMode {
+            pty: true,
+            stdin: true,
+        });
+    }
+    ProcessManagerCapabilities {
+        probe: true,
+        list: true,
+        spawn_modes,
+        process: ProcessCapabilities {
+            restart: true,
+            kill: Some(KillEffect::RemoveTask),
+            remove: true,
+            input,
+            resize: true,
+            detached: true,
+            reconnect: true,
+            completion: CompletionKind::NativeTask,
+            ..Default::default()
+        },
+        output: output_capabilities(),
+        terminal: terminal_capabilities(),
+    }
+}
+
+pub(crate) fn tmux_process_manager_capabilities() -> ProcessManagerCapabilities {
+    tmux_capabilities(Some(ProcessInputCapabilities {
+        constraints: InputConstraints {
+            content: InputContent::Bytes,
+            max_bytes: NonZeroUsize::new(MAX_INPUT_BYTES),
+        },
+        close: false,
+    }))
+}
+
 #[async_trait]
 impl ProcessManagerAccess for Tmux {
     fn backend(&self) -> &'static str {
         "tmux"
     }
     fn capabilities(&self) -> ProcessManagerCapabilities {
-        let input = self.input_capabilities(None);
-        let mut spawn_modes = vec![SpawnMode {
-            pty: true,
-            stdin: false,
-        }];
-        if input.is_some() {
-            spawn_modes.push(SpawnMode {
-                pty: true,
-                stdin: true,
-            });
-        }
-        ProcessManagerCapabilities {
-            probe: true,
-            list: true,
-            spawn_modes,
-            process: ProcessCapabilities {
-                restart: true,
-                kill: Some(KillEffect::RemoveTask),
-                remove: true,
-                input,
-                resize: true,
-                detached: true,
-                reconnect: true,
-                completion: CompletionKind::NativeTask,
-                ..Default::default()
-            },
-            output: output_capabilities(),
-            terminal: terminal_capabilities(),
-        }
+        tmux_capabilities(self.input_capabilities(None))
     }
 
     fn process_capabilities(&self, process: &ProcessRef) -> ProcessCapabilities {

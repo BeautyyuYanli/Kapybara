@@ -81,9 +81,17 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}, nil
 }
 
+// Mode returns the configured file access mode ("rw" or "ro").
+func (h *Handler) Mode() string {
+	if h == nil {
+		return ""
+	}
+	return h.mode
+}
+
 // Close releases the underlying os.Root file descriptor.
 func (h *Handler) Close() error {
-	if h.root == nil {
+	if h == nil || h.root == nil {
 		return nil
 	}
 	return h.root.Close()

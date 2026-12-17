@@ -10,7 +10,7 @@ Closing a subscription never signals the process or deletes its environment.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from . import _native
@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from ._sync import Backend, Connection, ProcessManager, SandboxManager
 from ._native import (
     ExecResult,
+    ExposedEndpoint,
     ManagerInfo,
     OutputCursor,
     OutputPage,
@@ -51,8 +52,30 @@ class AsyncBackend(_RuntimeBackend):
         return Backend._from_async(self)
 
 
+class AsyncByteStream(AsyncIterator[bytes]):
+    """Async byte stream returned by ``AsyncConnection.export_archive``."""
+
+    def __init__(self, native: _native.AsyncByteStream) -> None:
+        self._native = native
+
+    async def next_chunk(self) -> bytes | None:
+        return await self._native.next_chunk()
+
+    async def aclose(self) -> None:
+        await self._native.aclose()
+
+    def __aiter__(self) -> AsyncByteStream:
+        return self
+
+    async def __anext__(self) -> bytes:
+        chunk = await self.next_chunk()
+        if chunk is None:
+            raise StopAsyncIteration
+        return chunk
+
+
 class AsyncConnection(_RuntimeConnection):
-    """Completed commands on one target, scheduled when their coroutine runs."""
+    """Completed commands and capability-gated transfers on one target."""
 
     def __init__(self, source: BackendConfig | AsyncBackend | Backend, *, target: SandboxRef | None = None) -> None:
         self._native = _native._new_connection(_source(source), _target(target))
@@ -77,8 +100,16 @@ class AsyncConnection(_RuntimeConnection):
         env: dict[str, str] | None = None,
         stdin: bytes = b"",
         timeout: float | None = None,
+        max_output_bytes: int | None = None,
     ) -> ExecResult:
-        return await self._native.exec(argv, cwd=cwd, env=env, stdin=stdin, timeout=timeout)
+        return await self._native.exec(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=stdin,
+            timeout=timeout,
+            max_output_bytes=max_output_bytes,
+        )
 
     async def shell(
         self,
@@ -88,8 +119,55 @@ class AsyncConnection(_RuntimeConnection):
         env: dict[str, str] | None = None,
         stdin: bytes = b"",
         timeout: float | None = None,
+        max_output_bytes: int | None = None,
     ) -> ExecResult:
-        return await self._native.shell(script, cwd=cwd, env=env, stdin=stdin, timeout=timeout)
+        return await self._native.shell(
+            script,
+            cwd=cwd,
+            env=env,
+            stdin=stdin,
+            timeout=timeout,
+            max_output_bytes=max_output_bytes,
+        )
+
+    async def download_file(self, path: str) -> bytes:
+        return await self._native.download_file(path)
+
+    async def upload_file(self, path: str, data: bytes) -> None:
+        await self._native.upload_file(path, data)
+
+    async def export_archive(self, path: str) -> AsyncByteStream:
+        return AsyncByteStream(await self._native.export_archive(path))
+
+    async def import_archive(
+        self,
+        path: str,
+        archive: bytes | bytearray | memoryview | Iterable[bytes] | AsyncIterable[bytes],
+    ) -> None:
+        if isinstance(archive, str) or not isinstance(
+            archive, (bytes, bytearray, memoryview, AsyncIterable, Iterable)
+        ):
+            raise TypeError(
+                "archive must be bytes, an iterable of bytes, or an async iterable of bytes"
+            )
+        importer = await self._native._begin_import_archive(path)
+        try:
+            if isinstance(archive, (bytes, bytearray, memoryview)):
+                await importer.write(bytes(archive))
+            elif isinstance(archive, AsyncIterable):
+                async for chunk in archive:
+                    if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                        raise TypeError("archive chunks must be bytes-like objects")
+                    await importer.write(bytes(chunk))
+            else:
+                for chunk in archive:
+                    if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                        raise TypeError("archive chunks must be bytes-like objects")
+                    await importer.write(bytes(chunk))
+            await importer.finish()
+        except BaseException:
+            importer.abort_sync()
+            raise
 
 
 class AsyncSandboxManager:
@@ -151,6 +229,12 @@ class AsyncSandbox:
 
     async def fork(self) -> AsyncSandbox:
         return AsyncSandbox(await self._native.fork())
+
+    async def set_timeout(self, timeout: float) -> None:
+        await self._native.set_timeout(timeout)
+
+    async def expose_port(self, port: int) -> ExposedEndpoint:
+        return await self._native.expose_port(port)
 
 
 class AsyncOutputSubscription(AsyncIterator[ProcessEvent]):
@@ -345,6 +429,6 @@ class AsyncTerminal:
 
 
 __all__ = [
-    "AsyncBackend", "AsyncConnection", "AsyncSandboxManager", "AsyncSandbox", "AsyncProcessManager",
-    "AsyncOutputSubscription", "AsyncProcess", "AsyncOutput", "AsyncTerminal",
+    "AsyncBackend", "AsyncByteStream", "AsyncConnection", "AsyncSandboxManager", "AsyncSandbox",
+    "AsyncProcessManager", "AsyncOutputSubscription", "AsyncProcess", "AsyncOutput", "AsyncTerminal",
 ]

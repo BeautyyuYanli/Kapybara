@@ -5,9 +5,9 @@ Kaly Machine library [`packages/kaly-machine`](../../../packages/kaly-machine/RE
 
 ## Why This Separation Exists
 
-Kaly exposes its Machine-side capabilities (`tunnel`, `proxy`, `files`,
-`oar`, and the control-plane lifecycle `Daemon`/`Run`) strictly as a reusable Go
-library in `packages/kaly-machine/`. Kapy compiles the actual binary
+Kaly exposes its Machine-side capabilities (`tunnel`, `proxy`, optional `files`,
+optional `oar`, and the control-plane lifecycle `Daemon`/`Run`) strictly as a
+reusable Go library in `packages/kaly-machine/`. Kapy compiles the actual binary
 that ships inside Machine sandboxes and worker containers (`kapy`), keeping
 container entrypoints, defaults, CLI subcommands, and branding under Kapy.
 
@@ -16,8 +16,8 @@ container entrypoints, defaults, CLI subcommands, and branding under Kapy.
 - `kapy daemon [flags...]`: Starts the Kapy Machine daemon.
   - Accepts all flags from `packages/kaly-machine` (`--control-listen`,
     `--control-token`, `--proxy-listen`, `--proxy-uds`, `--runtime-dir`,
-    `--files-root`, `--files-mode`, `--oar-sessions-root`, `--oar-runner-cmd`,
-    `--oar-landlock`).
+    `--enable-files`, `--files-root`, `--files-mode`, `--enable-oar`,
+    `--oar-sessions-root`, `--oar-runner-cmd`).
   - Environment variable fallback priority: `KAPY_DAEMON_*` first, then
     `KALY_MACHINE_*` (CLI flags always take precedence).
   - Kapy defaults:

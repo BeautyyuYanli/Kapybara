@@ -3,7 +3,7 @@
 Compiles and launches the real Go ``kapy`` executable (``kapy daemon ...``,
 embedding ``packages/kaly-machine`` with ``--oar-sessions-root`` strictly
 outside ``$HOME``), exercising:
-- ``OpenSolMachineBackend("local").get_control_endpoint(dial_mode="local_uds")``
+- ``OpenSolMachineRuntime`` ``local`` ``get_control_endpoint(dial_mode="local_uds")``
   including foreign-daemon port-collision rejection
 - ``MachineDaemonClient`` Forward Control Plane (``/healthz``, ``/v1/tunnels``,
   ``/v1/files/*`` round-trip & path-escape rejection)
@@ -42,12 +42,13 @@ import httpx
 import pytest
 
 from kaly.machine import (
+    DaemonDialConfig,
     MachineBackendProfile,
     MachineCreateSpec,
     MachineDaemonClient,
     MachineDaemonError,
     MachineUnavailableError,
-    OpenSolMachineBackend,
+    OpenSolMachineRuntime,
 )
 from kaly.spi.standalone import LocalFsArtifactStore
 from kaly.transport import (
@@ -254,16 +255,19 @@ async def test_real_go_daemon_e2e_h2_sse_window_mcp_artifacts_files_and_traversa
     profile = MachineBackendProfile(
         profile_id="local-e2e",
         backend="local",
-        transport_dial_mode="local_uds",
-        control_port=0,
+        ownership_mode="managed",
+        daemon_dial=DaemonDialConfig(
+            mode="local_uds",
+            port=0,
+            daemon_binary=str(daemon_binary),
+            daemon_args=("daemon",),
+            oar_sessions_root=str(oar_root),
+        ),
         local_root=str(local_root),
-        oar_sessions_root=str(oar_root),
-        daemon_binary=str(daemon_binary),
-        daemon_args=("daemon",),
-        oar_landlock=False,
         readiness_timeout_seconds=15.0,
     )
-    backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
+    runtime = OpenSolMachineRuntime(profiles={"local": profile})
+    backend = runtime.backend_view("local")
     handle = await backend.create(
         MachineCreateSpec(
             machine_id="m_e2e_1",
@@ -285,6 +289,13 @@ async def test_real_go_daemon_e2e_h2_sse_window_mcp_artifacts_files_and_traversa
 
         async with MachineDaemonClient(endpoint) as td:
             assert await td.healthz() is True
+            dcaps = await td.get_capabilities()
+            assert dcaps.tunnel_enabled is True
+            assert dcaps.files_enabled is True
+            assert dcaps.oar_enabled is True
+            dstate = await td.get_state()
+            assert dstate.active_tunnels == 0
+            assert dstate.active_oar_sessions == 0
 
             # 2. Verify real Go /v1/files/* round-trip (write/list/read/upload/download/escape).
             write_res = await td.write_file("hello/world.txt", b"hello-kaly", mkdir=True)
@@ -556,16 +567,19 @@ async def test_real_go_daemon_midflight_502_reconnect_rendezvous_mux_and_revocat
     profile = MachineBackendProfile(
         profile_id="local-reconnect",
         backend="local",
-        transport_dial_mode="local_uds",
-        control_port=0,
+        ownership_mode="managed",
+        daemon_dial=DaemonDialConfig(
+            mode="local_uds",
+            port=0,
+            daemon_binary=str(daemon_binary),
+            daemon_args=("daemon",),
+            oar_sessions_root=str(outside_home_root / "harness-sessions"),
+        ),
         local_root=str(outside_home_root / "machines"),
-        oar_sessions_root=str(outside_home_root / "harness-sessions"),
-        daemon_binary=str(daemon_binary),
-        daemon_args=("daemon",),
-        oar_landlock=False,
         readiness_timeout_seconds=15.0,
     )
-    backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
+    runtime = OpenSolMachineRuntime(profiles={"local": profile})
+    backend = runtime.backend_view("local")
     handle = await backend.create(
         MachineCreateSpec(
             machine_id="m_e2e_reconn",
@@ -760,17 +774,20 @@ for raw_line in sys.stdin:
     profile = MachineBackendProfile(
         profile_id="local-oar-e2e",
         backend="local",
-        transport_dial_mode="local_uds",
-        control_port=0,
+        ownership_mode="managed",
+        daemon_dial=DaemonDialConfig(
+            mode="local_uds",
+            port=0,
+            daemon_binary=str(daemon_binary),
+            daemon_args=("daemon",),
+            oar_sessions_root=str(oar_root),
+            oar_runner_cmd=str(runner_script),
+        ),
         local_root=str(outside_home_root / "machines"),
-        oar_sessions_root=str(oar_root),
-        daemon_binary=str(daemon_binary),
-        daemon_args=("daemon",),
-        oar_runner_cmd=str(runner_script),
-        oar_landlock=False,
         readiness_timeout_seconds=15.0,
     )
-    backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
+    runtime = OpenSolMachineRuntime(profiles={"local": profile})
+    backend = runtime.backend_view("local")
     handle = await backend.create(
         MachineCreateSpec(
             machine_id="m_e2e_oar",
@@ -896,7 +913,6 @@ async def test_real_go_daemon_refuses_foreign_daemon_port_collision(
         str(foreign_files),
         "--oar-sessions-root",
         str(foreign_oar),
-        "--oar-landlock=false",
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
     )
@@ -914,23 +930,26 @@ async def test_real_go_daemon_refuses_foreign_daemon_port_collision(
                         pass
                     await asyncio.sleep(0.05)
 
-        backend = OpenSolMachineBackend(
-            "local",
-            default_profile=MachineBackendProfile(
-                profile_id="local-collide",
-                backend="local",
-                transport_dial_mode="local_uds",
-                control_port=port,
-                control_token="our-own-different-token",
-                local_root=str(outside_home_root / "machines"),
-                oar_sessions_root=str(outside_home_root / "our-oar"),
-                daemon_binary=str(daemon_binary),
-                daemon_args=("daemon",),
-                oar_landlock=False,
-                readiness_timeout_seconds=5.0,
-            ),
-            prefer_opensol=False,
+        runtime = OpenSolMachineRuntime(
+            profiles={
+                "local": MachineBackendProfile(
+                    profile_id="local-collide",
+                    backend="local",
+                    ownership_mode="managed",
+                    daemon_dial=DaemonDialConfig(
+                        mode="local_uds",
+                        port=port,
+                        control_token="our-own-different-token",
+                        daemon_binary=str(daemon_binary),
+                        daemon_args=("daemon",),
+                        oar_sessions_root=str(outside_home_root / "our-oar"),
+                    ),
+                    local_root=str(outside_home_root / "machines"),
+                    readiness_timeout_seconds=5.0,
+                )
+            }
         )
+        backend = runtime.backend_view("local")
         handle = await backend.create(
             MachineCreateSpec(
                 machine_id="m_collide",
@@ -944,7 +963,7 @@ async def test_real_go_daemon_refuses_foreign_daemon_port_collision(
                 await backend.get_control_endpoint(handle)
         finally:
             await backend.destroy(handle)
-            await backend.aclose()
+            await runtime.aclose()
     finally:
         if foreign_proc.returncode is None:
             foreign_proc.terminate()
@@ -953,3 +972,79 @@ async def test_real_go_daemon_refuses_foreign_daemon_port_collision(
             except TimeoutError:
                 foreign_proc.kill()
                 await foreign_proc.wait()
+
+
+@pytest.mark.asyncio
+async def test_real_go_daemon_state_and_reset_ephemeral_wire_contract(
+    daemon_binary: Path,
+    outside_home_root: Path,
+) -> None:
+    """Real Go daemon /v1/state & /v1/reset-ephemeral match Python client wire keys & purge dirs."""
+    oar_root = outside_home_root / "reset-oar-sessions"
+    runner_script = outside_home_root / "oar-sleep-runner.sh"
+
+    def _write_runner() -> None:
+        runner_script.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
+        runner_script.chmod(0o755)
+
+    await asyncio.to_thread(_write_runner)
+
+    profile = MachineBackendProfile(
+        profile_id="local-reset-ephemeral",
+        backend="local",
+        ownership_mode="managed",
+        daemon_dial=DaemonDialConfig(
+            mode="local_uds",
+            port=0,
+            daemon_binary=str(daemon_binary),
+            daemon_args=("daemon",),
+            oar_sessions_root=str(oar_root),
+            oar_runner_cmd=str(runner_script),
+        ),
+        local_root=str(outside_home_root / "reset-machines"),
+        readiness_timeout_seconds=15.0,
+    )
+    runtime = OpenSolMachineRuntime(profiles={"local": profile})
+    backend = runtime.backend_view("local")
+    handle = await backend.create(
+        MachineCreateSpec(
+            machine_id="m_reset_wire",
+            namespace="ns_reset",
+            resource_group_id="rg_reset",
+            backend_type="local",
+        )
+    )
+    try:
+        endpoint = await backend.get_control_endpoint(handle)
+        async with MachineDaemonClient(endpoint) as td:
+            # 1. Open both a live tunnel AND a live long-running OAR session.
+            tunnel = await td.create_tunnel(thread_id="th_rst", machine_id=handle.machine_id)
+            oar_sess = await td.create_oar_session(
+                thread_id="th_rst",
+                tunnel_id=tunnel.tunnel_id,
+                oar_runtime="sleep",
+                cwd=handle.local_layout["workspace_dir"] if handle.local_layout else "",
+            )
+            session_dir = Path(oar_sess.session_dir)
+            assert await asyncio.to_thread(session_dir.is_dir)
+
+            # 2. GET /v1/state reports >=1 active tunnel AND >=1 active OAR session.
+            busy_state = await td.get_state()
+            assert busy_state.active_tunnels >= 1
+            assert busy_state.active_oar_sessions >= 1
+
+            # 3. POST /v1/reset-ephemeral(purge_oar_session_dirs=True) parses exact Go wire keys!
+            reset = await td.reset_ephemeral(purge_oar_session_dirs=True)
+            assert reset.tunnels_cleared >= 1
+            assert reset.oar_sessions_terminated >= 1
+            assert reset.oar_session_dirs_purged is True
+            assert not await asyncio.to_thread(session_dir.exists)
+
+            # 4. Subsequent GET /v1/state reports (0, 0) while daemon remains healthy.
+            clean_state = await td.get_state()
+            assert clean_state.active_tunnels == 0
+            assert clean_state.active_oar_sessions == 0
+            assert await td.healthz() is True
+    finally:
+        await backend.destroy(handle)
+        await runtime.aclose()

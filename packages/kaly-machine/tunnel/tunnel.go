@@ -162,7 +162,12 @@ func (t *Tunnel) serveStream(w http.ResponseWriter, r *http.Request) {
 	}
 	t.mgr.wg.Add(1)
 	t.mgr.mu.RUnlock()
-	defer t.mgr.wg.Done()
+	defer func() {
+		if hook := t.mgr.onBeforeStreamDone; hook != nil {
+			hook()
+		}
+		t.mgr.wg.Done()
+	}()
 
 	// Derive connCtx from Manager.baseCtx (not r.Context(), which is invalidated
 	// once websocket.Accept hijacks the underlying HTTP connection).

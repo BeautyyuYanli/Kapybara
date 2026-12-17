@@ -71,15 +71,21 @@ class CoroutineContractTests(unittest.TestCase):
         # Coroutine functions are the public scheduling contract, including methods
         # that can reject unsupported operations when their coroutine is executed.
         methods = {
-            sdk.AsyncConnection: ("exec", "shell"),
+            sdk.AsyncConnection: (
+                "exec", "shell", "download_file", "upload_file",
+                "export_archive", "import_archive",
+            ),
             sdk.AsyncSandboxManager: ("create", "list"),
-            sdk.AsyncSandbox: ("inspect", "start", "stop", "delete", "fork"),
+            sdk.AsyncSandbox: (
+                "inspect", "start", "stop", "delete", "fork", "set_timeout", "expose_port",
+            ),
             sdk.AsyncProcessManager: ("probe", "list", "spawn"),
             sdk.AsyncProcess: ("inspect", "wait", "pause", "start", "restart", "kill", "remove",
                           "signal", "send_input", "close_stdin", "resize"),
             sdk.AsyncOutput: ("read", "tail", "subscribe"),
             sdk.AsyncTerminal: ("read", "tail", "screen"),
             sdk.AsyncOutputSubscription: ("next_event", "aclose", "__anext__"),
+            sdk.AsyncByteStream: ("next_chunk", "aclose", "__anext__"),
         }
         for owner, names in methods.items():
             for name in names:

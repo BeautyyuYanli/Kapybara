@@ -835,6 +835,31 @@ class ReverseH2TunnelClient:
                         self._tunnel_context.tunnel_id,
                         status_code,
                     )
+                except ssl.SSLError as exc:
+                    if isinstance(
+                        exc,
+                        (
+                            ssl.SSLEOFError,
+                            ssl.SSLWantReadError,
+                            ssl.SSLWantWriteError,
+                            ssl.SSLZeroReturnError,
+                            ssl.SSLSyscallError,
+                        ),
+                    ):
+                        if not self._closed:
+                            logger.info(
+                                "Reverse-H2 tunnel %s TLS transport interrupted (%s); reconnecting",
+                                self._tunnel_context.tunnel_id,
+                                type(exc).__name__,
+                            )
+                    else:
+                        logger.warning(
+                            "Reverse-H2 tunnel %s permanent TLS error (%s); stopping",
+                            self._tunnel_context.tunnel_id,
+                            type(exc).__name__,
+                        )
+                        self._terminal_error = exc
+                        return
                 except (ws_exceptions.WebSocketException, OSError) as exc:
                     if not self._closed:
                         logger.info(

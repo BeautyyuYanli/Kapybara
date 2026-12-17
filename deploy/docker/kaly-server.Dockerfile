@@ -72,8 +72,8 @@ RUN uv venv --python /usr/local/bin/python3.12 /opt/venv \
 FROM python:3.12-slim-trixie AS runtime
 
 # Keep runtime state (/var/lib/kaly/* and /var/run/kaly) strictly outside
-# $HOME (/home/kaly) and outside /tmp to satisfy Go `kapy daemon` startup
-# checks and per-thread Linux Landlock filesystem isolation.
+# $HOME (/home/kaly) to satisfy Go `kapy daemon` startup checks and per-thread
+# 0700 session directory isolation.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

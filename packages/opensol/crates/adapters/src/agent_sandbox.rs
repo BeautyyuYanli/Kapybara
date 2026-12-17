@@ -103,6 +103,7 @@ impl AgentSandboxManager {
                 command: Command::new(self.config.program.to_string_lossy(), global),
                 stdin,
                 timeout: Some(self.config.request_timeout),
+                max_output_bytes: None,
             })
             .await
             .map_err(|mut error| {
@@ -220,6 +221,8 @@ fn sandbox_info(value: &Value, operation: &str) -> Result<SandboxInfo> {
         labels,
         state,
         native_state: native,
+        expires_at: None,
+        idle_timeout_seconds: None,
     })
 }
 

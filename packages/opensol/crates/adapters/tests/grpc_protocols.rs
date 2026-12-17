@@ -207,6 +207,42 @@ impl openshell::open_shell_server::OpenShell for NativeServer {
         }))
     }
 
+    async fn expose_service(
+        &self,
+        request: Request<openshell::ExposeServiceRequest>,
+    ) -> std::result::Result<Response<openshell::ServiceEndpointResponse>, Status> {
+        authenticate(&request);
+        let req = request.into_inner();
+        assert_eq!(req.sandbox, "sandbox");
+        assert_eq!(
+            req.authorization_mode,
+            openshell::ServiceAuthorizationMode::BearerPassthrough as i32
+        );
+        self.state
+            .lock()
+            .unwrap()
+            .operations
+            .push(format!("expose:{}", req.target_port));
+        Ok(Response::new(openshell::ServiceEndpointResponse {
+            endpoint: Some(openshell::ServiceEndpoint {
+                sandbox: req.sandbox.clone(),
+                name: req.name,
+                target_port: req.target_port,
+                ..Default::default()
+            }),
+            url: format!(
+                "{}://127.0.0.1:19443/{}/{}",
+                if req.target_port == 8080 {
+                    "http"
+                } else {
+                    "https"
+                },
+                req.sandbox,
+                req.target_port
+            ),
+        }))
+    }
+
     async fn exec_sandbox(
         &self,
         request: Request<openshell::ExecSandboxRequest>,
@@ -222,20 +258,39 @@ impl openshell::open_shell_server::OpenShell for NativeServer {
         if program == "permission" {
             return Err(Status::permission_denied("grpc-secret"));
         }
-        let mut events = vec![
-            Ok(openshell::ExecSandboxEvent {
-                payload: Some(openshell::exec_sandbox_event::Payload::Stdout(
-                    openshell::ExecSandboxStdout {
-                        data: vec![0, 0xff],
-                    },
-                )),
-            }),
-            Ok(openshell::ExecSandboxEvent {
-                payload: Some(openshell::exec_sandbox_event::Payload::Stderr(
-                    openshell::ExecSandboxStderr { data: vec![0x80] },
-                )),
-            }),
-        ];
+        let mut events = if program == "stderr-first" {
+            vec![
+                Ok(openshell::ExecSandboxEvent {
+                    payload: Some(openshell::exec_sandbox_event::Payload::Stderr(
+                        openshell::ExecSandboxStderr {
+                            data: b"ERR!".to_vec(),
+                        },
+                    )),
+                }),
+                Ok(openshell::ExecSandboxEvent {
+                    payload: Some(openshell::exec_sandbox_event::Payload::Stdout(
+                        openshell::ExecSandboxStdout {
+                            data: b"0123456789ab".to_vec(),
+                        },
+                    )),
+                }),
+            ]
+        } else {
+            vec![
+                Ok(openshell::ExecSandboxEvent {
+                    payload: Some(openshell::exec_sandbox_event::Payload::Stdout(
+                        openshell::ExecSandboxStdout {
+                            data: vec![0, 0xff],
+                        },
+                    )),
+                }),
+                Ok(openshell::ExecSandboxEvent {
+                    payload: Some(openshell::exec_sandbox_event::Payload::Stderr(
+                        openshell::ExecSandboxStderr { data: vec![0x80] },
+                    )),
+                }),
+            ]
+        };
         if program != "no-exit" {
             events.push(Ok(openshell::ExecSandboxEvent {
                 payload: Some(openshell::exec_sandbox_event::Payload::Exit(
@@ -495,6 +550,7 @@ async fn sandboxd_execute_bytes_arguments_deadline_and_unsupported_stdin() {
             command: Command::shell("cat"),
             stdin: vec![1],
             timeout: None,
+            max_output_bytes: None,
         })
         .await
         .unwrap_err();
@@ -513,16 +569,32 @@ async fn sandboxd_execute_bytes_arguments_deadline_and_unsupported_stdin() {
             command: Command::new("slow", Vec::<String>::new()),
             stdin: Vec::new(),
             timeout: Some(Duration::from_millis(80)),
+            max_output_bytes: None,
         })
         .await
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Timeout);
-    let state = fixture.state.lock().unwrap();
-    assert_eq!(state.executes.len(), 3);
-    let config = state.executes[0].config.as_ref().unwrap();
-    assert_eq!(config.command, ["printf", "%s", "' $()"]);
-    assert_eq!(config.cwd.as_deref(), Some("/work"));
-    assert_eq!(config.env_vars["KEY"], "value");
+    {
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(state.executes.len(), 3);
+        let config = state.executes[0].config.as_ref().unwrap();
+        assert_eq!(config.command, ["printf", "%s", "' $()"]);
+        assert_eq!(config.cwd.as_deref(), Some("/work"));
+        assert_eq!(config.env_vars["KEY"], "value");
+    }
+
+    // Bounded max_output_bytes truncation across stdout + stderr on sandboxd exec.
+    let bounded = connection
+        .exec(ExecRequest {
+            command: Command::new("printf", ["%s", "ok"]),
+            stdin: Vec::new(),
+            timeout: None,
+            max_output_bytes: Some(2),
+        })
+        .await
+        .unwrap();
+    assert!(bounded.truncated);
+    assert_eq!(bounded.stdout.len() + bounded.stderr.len(), 2);
 }
 
 #[tokio::test]
@@ -586,12 +658,24 @@ async fn openshell_native_lifecycle_exec_routing_and_failure_boundaries() {
             command,
             stdin: vec![0xff],
             timeout: Some(Duration::from_secs(2)),
+            max_output_bytes: None,
         })
         .await
         .unwrap();
     assert_eq!(result.stdout, [0, 0xff]);
     assert_eq!(result.stderr, [0x80]);
+    assert!(!result.truncated);
     assert_eq!(result.exit.code, Some(7));
+    // O4: OpenShell exec enforces streaming adapter BoundedOutput (stderr emitted before stdout
+    // is preserved first, distinguishing adapter streaming truncation from core post-hoc limits!).
+    let mut bounded_req = ExecRequest::new(Command::new("stderr-first", Vec::<String>::new()));
+    bounded_req.max_output_bytes = Some(6);
+    let bounded_res = connection.exec(bounded_req).await.unwrap();
+    assert!(bounded_res.truncated);
+    assert_eq!(bounded_res.stderr, b"ERR!");
+    assert_eq!(bounded_res.stdout, b"01");
+    assert_eq!(bounded_res.stdout.len() + bounded_res.stderr.len(), 6);
+    assert_eq!(bounded_res.exit.code, Some(7));
     assert_eq!(
         connection
             .exec(ExecRequest::new(Command::new(
@@ -616,11 +700,34 @@ async fn openshell_native_lifecycle_exec_routing_and_failure_boundaries() {
         resource.fork().await.unwrap_err().kind,
         ErrorKind::Unsupported
     );
+    assert_eq!(
+        resource
+            .set_timeout(Duration::from_secs(60))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    let exposed = resource.expose_port(8780).await.unwrap();
+    assert_eq!(exposed.url, "https://127.0.0.1:19443/sandbox/8780");
+    assert_eq!(
+        exposed.tls_ca.is_some(),
+        fixture.config.ca_certificate.is_some()
+    );
+    assert_eq!(connection.capabilities().transfer, None);
+    assert_eq!(
+        connection
+            .download_file("/etc/hosts")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
     resource.delete().await.unwrap();
     let state = fixture.state.lock().unwrap();
     assert_eq!(state.creates.len(), 1);
-    assert_eq!(state.commands.len(), 3);
-    assert_eq!(state.operations, ["stop", "start", "delete"]);
+    assert_eq!(state.commands.len(), 4);
+    assert_eq!(state.operations, ["stop", "start", "expose:8780", "delete"]);
     let create = &state.creates[0];
     assert_eq!(create.workload_template, "python");
     assert!(create.spec.is_none());
@@ -689,4 +796,30 @@ async fn unified_openshell_create_selects_template_or_native_spec_per_request() 
     assert!(state.creates[0].spec.is_none());
     assert!(state.creates[1].workload_template.is_empty());
     assert!(state.creates[1].spec.is_some());
+}
+
+#[tokio::test]
+async fn openshell_expose_port_attaches_tls_ca_only_for_https_urls() {
+    let certificates = tls_certificates();
+    let fixture = Fixture::serve(Some(ServerTlsConfig::new().identity(certificates.server))).await;
+    let mut grpc_cfg = fixture.config.clone();
+    grpc_cfg.ca_certificate = Some(Secret::new(certificates.ca.clone()));
+    let mgr = opensol_adapters::openshell::OpenShellSandboxManager::new(grpc_cfg, "team")
+        .unwrap()
+        .sandboxes();
+    let ep = mgr
+        .get(opensol_core::SandboxRef::new("openshell", "sandbox"))
+        .expose_port(8780)
+        .await
+        .unwrap();
+    assert!(ep.url.starts_with("https://"));
+    assert_eq!(ep.tls_ca.as_deref(), Some(certificates.ca.as_str()));
+
+    let ep_http = mgr
+        .get(opensol_core::SandboxRef::new("openshell", "sandbox"))
+        .expose_port(8080)
+        .await
+        .unwrap();
+    assert!(ep_http.url.starts_with("http://"));
+    assert_eq!(ep_http.tls_ca, None);
 }

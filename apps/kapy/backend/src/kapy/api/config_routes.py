@@ -17,7 +17,7 @@ Key route contracts:
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Response, status
 
@@ -33,6 +33,7 @@ from .schemas import (
     BookmarkCreate,
     BookmarkResponse,
     BookmarkUpdate,
+    DaemonDialConfigSchema,
     MachineProfileCreate,
     MachineProfileResponse,
     MachineProfileUpdate,
@@ -40,6 +41,13 @@ from .schemas import (
     ProviderResponse,
     ProviderUpdate,
 )
+
+
+def _dump_daemon_dial(dial: DaemonDialConfigSchema) -> dict[str, Any]:
+    """Serialize ``DaemonDialConfigSchema`` preserving only explicitly set fields plus ``mode``."""
+    dumped = dial.model_dump(exclude_unset=True, exclude_none=True)
+    dumped["mode"] = dial.mode
+    return dumped
 
 router = APIRouter(
     prefix="/api",
@@ -155,11 +163,14 @@ async def create_machine_profile(
         profile_id=body.id,
         name=body.name,
         backend=body.backend,
-        config_json=body.config_json,
-        default_spec_json=body.default_spec_json,
+        ownership_mode=body.ownership_mode,
+        opensol_config_json=body.opensol_config_json,
+        default_sandbox_spec_json=body.default_sandbox_spec_json,
+        opensol_connection_config_json=body.opensol_connection_config_json,
+        opensol_process_manager_config_json=body.opensol_process_manager_config_json,
+        daemon_dial_json=_dump_daemon_dial(body.daemon_dial_json),
         idle_stop_ttl_seconds=body.idle_stop_ttl_seconds,
         max_keep_awake_seconds=body.max_keep_awake_seconds,
-        transport_dial_mode=body.transport_dial_mode,
     )
     return MachineProfileResponse.model_validate(profile)
 
@@ -181,9 +192,10 @@ async def update_machine_profile(
     body: MachineProfileUpdate,
     repo: Annotated[KapyRepository, Depends(get_repository)],
 ) -> MachineProfileResponse:
-    profile = await repo.update_machine_profile(
-        profile_id, **body.model_dump(exclude_unset=True)
-    )
+    patch_data = body.model_dump(exclude_unset=True)
+    if "daemon_dial_json" in patch_data and body.daemon_dial_json is not None:
+        patch_data["daemon_dial_json"] = _dump_daemon_dial(body.daemon_dial_json)
+    profile = await repo.update_machine_profile(profile_id, **patch_data)
     return MachineProfileResponse.model_validate(profile)
 
 

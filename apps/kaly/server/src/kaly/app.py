@@ -19,9 +19,10 @@ import inspect
 import logging
 import shlex
 import signal
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import FastAPI
@@ -46,9 +47,14 @@ from .spi.loader import load_integration
 from .spi.plumbing import AdmissionGuard, KalyMetrics
 from .spi.protocols import ArtifactStore, IntegrationAdapter
 from .spi.standalone import LocalFsArtifactStore
+from .storage import repositories
 from .storage.db import Database
-from .storage.redis import RedisClient
-from .worker.machine_rpc import LocalMachineCommandDispatcher, MachineRpcWorker
+from .storage.redis import MACHINE_REVOCATIONS_CHANNEL, RedisClient
+from .worker.machine_rpc import (
+    LocalMachineCommandDispatcher,
+    MachineRpcWorker,
+    apply_machine_revocation_event,
+)
 from .worker.maintenance import LeaderMaintenanceRunner
 from .worker.pool import WorkerPool
 
@@ -192,9 +198,12 @@ class WorkerRuntime:
     pool: WorkerPool
     maintenance: LeaderMaintenanceRunner
     machine_rpc_worker: MachineRpcWorker | None = None
+    _redis: RedisClient | None = None
     _owned_infra: _RuntimeInfra | None = None
     _started: bool = False
     _stopped: bool = False
+    _revocation_stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    _revocation_task: asyncio.Task[None] | None = None
 
     @property
     def is_stopped(self) -> bool:
@@ -202,21 +211,51 @@ class WorkerRuntime:
         return self._stopped
 
     async def start(self) -> None:
-        """Start background Worker claim, maintenance, and optional Machine RPC loops."""
+        """Start background Worker claim, maintenance, revocation, and Machine RPC loops."""
         if self._started:
             return
         self._started = True
         self._stopped = False
+        self._revocation_stop_event.clear()
+        if self._redis is not None and (
+            self._revocation_task is None or self._revocation_task.done()
+        ):
+            self._revocation_task = asyncio.create_task(
+                self._run_revocation_listener(),
+                name="kaly-worker-revocations",
+            )
         if self.machine_rpc_worker is not None:
             self.machine_rpc_worker.start()
         self.maintenance.start()
         self.pool.start()
+
+    async def _run_revocation_listener(self) -> None:
+        assert self._redis is not None
+        while not self._revocation_stop_event.is_set():
+            try:
+                async for _, payload in self._redis.subscribe_json(MACHINE_REVOCATIONS_CHANNEL):
+                    await apply_machine_revocation_event(
+                        registry=self.registry,
+                        keep_awake_manager=self.keep_awake_manager,
+                        payload=payload,
+                    )
+                    if self._revocation_stop_event.is_set():
+                        return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug(
+                    "Worker revocation listener reconnecting after transient error",
+                    exc_info=True,
+                )
+                await asyncio.sleep(1.0)
 
     async def stop(self) -> None:
         """Gracefully drain active turns and close all Worker-owned resources."""
         if self._stopped:
             return
         self._stopped = True
+        self._revocation_stop_event.set()
 
         # 1. Drain active turns first so checkpoint/lease release still has working tools/backends.
         try:
@@ -224,7 +263,13 @@ class WorkerRuntime:
         except Exception:
             logger.warning("WorkerPool drain raised during shutdown", exc_info=True)
 
-        # 2. Stop background RPC and leader maintenance loops.
+        # 2. Stop background RPC, revocation listener, and leader maintenance loops.
+        if self._revocation_task is not None and not self._revocation_task.done():
+            self._revocation_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._revocation_task
+        self._revocation_task = None
+
         if self.machine_rpc_worker is not None:
             try:
                 await self.machine_rpc_worker.stop()
@@ -288,23 +333,41 @@ def create_worker_runtime(
         )
         owned_infra = resolved_infra
 
+    effective_artifact_store = _resolve_effective_artifact_store(
+        resolved_infra.integration.artifact_store
+    )
+    snapshot_backend = PortableSnapshotBackend(effective_artifact_store)
     resolved_registry = (
         registry
         if registry is not None
         else create_default_registry(
+            snapshot_backend=snapshot_backend,
+            artifact_store=effective_artifact_store,
             local_root=resolved.machine_local_root,
             oar_sessions_root=resolved.machine_oar_sessions_root,
             daemon_binary=resolved.machine_daemon_binary,
             daemon_args=tuple(shlex.split(resolved.machine_daemon_args)),
         )
     )
+    if resolved_registry.opensol_runtime is not None:
+
+        async def _touch_machine_on_lease_heartbeat(machine_id: str) -> None:
+            async with resolved_infra.database.session() as session:
+                machine = await repositories.get_machine(session, machine_id)
+                if machine is None or machine.status != "active":
+                    return
+                now = datetime.now(UTC)
+                machine.last_used_at = now
+                machine.updated_at = now
+                await session.commit()
+
+        resolved_registry.opensol_runtime.set_lease_heartbeat_callback(
+            _touch_machine_on_lease_heartbeat
+        )
+
     keep_awake_manager = KeepAwakeManager(
         max_keep_awake_seconds=resolved.max_keep_awake_seconds,
     )
-    effective_artifact_store = _resolve_effective_artifact_store(
-        resolved_infra.integration.artifact_store
-    )
-    snapshot_backend = PortableSnapshotBackend(effective_artifact_store)
 
     message_router = MessageRouter(resolved_infra.redis)
     egress_gate = EgressGate(router=message_router, redis=resolved_infra.redis)
@@ -328,6 +391,7 @@ def create_worker_runtime(
         machine_dispatcher=machine_dispatcher,
         artifact_store=effective_artifact_store,
         telemetry=resolved_infra.integration.telemetry,
+        redis=resolved_infra.redis,
         max_keep_awake_seconds=resolved.max_keep_awake_seconds,
     )
     oar_driver = OarTurnDriver(
@@ -350,6 +414,7 @@ def create_worker_runtime(
         telemetry=resolved_infra.integration.telemetry,
         actor_callbacks=resolved_infra.integration.actor_callbacks,
         oar_driver=oar_driver,
+        machine_registry=resolved_registry,
     )
     pool = WorkerPool(
         database=resolved_infra.database,
@@ -377,7 +442,10 @@ def create_worker_runtime(
         MachineRpcWorker(
             redis=resolved_infra.redis,
             dispatcher=machine_dispatcher,
+            registry=resolved_registry,
+            keep_awake_manager=keep_awake_manager,
             max_concurrency=resolved.worker_concurrency,
+            enable_revocation_listener=False,
         )
         if enable_machine_rpc
         else None
@@ -399,6 +467,7 @@ def create_worker_runtime(
         pool=pool,
         maintenance=maintenance,
         machine_rpc_worker=machine_rpc_worker,
+        _redis=resolved_infra.redis,
         _owned_infra=owned_infra,
     )
 
@@ -523,6 +592,14 @@ def create_app(
         resolved.api_token.get_secret_value() if resolved.api_token is not None else None
     )
     effective_artifact_store = _resolve_effective_artifact_store(infra.integration.artifact_store)
+    async def _on_revocation(payload: Mapping[str, Any]) -> None:
+        if worker_runtime is not None:
+            await apply_machine_revocation_event(
+                registry=worker_runtime.registry,
+                keep_awake_manager=worker_runtime.keep_awake_manager,
+                payload=payload,
+            )
+
     deps = GatewayDependencies(
         infra.database,
         infra.redis,
@@ -534,6 +611,7 @@ def create_app(
         mode=resolved.mode,
         integration=resolved.integration,
         max_keep_awake_seconds=resolved.max_keep_awake_seconds,
+        on_revocation=_on_revocation if worker_runtime is not None else None,
     )
 
     @asynccontextmanager

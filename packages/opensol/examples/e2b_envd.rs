@@ -35,6 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 command: Command::new("printf", ["%s", "completed command\n"]),
                 stdin: Vec::new(),
                 timeout: Some(Duration::from_secs(10)),
+                max_output_bytes: None,
             })
             .await?;
         std::io::stdout().write_all(&result.stdout)?;

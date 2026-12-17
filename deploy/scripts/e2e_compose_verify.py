@@ -22,12 +22,15 @@ invariants via `docker inspect` / `docker exec`:
    decrypted `Authorization: Bearer` credentials and `X-E2E-Run` extra headers
    (guaranteed removal in context manager `finally`).
 4. Full multi-container functional loop through Nginx `/api/*` and `WS /api/stream`:
-   - Encrypted/masked Kapy Provider, Machine Profile, Agents, ResourceGroup, Channel,
-     Bookmark auto-sync, and Member Threads.
+   - Encrypted/masked Kapy Provider, dynamic OpenSOL backend discovery
+     (`/api/machine-backends`), three-part orthogonal Machine Profile, Agents,
+     ResourceGroup, Channel, Bookmark auto-sync, and Member Threads.
    - Direct Machine E2E across split `gateway -> Redis RPC -> worker` (`opensol` +
-     live Go `kapy daemon` process & `proxy.sock` proof): create, mount, exec,
-     files write/list/read/upload/download, keep-awake, snapshot create, cross-container
-     HMAC blob download through `kaly-gateway`, and snapshot delete.
+     live Go `kapy daemon` process & `proxy.sock` proof): create with saved
+     orthogonal `local_uds` profile, verify projected capabilities, mount, exec,
+     files write/list/read/upload/download, keep-awake, live fork with parent/child
+     isolation, logical snapshot create + unified `source` restore, cross-container
+     HMAC blob download through `kaly-gateway`, and snapshot delete + 404 verification.
    - Live Agent Turn E2E across all containers: deliver -> Worker `SKIP LOCKED` claim ->
      Kapy `/internal/kaly/wake-admission` -> authenticated mock LLM SSE ->
      `ephemeral_delta` & committed `live_event` over `WS /api/stream` -> verify non-target
@@ -502,7 +505,7 @@ def verify_topology_and_isolation(
     backend_cid = containers["kapy-backend"]
     isolation_script = (
         "import importlib, importlib.util\n"
-        "for mod in ('kaly', 'kapy_integration'):\n"
+        "for mod in ('kaly', 'kapy_integration', 'opensol'):\n"
         "    if importlib.util.find_spec(mod) is not None:\n"
         "        raise SystemExit(f'Forbidden module spec present in kapy-backend: {mod}')\n"
         "    try:\n"
@@ -516,7 +519,7 @@ def verify_topology_and_isolation(
     )
     iso_out = docker_exec(backend_cid, ["python", "-c", isolation_script]).stdout.strip()
     check(iso_out == "ISOLATED", f"Unexpected backend isolation output: {iso_out!r}")
-    tracker.ok("topology.kapy_backend_isolation", "kaly & kapy_integration absent")
+    tracker.ok("topology.kapy_backend_isolation", "kaly, kapy_integration & opensol absent")
 
     return containers
 
@@ -758,6 +761,29 @@ def _verify_worker_daemon_stopped(worker_cid: str, *, machine_id: str) -> None:
     check(out == "DAEMON_STOPPED", f"Unexpected daemon stop check output: {out!r}")
 
 
+def _lookup_snapshot_ref_in_worker(worker_cid: str, snapshot_id: str) -> str:
+    """Resolve the internal backing snapshot_ref from Kaly DB inside kaly-worker."""
+    lookup_script = (
+        "import asyncio, os, sys\n"
+        "from sqlalchemy import text\n"
+        "from kaly.storage.db import Database\n"
+        "sid = sys.argv[1]\n"
+        "async def _main():\n"
+        "    db = Database.from_url(os.environ['KALY_DATABASE_URL'])\n"
+        "    try:\n"
+        "        async with db.session() as s:\n"
+        "            sql = 'SELECT snapshot_ref FROM kaly_snapshots WHERE snapshot_id = :sid'\n"
+        "            row = (await s.execute(text(sql), {'sid': sid})).first()\n"
+        "            if row is None:\n"
+        "                raise SystemExit(f'snapshot row not found: {sid}')\n"
+        "            print(row[0])\n"
+        "    finally:\n"
+        "        await db.dispose()\n"
+        "asyncio.run(_main())\n"
+    )
+    return docker_exec(worker_cid, ["python", "-c", lookup_script, snapshot_id]).stdout.strip()
+
+
 def _verify_cross_container_artifact_blob(
     *,
     worker_cid: str,
@@ -809,21 +835,58 @@ async def verify_machine_rpc_and_snapshots(
     namespace: str,
     thread_a_id: str,
     run_id: str,
+    machine_profile: dict[str, Any],
     tracker: CheckTracker,
 ) -> str:
     """Exercise split gateway -> Redis RPC -> worker Machine ops, kapy daemon, and snapshots."""
     requested_machine_id = f"m_e2e_{run_id}"
+    orthogonal_profile = {
+        "profile_id": machine_profile["id"],
+        "name": machine_profile["name"],
+        "backend": machine_profile["backend"],
+        "ownership_mode": machine_profile["ownership_mode"],
+        "opensol_config": dict(machine_profile.get("opensol_config_json") or {}),
+        "default_sandbox_spec": dict(machine_profile.get("default_sandbox_spec_json") or {}),
+        "opensol_connection_config": machine_profile.get("opensol_connection_config_json"),
+        "opensol_process_manager_config": machine_profile.get(
+            "opensol_process_manager_config_json"
+        ),
+        "daemon_dial": dict(machine_profile.get("daemon_dial_json") or {"mode": "local_uds"}),
+        "idle_stop_ttl_seconds": machine_profile.get("idle_stop_ttl_seconds", 900),
+        "max_keep_awake_seconds": machine_profile.get("max_keep_awake_seconds", 3600),
+    }
     r_mc = await client.post(
         f"/api/resource-groups/{rg_id}/machines",
         json={
             "backend_type": "local",
+            "ownership_mode": "managed",
             "machine_id": requested_machine_id,
-            "options": {"machine_id": requested_machine_id},
+            "options": {
+                "machine_id": requested_machine_id,
+                "machine_profile": orthogonal_profile,
+            },
         },
     )
     check(r_mc.status_code in (200, 201), f"create machine failed: {r_mc.status_code} {r_mc.text}")
-    machine_id = r_mc.json()["machine_id"]
+    mc_body = r_mc.json()
+    machine_id = mc_body["machine_id"]
     check(machine_id == requested_machine_id, f"Unexpected machine_id: {machine_id!r}")
+    check(mc_body.get("ownership_mode") == "managed", f"Unexpected ownership_mode: {mc_body}")
+    check(mc_body.get("status") == "active", f"Unexpected machine status: {mc_body}")
+    caps = mc_body.get("capabilities")
+    check(
+        isinstance(caps, dict)
+        and caps.get("ownership_mode") == "managed"
+        and caps.get("sleep_behavior") == "never"
+        and caps.get("supports_keep_awake") is False
+        and caps.get("fork_fidelity") == "filesystem_only"
+        and caps.get("snapshot_fidelity") == "filesystem_only"
+        and isinstance(caps.get("files"), dict)
+        and caps["files"].get("enabled") is True
+        and caps["files"].get("supports_list") is True
+        and caps["files"].get("via") == "machine_daemon",
+        f"Unexpected local machine capabilities: {mc_body}",
+    )
 
     r_mnt = await client.post(
         f"/api/threads/{thread_a_id}/machines",
@@ -894,17 +957,155 @@ async def verify_machine_rpc_and_snapshots(
         f"/api/machines/{machine_id}/keep-awake", json={"duration_seconds": 120}
     )
     check(r_ka.status_code == 200, f"keep-awake failed: {r_ka.status_code} {r_ka.text}")
-    check(r_ka.json().get("machine_id") == machine_id, f"keep-awake mismatch: {r_ka.json()}")
+    ka_body = r_ka.json()
+    check(ka_body.get("machine_id") == machine_id, f"keep-awake mismatch: {ka_body}")
+    check(
+        ka_body.get("supported") is False,
+        f"Expected supported=False on local always-on machine: {ka_body}",
+    )
+
+    # Live fork (filesystem_only) -> verify lineage, copied file, and parent/child isolation.
+    forked_id = f"m_e2e_fork_{run_id}"
+    r_fork = await client.post(
+        f"/api/machines/{machine_id}/fork",
+        json={"fidelity": "filesystem_only", "machine_id": forked_id},
+    )
+    check(
+        r_fork.status_code in (200, 201),
+        f"machine fork failed: {r_fork.status_code} {r_fork.text}",
+    )
+    fork_body = r_fork.json()
+    check(fork_body.get("machine_id") == forked_id, f"Unexpected forked machine_id: {fork_body}")
+    check(
+        fork_body.get("parent_machine_id") == machine_id,
+        f"Unexpected parent_machine_id on fork: {fork_body}",
+    )
+    check(
+        fork_body.get("actual_fidelity") == "filesystem_only",
+        f"Unexpected actual_fidelity on fork: {fork_body}",
+    )
+    r_fork_rd = await client.post(
+        f"/api/machines/{forked_id}/files/read", json={"path": "notes/hello.txt"}
+    )
+    check(r_fork_rd.status_code == 200, f"forked files/read failed: {r_fork_rd.text}")
+    check(
+        r_fork_rd.json()["content"] == "prod-compose-e2e-line\n",
+        f"forked files/read mismatch: {r_fork_rd.json()}",
+    )
+    # Prove child mutations do not leak back into parent workspace.
+    r_fork_mut = await client.post(
+        f"/api/machines/{forked_id}/files/write",
+        json={"path": "notes/child-only.txt", "content": "isolated-child\n", "create_dirs": True},
+    )
+    check(r_fork_mut.status_code == 200, f"forked child write failed: {r_fork_mut.text}")
+    r_parent_check = await client.post(
+        f"/api/machines/{machine_id}/files/read", json={"path": "notes/child-only.txt"}
+    )
+    check(
+        r_parent_check.status_code == 404,
+        f"Child mutation leaked into parent workspace: {r_parent_check.status_code}",
+    )
+    r_fork_retire = await client.post(
+        f"/api/machines/{forked_id}/retire", json={"reason": "e2e-fork-cleanup"}
+    )
+    check(r_fork_retire.status_code == 200, f"forked retire failed: {r_fork_retire.text}")
+    _verify_worker_daemon_stopped(containers["kaly-worker"], machine_id=forked_id)
 
     r_snap = await client.post(
-        f"/api/machines/{machine_id}/snapshots", json={"label": "prod-e2e-snap"}
+        f"/api/machines/{machine_id}/snapshots",
+        json={"label": "prod-e2e-snap", "fidelity": "filesystem_only"},
     )
     check(r_snap.status_code in (200, 201), f"snapshot create failed: {r_snap.text}")
-    snap_ref = r_snap.json()["snapshot_ref"]
-    check(snap_ref.startswith("artifact://"), f"Unexpected snapshot_ref: {r_snap.json()}")
-    snap_id = snap_ref.removeprefix("artifact://")
+    snap_body = r_snap.json()
+    snap_id = snap_body["snapshot_id"]
+    check(snap_id.startswith("snap_"), f"Unexpected logical snapshot_id: {snap_body}")
+    check("snapshot_ref" not in snap_body, f"Internal snapshot_ref leaked externally: {snap_body}")
+    check(
+        snap_body.get("actual_fidelity") == "filesystem_only",
+        f"Unexpected snapshot actual_fidelity: {snap_body}",
+    )
+
+    # Mutate parent AFTER snapshot capture to prove point-in-time snapshot immutability!
+    r_post_snap_mut = await client.post(
+        f"/api/machines/{machine_id}/files/write",
+        json={
+            "path": "notes/hello.txt",
+            "content": "post-snapshot-parent-mutation\n",
+            "create_dirs": True,
+        },
+    )
+    check(
+        r_post_snap_mut.status_code == 200,
+        f"post-snapshot parent write failed: {r_post_snap_mut.text}",
+    )
+
+    # Derive a machine from the logical snapshot via unified CreateMachineRequest.source.
+    restored_id = f"m_e2e_snap_{run_id}"
+    r_rest = await client.post(
+        f"/api/resource-groups/{rg_id}/machines",
+        json={
+            "backend_type": "local",
+            "machine_id": restored_id,
+            "source": {"kind": "snapshot", "snapshot_id": snap_id},
+            "options": {"machine_id": restored_id},
+        },
+    )
+    check(
+        r_rest.status_code in (200, 201),
+        f"snapshot restore machine failed: {r_rest.status_code} {r_rest.text}",
+    )
+    check(
+        r_rest.json().get("base_snapshot_id") == snap_id,
+        f"Unexpected base_snapshot_id on restored machine: {r_rest.json()}",
+    )
+    r_rest_rd = await client.post(
+        f"/api/machines/{restored_id}/files/read", json={"path": "notes/hello.txt"}
+    )
+    check(r_rest_rd.status_code == 200, f"restored files/read failed: {r_rest_rd.text}")
+    check(
+        r_rest_rd.json()["content"] == "prod-compose-e2e-line\n",
+        f"Snapshot point-in-time immutability violated: {r_rest_rd.json()}",
+    )
+    # Prove restored child writes stay isolated from parent workspace!
+    r_rest_mut = await client.post(
+        f"/api/machines/{restored_id}/files/write",
+        json={
+            "path": "notes/restored-child-only.txt",
+            "content": "isolated-restored-child\n",
+            "create_dirs": True,
+        },
+    )
+    check(r_rest_mut.status_code == 200, f"restored child write failed: {r_rest_mut.text}")
+    r_parent_iso = await client.post(
+        f"/api/machines/{machine_id}/files/read",
+        json={"path": "notes/restored-child-only.txt"},
+    )
+    check(
+        r_parent_iso.status_code == 404,
+        f"Restored child mutation leaked into parent workspace: {r_parent_iso.status_code}",
+    )
+    # Restore parent hello.txt content for downstream checks.
+    r_parent_restore = await client.post(
+        f"/api/machines/{machine_id}/files/write",
+        json={
+            "path": "notes/hello.txt",
+            "content": "prod-compose-e2e-line\n",
+            "create_dirs": True,
+        },
+    )
+    check(
+        r_parent_restore.status_code == 200,
+        f"parent hello.txt restore failed: {r_parent_restore.text}",
+    )
+    r_rest_retire = await client.post(
+        f"/api/machines/{restored_id}/retire", json={"reason": "e2e-snapshot-restore-cleanup"}
+    )
+    check(r_rest_retire.status_code == 200, f"restored retire failed: {r_rest_retire.text}")
+    _verify_worker_daemon_stopped(containers["kaly-worker"], machine_id=restored_id)
 
     # Verify cross-container shared kaly_artifacts_data + HMAC signing secret on gateway.
+    snap_ref = _lookup_snapshot_ref_in_worker(containers["kaly-worker"], snap_id)
+    check(snap_ref.startswith("artifact://"), f"Unexpected backing snapshot_ref: {snap_ref!r}")
     _verify_cross_container_artifact_blob(
         worker_cid=containers["kaly-worker"],
         gateway_cid=containers["kaly-gateway"],
@@ -917,9 +1118,23 @@ async def verify_machine_rpc_and_snapshots(
     check(
         r_del_snap.json().get("deleted") is True, f"snapshot delete not true: {r_del_snap.json()}"
     )
+    # Restoring from a deleted logical snapshot must fail closed with 404.
+    r_post_del_rest = await client.post(
+        f"/api/resource-groups/{rg_id}/machines",
+        json={
+            "backend_type": "local",
+            "source": {"kind": "snapshot", "snapshot_id": snap_id},
+        },
+    )
+    check(
+        r_post_del_rest.status_code == 404,
+        f"Expected 404 restoring deleted snapshot, got {r_post_del_rest.status_code} "
+        f"{r_post_del_rest.text}",
+    )
     tracker.ok(
         "machine.split_rpc_opensol_daemon_snapshots",
-        f"machine={machine_id}, kapy_daemon=live, gateway_blob=zstd_200, snap_deleted={snap_id}",
+        f"machine={machine_id}, fork={forked_id}, restore={restored_id}, "
+        f"kapy_daemon=live, gateway_blob=zstd_200, snap_deleted={snap_id}",
     )
     return machine_id
 
@@ -1288,20 +1503,39 @@ async def run_live_e2e(
             )
             tracker.ok("kapy.provider_encrypted_and_masked", provider_id)
 
+            r_backends = await client.get("/api/machine-backends")
+            check(r_backends.status_code == 200, f"GET machine-backends failed: {r_backends.text}")
+            backend_names = {
+                b.get("backend")
+                for b in r_backends.json().get("backends", [])
+                if isinstance(b, dict)
+            }
+            check(
+                {"local", "docker", "e2b", "ssh"}.issubset(backend_names),
+                f"Expected OpenSOL backends missing from /api/machine-backends: {backend_names}",
+            )
+            tracker.ok("kapy.machine_backends_discovered", f"count={len(backend_names)}")
+
             r_mp = await client.post(
                 "/api/machine-profiles",
                 json={
                     "name": f"e2e-local-uds-{run_id}",
                     "backend": "local",
-                    "config_json": {},
-                    "default_spec_json": {},
+                    "ownership_mode": "managed",
+                    "opensol_config_json": {},
+                    "default_sandbox_spec_json": {},
+                    "daemon_dial_json": {"mode": "local_uds"},
                     "idle_stop_ttl_seconds": 900,
                     "max_keep_awake_seconds": 3600,
-                    "transport_dial_mode": "local_uds",
                 },
             )
             check(r_mp.status_code == 201, f"create machine profile failed: {r_mp.text}")
-            profile_id = r_mp.json()["id"]
+            machine_profile = r_mp.json()
+            profile_id = machine_profile["id"]
+            check(
+                machine_profile.get("daemon_dial_json") == {"mode": "local_uds"},
+                f"Minimal local_uds profile leaked extra defaults: {machine_profile}",
+            )
 
             r_agent_a = await client.post(
                 "/api/agents",
@@ -1418,6 +1652,7 @@ async def run_live_e2e(
                     namespace=namespace,
                     thread_a_id=thread_a_id,
                     run_id=run_id,
+                    machine_profile=machine_profile,
                     tracker=tracker,
                 )
 

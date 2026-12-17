@@ -29,6 +29,7 @@ impl Default for UnavailableConnection {
                 timeout: true,
                 separate_stderr: true,
                 cancellation: opensol_core::ExecCancellation::NoTargetTerminationGuarantee,
+                transfer: None,
             },
         }
     }

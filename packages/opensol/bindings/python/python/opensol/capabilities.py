@@ -28,12 +28,19 @@ class StopCapabilities(TypedDict):
     preserves_memory: bool
 
 
+class ForkCapabilities(TypedDict):
+    preserves_memory: bool
+    supports_immutable_point: bool
+
+
 class SandboxCapabilities(TypedDict):
     inspect: bool
     start: bool
     stop: StopCapabilities | None
     delete: bool
-    fork: bool
+    fork: ForkCapabilities | None
+    set_timeout: bool
+    port_exposure: bool
 
 
 class SandboxManagerCapabilities(TypedDict):
@@ -47,11 +54,17 @@ class InputConstraints(TypedDict):
     max_bytes: int | None
 
 
+class TransferCapabilities(TypedDict):
+    file: bool
+    archive: bool
+
+
 class ConnectionCapabilities(TypedDict):
     stdin: InputConstraints | None
     timeout: bool
     separate_stderr: bool
     cancellation: ExecCancellation
+    transfer: TransferCapabilities | None
 
 
 class SpawnMode(TypedDict):
@@ -113,11 +126,29 @@ class ProcessManagerCapabilities(TypedDict):
     terminal: TerminalCapabilities
 
 
+class FullCapabilities(TypedDict):
+    backend_name: str
+    backend: BackendCapabilities
+    sandbox_manager: SandboxManagerCapabilities | None
+    connection: ConnectionCapabilities | None
+    process_manager: ProcessManagerCapabilities | None
+
+
+class BackendDescriptor(TypedDict):
+    backend: str
+    capabilities: BackendCapabilities
+    sandbox_manager: SandboxManagerCapabilities | None
+    connection: ConnectionCapabilities | None
+    process_manager: ProcessManagerCapabilities | None
+
+
 __all__ = [
     "BackendCapabilities", "TargetRequirement", "ConnectionDependency",
-    "SandboxManagerCapabilities", "SandboxCapabilities", "StopCapabilities",
-    "InputContent", "InputConstraints", "ExecCancellation", "ConnectionCapabilities",
+    "SandboxManagerCapabilities", "SandboxCapabilities", "StopCapabilities", "ForkCapabilities",
+    "InputContent", "InputConstraints", "ExecCancellation", "TransferCapabilities",
+    "ConnectionCapabilities",
     "SpawnMode", "ProcessManagerCapabilities", "ProcessCapabilities", "ProcessInputCapabilities",
     "KillEffect", "CompletionKind", "Signal", "OutputChannel", "SubscriptionDelivery",
     "SubscriptionSources", "OutputCapabilities", "TerminalCapabilities",
+    "FullCapabilities", "BackendDescriptor",
 ]

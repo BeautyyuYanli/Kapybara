@@ -1336,6 +1336,62 @@ class LocalFsArtifactStore(ArtifactStore):
                 continue
             shutil.rmtree(staging, ignore_errors=True)
 
+    def _delete_blob_sync(
+        self,
+        *,
+        namespace: str,
+        artifact_uri: str,
+        resource_group_id: str | None = None,
+    ) -> bool:
+        ns = _validate_path_segment(namespace, "namespace")
+        artifact_id = _parse_artifact_id(artifact_uri)
+        ns_dir = (self._root / ns).resolve()
+        if not ns_dir.is_relative_to(self._root) or not ns_dir.is_dir():
+            return False
+
+        rg_dirs: list[Path] = []
+        if resource_group_id:
+            rg_seg = _validate_path_segment(resource_group_id, "resource_group_id")
+            candidate = (ns_dir / rg_seg).resolve()
+            if candidate.is_relative_to(ns_dir) and candidate.is_dir():
+                rg_dirs.append(candidate)
+        else:
+            rg_dirs = [
+                d.resolve()
+                for d in ns_dir.iterdir()
+                if d.is_dir() and not d.name.startswith(".purging-")
+            ]
+
+        deleted = False
+        for rg_dir in rg_dirs:
+            blob_path = (rg_dir / artifact_id).resolve()
+            meta_path = (rg_dir / f"{artifact_id}.meta.json").resolve()
+            if not blob_path.is_relative_to(rg_dir):
+                continue
+            if blob_path.is_file():
+                blob_path.unlink(missing_ok=True)
+                deleted = True
+            if meta_path.is_relative_to(rg_dir) and meta_path.is_file():
+                meta_path.unlink(missing_ok=True)
+                deleted = True
+        return deleted
+
+    async def delete_blob(
+        self,
+        *,
+        namespace: str,
+        artifact_uri: str,
+        resource_group_id: str | None = None,
+    ) -> bool:
+        """Delete a single artifact blob scoped strictly to ``namespace`` (and optional RG)."""
+        return await anyio.to_thread.run_sync(
+            lambda: self._delete_blob_sync(
+                namespace=namespace,
+                artifact_uri=artifact_uri,
+                resource_group_id=resource_group_id,
+            )
+        )
+
     async def purge_scope(self, *, scope_type: TombstoneScopeType, scope_id: str) -> None:
         """Atomically rename-and-delete matching namespace or resource_group trees."""
         await anyio.to_thread.run_sync(self._purge_scope_sync, scope_type, scope_id)
@@ -1663,6 +1719,45 @@ class S3ArtifactStore(ArtifactStore):
         if key is None:
             raise FileNotFoundError(f"Artifact '{artifact_id}' not found in namespace '{ns}'")
         return self.presign_url(method="GET", key=key)
+
+    async def delete_blob(
+        self,
+        *,
+        namespace: str,
+        artifact_uri: str,
+        resource_group_id: str | None = None,
+    ) -> bool:
+        """Delete a single S3 artifact object scoped strictly to ``namespace`` (and optional RG)."""
+        ns = _validate_path_segment(namespace, "namespace")
+        artifact_id = _parse_artifact_id(artifact_uri)
+        rg_seg = (
+            _validate_path_segment(resource_group_id, "resource_group_id")
+            if resource_group_id
+            else None
+        )
+        key = self._cache_get((ns, artifact_id))
+        if key is not None and rg_seg is not None and not _matches_rg_segment(
+            key, self._rg_segment_index, rg_seg
+        ):
+            key = None
+        if key is None:
+            if rg_seg is not None:
+                prefix = (
+                    f"{self._prefix}/{ns}/{rg_seg}/" if self._prefix else f"{ns}/{rg_seg}/"
+                )
+            else:
+                prefix = f"{self._prefix}/{ns}/" if self._prefix else f"{ns}/"
+            candidates = await self._list_keys(prefix)
+            suffix = f"/{artifact_id}"
+            for candidate in candidates:
+                if candidate.endswith(suffix):
+                    key = candidate
+                    break
+        if key is None:
+            return False
+        await self._delete_key(key)
+        self._key_cache.pop((ns, artifact_id), None)
+        return True
 
     async def purge_scope(self, *, scope_type: TombstoneScopeType, scope_id: str) -> None:
         """List and delete all objects matching ``namespace`` or ``resource_group`` via SigV4."""

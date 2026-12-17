@@ -18,9 +18,13 @@ Wire protocol & Worker reply contract:
   timeouts return structured Worker results instead of premature ``504``).
 - **Method result keys**:
   - ``create_machine``: MUST return ``{"machine_ref": str}``; optional
-    ``base_snapshot_id: str | None``, ``awake_until: str | None`` (ISO-8601).
+    ``machine_id: str``, ``ownership_mode: str``, ``base_snapshot_id: str | None``,
+    ``awake_until: str | None`` (ISO-8601), ``capabilities: dict``.
+  - ``fork_machine``: MUST return ``{"machine_ref": str, "actual_fidelity": str}``;
+    optional ``machine_id: str``, ``parent_machine_id: str``, ``awake_until: str | None``,
+    ``capabilities: dict``.
   - ``exec_machine``: returns command result dict (e.g. ``exit_code``,
-    ``stdout``, ``stderr``); optional ``awake_until: str | None``.
+    ``stdout``, ``stderr``, ``timed_out``, ``truncated``); optional ``awake_until: str | None``.
   - ``keep_awake``: returns ``{"supported": bool}``; optional
     ``awake_until: str | None`` when supported.
   - ``upload_file``: Gateway sends ``content_b64`` (bounded by
@@ -32,7 +36,8 @@ Wire protocol & Worker reply contract:
     ``max_binary_bytes`` (``413``), and returns decoded ``{"content": bytes,
     "content_type": ..., "content_disposition": ...}``.
   - ``list_files``, ``read_file``, ``write_file``, ``create_snapshot``,
-    ``delete_snapshot``, ``retire_machine``: return method-specific JSON dicts.
+    ``delete_snapshot``, ``retire_machine``, ``detach_machine``,
+    ``process_operation``, ``list_backends``: return method-specific JSON dicts.
 """
 
 from __future__ import annotations
@@ -57,6 +62,7 @@ _DEFAULT_MAX_BINARY_BYTES = 16 * 1024 * 1024  # 16 MiB
 
 MachineRpcMethod = Literal[
     "create_machine",
+    "fork_machine",
     "exec_machine",
     "list_files",
     "read_file",
@@ -67,6 +73,9 @@ MachineRpcMethod = Literal[
     "create_snapshot",
     "delete_snapshot",
     "retire_machine",
+    "detach_machine",
+    "process_operation",
+    "list_backends",
 ]
 
 
@@ -166,12 +175,30 @@ class MachineCommandDispatcher(Protocol):
         resource_group_id: str,
         namespace: str,
         backend_type: str,
-        snapshot_ref: str | None = None,
+        ownership_mode: str = "managed",
+        source: Mapping[str, Any] | None = None,
+        resolved_source: Mapping[str, Any] | None = None,
         access_mode: str = "concurrent",
         keep_awake_seconds: int | None = None,
         options: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Provision a backend Machine; MUST return ``{"machine_ref": str, ...}``."""
+        """Provision or attach a backend Machine; MUST return ``{"machine_ref": str, ...}``."""
+        ...
+
+    async def fork_machine(
+        self,
+        *,
+        source_machine_id: str,
+        source_machine_ref: str,
+        source_backend_type: str,
+        source_ownership_mode: str | None = None,
+        target_resource_group_id: str,
+        target_namespace: str,
+        fidelity: str = "auto",
+        keep_awake_seconds: int | None = None,
+        target_machine_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Live-fork ``source_machine_ref`` into a new mutable Machine."""
         ...
 
     async def exec_machine(
@@ -181,6 +208,7 @@ class MachineCommandDispatcher(Protocol):
         machine_ref: str,
         backend_type: str,
         cmd: str | list[str],
+        ownership_mode: str | None = None,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
         timeout_seconds: float | None = None,
@@ -195,6 +223,7 @@ class MachineCommandDispatcher(Protocol):
         machine_id: str,
         machine_ref: str,
         backend_type: str,
+        ownership_mode: str | None = None,
         path: str = ".",
     ) -> dict[str, Any]:
         """List directory entries at ``path`` inside the Machine."""
@@ -207,6 +236,7 @@ class MachineCommandDispatcher(Protocol):
         machine_ref: str,
         backend_type: str,
         path: str,
+        ownership_mode: str | None = None,
         offset: int | None = None,
         limit: int | None = None,
     ) -> dict[str, Any]:
@@ -221,6 +251,7 @@ class MachineCommandDispatcher(Protocol):
         backend_type: str,
         path: str,
         content: str,
+        ownership_mode: str | None = None,
         create_dirs: bool = True,
     ) -> dict[str, Any]:
         """Write text ``content`` to ``path`` inside the Machine."""
@@ -234,6 +265,7 @@ class MachineCommandDispatcher(Protocol):
         backend_type: str,
         path: str,
         content: bytes,
+        ownership_mode: str | None = None,
         content_type: str | None = None,
         content_disposition: str | None = None,
     ) -> dict[str, Any]:
@@ -247,6 +279,7 @@ class MachineCommandDispatcher(Protocol):
         machine_ref: str,
         backend_type: str,
         path: str,
+        ownership_mode: str | None = None,
     ) -> dict[str, Any]:
         """Download binary bytes from ``path`` as ``{"content": bytes, "content_type", ...}``."""
         ...
@@ -258,6 +291,7 @@ class MachineCommandDispatcher(Protocol):
         machine_ref: str,
         backend_type: str,
         duration_seconds: int,
+        ownership_mode: str | None = None,
     ) -> dict[str, Any]:
         """Request bounded keep-awake (``0`` cancels); returns ``{"supported", "awake_until"?}``."""
         ...
@@ -268,19 +302,24 @@ class MachineCommandDispatcher(Protocol):
         machine_id: str,
         machine_ref: str,
         backend_type: str,
+        ownership_mode: str | None = None,
+        fidelity: str = "auto",
         label: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Capture an immutable snapshot of ``machine_ref`` and return its descriptor."""
+        """Capture an immutable logical snapshot fork point from ``machine_ref``."""
         ...
 
     async def delete_snapshot(
         self,
         *,
         snapshot_id: str,
+        snapshot_ref: str | None = None,
         backend_type: str | None = None,
+        namespace: str | None = None,
+        resource_group_id: str | None = None,
     ) -> dict[str, Any]:
-        """Delete an existing snapshot by ``snapshot_id``."""
+        """Delete an existing snapshot backing artifact/point by ``snapshot_id``."""
         ...
 
     async def retire_machine(
@@ -289,8 +328,36 @@ class MachineCommandDispatcher(Protocol):
         machine_id: str,
         machine_ref: str,
         backend_type: str,
+        ownership_mode: str | None = None,
     ) -> dict[str, Any]:
-        """Idempotently request physical destruction of ``machine_ref``."""
+        """Idempotently request physical destruction of a ``managed`` ``machine_ref``."""
+        ...
+
+    async def detach_machine(
+        self,
+        *,
+        machine_id: str,
+        machine_ref: str,
+        backend_type: str,
+    ) -> dict[str, Any]:
+        """Release local bindings for an ``attached`` Machine without destroying external host."""
+        ...
+
+    async def process_operation(
+        self,
+        *,
+        machine_id: str,
+        machine_ref: str,
+        backend_type: str,
+        action: str,
+        ownership_mode: str | None = None,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a capability-gated OpenSOL Layer-3 ProcessManager/Terminal operation."""
+        ...
+
+    async def list_backends(self) -> dict[str, Any]:
+        """Return available OpenSOL + custom backend descriptors."""
         ...
 
 
@@ -399,7 +466,9 @@ class RedisMachineCommandDispatcher:
         resource_group_id: str,
         namespace: str,
         backend_type: str,
-        snapshot_ref: str | None = None,
+        ownership_mode: str = "managed",
+        source: Mapping[str, Any] | None = None,
+        resolved_source: Mapping[str, Any] | None = None,
         access_mode: str = "concurrent",
         keep_awake_seconds: int | None = None,
         options: Mapping[str, Any] | None = None,
@@ -410,10 +479,40 @@ class RedisMachineCommandDispatcher:
                 "resource_group_id": resource_group_id,
                 "namespace": namespace,
                 "backend_type": backend_type,
-                "snapshot_ref": snapshot_ref,
+                "ownership_mode": ownership_mode,
+                "source": dict(source) if source is not None else None,
+                "resolved_source": dict(resolved_source) if resolved_source is not None else None,
                 "access_mode": access_mode,
                 "keep_awake_seconds": keep_awake_seconds,
                 "options": dict(options) if options is not None else {},
+            },
+        )
+
+    async def fork_machine(
+        self,
+        *,
+        source_machine_id: str,
+        source_machine_ref: str,
+        source_backend_type: str,
+        source_ownership_mode: str | None = None,
+        target_resource_group_id: str,
+        target_namespace: str,
+        fidelity: str = "auto",
+        keep_awake_seconds: int | None = None,
+        target_machine_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._call(
+            "fork_machine",
+            {
+                "source_machine_id": source_machine_id,
+                "source_machine_ref": source_machine_ref,
+                "source_backend_type": source_backend_type,
+                "source_ownership_mode": source_ownership_mode,
+                "target_resource_group_id": target_resource_group_id,
+                "target_namespace": target_namespace,
+                "fidelity": fidelity,
+                "keep_awake_seconds": keep_awake_seconds,
+                "target_machine_id": target_machine_id,
             },
         )
 
@@ -424,6 +523,7 @@ class RedisMachineCommandDispatcher:
         machine_ref: str,
         backend_type: str,
         cmd: str | list[str],
+        ownership_mode: str | None = None,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
         timeout_seconds: float | None = None,
@@ -440,6 +540,7 @@ class RedisMachineCommandDispatcher:
                 "machine_id": machine_id,
                 "machine_ref": machine_ref,
                 "backend_type": backend_type,
+                "ownership_mode": ownership_mode,
                 "cmd": cmd,
                 "cwd": cwd,
                 "env": dict(env) if env is not None else None,
@@ -455,6 +556,7 @@ class RedisMachineCommandDispatcher:
         machine_id: str,
         machine_ref: str,
         backend_type: str,
+        ownership_mode: str | None = None,
         path: str = ".",
     ) -> dict[str, Any]:
         return await self._call(
@@ -463,6 +565,7 @@ class RedisMachineCommandDispatcher:
                 "machine_id": machine_id,
                 "machine_ref": machine_ref,
                 "backend_type": backend_type,
+                "ownership_mode": ownership_mode,
                 "path": path,
             },
         )
@@ -474,6 +577,7 @@ class RedisMachineCommandDispatcher:
         machine_ref: str,
         backend_type: str,
         path: str,
+        ownership_mode: str | None = None,
         offset: int | None = None,
         limit: int | None = None,
     ) -> dict[str, Any]:
@@ -483,6 +587,7 @@ class RedisMachineCommandDispatcher:
                 "machine_id": machine_id,
                 "machine_ref": machine_ref,
                 "backend_type": backend_type,
+                "ownership_mode": ownership_mode,
                 "path": path,
                 "offset": offset,
                 "limit": limit,
@@ -497,6 +602,7 @@ class RedisMachineCommandDispatcher:
         backend_type: str,
         path: str,
         content: str,
+        ownership_mode: str | None = None,
         create_dirs: bool = True,
     ) -> dict[str, Any]:
         return await self._call(
@@ -505,6 +611,7 @@ class RedisMachineCommandDispatcher:
                 "machine_id": machine_id,
                 "machine_ref": machine_ref,
                 "backend_type": backend_type,
+                "ownership_mode": ownership_mode,
                 "path": path,
                 "content": content,
                 "create_dirs": create_dirs,
@@ -519,6 +626,7 @@ class RedisMachineCommandDispatcher:
         backend_type: str,
         path: str,
         content: bytes,
+        ownership_mode: str | None = None,
         content_type: str | None = None,
         content_disposition: str | None = None,
     ) -> dict[str, Any]:
@@ -535,6 +643,7 @@ class RedisMachineCommandDispatcher:
                 "machine_id": machine_id,
                 "machine_ref": machine_ref,
                 "backend_type": backend_type,
+                "ownership_mode": ownership_mode,
                 "path": path,
                 "content_b64": base64.b64encode(content).decode("ascii"),
                 "content_type": content_type,
@@ -549,6 +658,7 @@ class RedisMachineCommandDispatcher:
         machine_ref: str,
         backend_type: str,
         path: str,
+        ownership_mode: str | None = None,
     ) -> dict[str, Any]:
         result = await self._call(
             "download_file",
@@ -556,6 +666,7 @@ class RedisMachineCommandDispatcher:
                 "machine_id": machine_id,
                 "machine_ref": machine_ref,
                 "backend_type": backend_type,
+                "ownership_mode": ownership_mode,
                 "path": path,
             },
         )
@@ -594,6 +705,7 @@ class RedisMachineCommandDispatcher:
         machine_ref: str,
         backend_type: str,
         duration_seconds: int,
+        ownership_mode: str | None = None,
     ) -> dict[str, Any]:
         return await self._call(
             "keep_awake",
@@ -601,6 +713,7 @@ class RedisMachineCommandDispatcher:
                 "machine_id": machine_id,
                 "machine_ref": machine_ref,
                 "backend_type": backend_type,
+                "ownership_mode": ownership_mode,
                 "duration_seconds": duration_seconds,
             },
         )
@@ -611,6 +724,8 @@ class RedisMachineCommandDispatcher:
         machine_id: str,
         machine_ref: str,
         backend_type: str,
+        ownership_mode: str | None = None,
+        fidelity: str = "auto",
         label: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -620,6 +735,8 @@ class RedisMachineCommandDispatcher:
                 "machine_id": machine_id,
                 "machine_ref": machine_ref,
                 "backend_type": backend_type,
+                "ownership_mode": ownership_mode,
+                "fidelity": fidelity,
                 "label": label,
                 "metadata": dict(metadata) if metadata is not None else {},
             },
@@ -629,13 +746,19 @@ class RedisMachineCommandDispatcher:
         self,
         *,
         snapshot_id: str,
+        snapshot_ref: str | None = None,
         backend_type: str | None = None,
+        namespace: str | None = None,
+        resource_group_id: str | None = None,
     ) -> dict[str, Any]:
         return await self._call(
             "delete_snapshot",
             {
                 "snapshot_id": snapshot_id,
+                "snapshot_ref": snapshot_ref,
                 "backend_type": backend_type,
+                "namespace": namespace,
+                "resource_group_id": resource_group_id,
             },
         )
 
@@ -645,6 +768,7 @@ class RedisMachineCommandDispatcher:
         machine_id: str,
         machine_ref: str,
         backend_type: str,
+        ownership_mode: str | None = None,
     ) -> dict[str, Any]:
         return await self._call(
             "retire_machine",
@@ -652,8 +776,50 @@ class RedisMachineCommandDispatcher:
                 "machine_id": machine_id,
                 "machine_ref": machine_ref,
                 "backend_type": backend_type,
+                "ownership_mode": ownership_mode,
             },
         )
+
+    async def detach_machine(
+        self,
+        *,
+        machine_id: str,
+        machine_ref: str,
+        backend_type: str,
+    ) -> dict[str, Any]:
+        return await self._call(
+            "detach_machine",
+            {
+                "machine_id": machine_id,
+                "machine_ref": machine_ref,
+                "backend_type": backend_type,
+            },
+        )
+
+    async def process_operation(
+        self,
+        *,
+        machine_id: str,
+        machine_ref: str,
+        backend_type: str,
+        action: str,
+        ownership_mode: str | None = None,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await self._call(
+            "process_operation",
+            {
+                "machine_id": machine_id,
+                "machine_ref": machine_ref,
+                "backend_type": backend_type,
+                "ownership_mode": ownership_mode,
+                "action": action,
+                "params": dict(params) if params is not None else {},
+            },
+        )
+
+    async def list_backends(self) -> dict[str, Any]:
+        return await self._call("list_backends", {}, timeout_seconds=2.0)
 
 
 class UnconfiguredMachineCommandDispatcher:
@@ -669,6 +835,9 @@ class UnconfiguredMachineCommandDispatcher:
 
     async def create_machine(self, **_kwargs: Any) -> dict[str, Any]:
         raise self._unavailable("create_machine")
+
+    async def fork_machine(self, **_kwargs: Any) -> dict[str, Any]:
+        raise self._unavailable("fork_machine")
 
     async def exec_machine(self, **_kwargs: Any) -> dict[str, Any]:
         raise self._unavailable("exec_machine")
@@ -699,6 +868,15 @@ class UnconfiguredMachineCommandDispatcher:
 
     async def retire_machine(self, **_kwargs: Any) -> dict[str, Any]:
         raise self._unavailable("retire_machine")
+
+    async def detach_machine(self, **_kwargs: Any) -> dict[str, Any]:
+        raise self._unavailable("detach_machine")
+
+    async def process_operation(self, **_kwargs: Any) -> dict[str, Any]:
+        raise self._unavailable("process_operation")
+
+    async def list_backends(self, **_kwargs: Any) -> dict[str, Any]:
+        raise self._unavailable("list_backends")
 
 
 __all__ = [

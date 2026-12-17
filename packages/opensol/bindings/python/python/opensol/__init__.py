@@ -2,9 +2,11 @@
 
 from ._native import (
     BackendError,
+    ByteStream,
     ConflictError,
     ExecResult,
     ExitStatus,
+    ExposedEndpoint,
     InvalidArgumentError,
     Sandbox,
     ManagerInfo,
@@ -33,7 +35,7 @@ from ._native import (
 )
 
 from ._async import (
-    AsyncBackend, AsyncConnection, AsyncProcessManager, AsyncSandboxManager,
+    AsyncBackend, AsyncByteStream, AsyncConnection, AsyncProcessManager, AsyncSandboxManager,
     AsyncSandbox, AsyncProcess, AsyncOutput, AsyncTerminal, AsyncOutputSubscription,
 )
 from ._sync import Backend, Connection, ProcessManager, SandboxManager
@@ -41,34 +43,42 @@ from .config import (
     BackendConfig, SandboxSpec, LocalConfig, SshConfig, DockerConfig, DockerSandboxSpec,
     E2bConfig, E2bSandboxSpec, EnvdConfig, AgentSandboxConfig, AgentSandboxSpec,
     PueueConfig, TmuxConfig, SandboxdConfig, OpenShellConfig, OpenShellSandboxSpec,
+    list_backends,
 )
 from .capabilities import (
-    BackendCapabilities, TargetRequirement, ConnectionDependency,
-    SandboxManagerCapabilities, SandboxCapabilities, StopCapabilities,
-    InputContent, InputConstraints, ExecCancellation, ConnectionCapabilities,
+    BackendCapabilities, BackendDescriptor, TargetRequirement, ConnectionDependency,
+    SandboxManagerCapabilities, SandboxCapabilities, StopCapabilities, ForkCapabilities,
+    InputContent, InputConstraints, ExecCancellation, TransferCapabilities,
+    ConnectionCapabilities, FullCapabilities,
     SpawnMode, ProcessManagerCapabilities, ProcessCapabilities, ProcessInputCapabilities,
     KillEffect, CompletionKind, Signal, OutputChannel, SubscriptionDelivery,
     SubscriptionSources, OutputCapabilities, TerminalCapabilities,
 )
 
 __all__ = [
-    "BackendCapabilities", "TargetRequirement", "ConnectionDependency",
-    "SandboxManagerCapabilities", "SandboxCapabilities", "StopCapabilities",
-    "InputContent", "InputConstraints", "ExecCancellation", "ConnectionCapabilities",
+    "BackendCapabilities", "BackendDescriptor", "FullCapabilities",
+    "TargetRequirement", "ConnectionDependency",
+    "SandboxManagerCapabilities", "SandboxCapabilities", "StopCapabilities", "ForkCapabilities",
+    "InputContent", "InputConstraints", "ExecCancellation", "TransferCapabilities",
+    "ConnectionCapabilities",
     "SpawnMode", "ProcessManagerCapabilities", "ProcessCapabilities", "ProcessInputCapabilities",
     "KillEffect", "CompletionKind", "Signal", "OutputChannel", "SubscriptionDelivery",
     "SubscriptionSources", "OutputCapabilities", "TerminalCapabilities",
-    "AsyncBackend", "AsyncConnection", "AsyncProcessManager", "AsyncSandboxManager",
-    "AsyncSandbox", "AsyncProcess", "AsyncOutput", "AsyncTerminal", "AsyncOutputSubscription",
+    "AsyncBackend", "AsyncByteStream", "AsyncConnection", "AsyncProcessManager",
+    "AsyncSandboxManager", "AsyncSandbox", "AsyncProcess", "AsyncOutput", "AsyncTerminal",
+    "AsyncOutputSubscription",
     "BackendError",
+    "ByteStream",
     "ConflictError",
     "Connection",
     "Backend",
-    "BackendConfig", "SandboxSpec", "LocalConfig", "SshConfig", "DockerConfig", "DockerSandboxSpec",
+    "BackendConfig", "SandboxSpec", "list_backends",
+    "LocalConfig", "SshConfig", "DockerConfig", "DockerSandboxSpec",
     "E2bConfig", "E2bSandboxSpec", "EnvdConfig", "AgentSandboxConfig", "AgentSandboxSpec",
     "PueueConfig", "TmuxConfig", "SandboxdConfig", "OpenShellConfig", "OpenShellSandboxSpec",
     "ExecResult",
     "ExitStatus",
+    "ExposedEndpoint",
     "InvalidArgumentError",
     "SandboxManager",
     "Sandbox",

@@ -120,6 +120,14 @@ def _normalize_runtime_config(runtime_config: Mapping[str, Any]) -> dict[str, An
     if harness is not None and _non_empty_str(normalized.get("harness_type")) is None:
         normalized["harness_type"] = harness
 
+    mp = normalized.get("machine_profile")
+    if isinstance(mp, Mapping):
+        mp_norm = dict(mp)
+        mp_id = _non_empty_str(mp_norm.get("id"))
+        if mp_id is not None and _non_empty_str(mp_norm.get("profile_id")) is None:
+            mp_norm["profile_id"] = mp_id
+        normalized["machine_profile"] = mp_norm
+
     return normalized
 
 

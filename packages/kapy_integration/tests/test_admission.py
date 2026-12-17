@@ -79,7 +79,17 @@ async def test_admit_200_success_and_admission_guard_integration() -> None:
                         "kind": "openai",
                         "base_url": "https://api.openai.com/v1",
                     },
-                    "machine_profile": None,
+                    "machine_profile": {
+                        "id": "mp_1",
+                        "name": "e2b-dev",
+                        "backend": "e2b",
+                        "ownership_mode": "managed",
+                        "opensol_config": {"region": "us"},
+                        "default_sandbox_spec": {"template": "base"},
+                        "opensol_connection_config": None,
+                        "opensol_process_manager_config": None,
+                        "daemon_dial": {"mode": "opensol_expose", "port": 8780},
+                    },
                 },
                 "ephemeral_credentials": {
                     "provider_kind": "openai",
@@ -119,6 +129,10 @@ async def test_admit_200_success_and_admission_guard_integration() -> None:
     assert outcome.result is not None
     assert outcome.result.config_hash == "sha256:abc123"
     assert outcome.result.snapshot_ref == "snap_v1"
+    mp_out = outcome.result.runtime_config["machine_profile"]
+    assert mp_out["profile_id"] == "mp_1"
+    assert mp_out["ownership_mode"] == "managed"
+    assert mp_out["daemon_dial"] == {"mode": "opensol_expose", "port": 8780}
     assert outcome.result.expires_at_epoch == 1800000000.0
     assert outcome.result.ephemeral_credentials["api_key"] == "sk-live-ephemeral-secret-99999"
     assert guard.get_ephemeral_credentials("th_1") == {
@@ -670,3 +684,107 @@ async def test_admit_normalizes_provider_kind_and_string_harness_preserving_orig
         res5 = await provider.admit(_sample_request(profile_id="agt_blank_kind"))
         assert res5.config_hash == "sha256:kapy-hash-5"
         assert "type" not in res5.runtime_config["provider"]
+
+
+async def test_admit_machine_profile_normalization_and_kaly_backend_profile_parity() -> None:
+    """Verify machine_profile normalization edge cases and 1:1 parity with MachineBackendProfile."""
+    from kaly.machine.backend import MachineBackendProfile
+
+    cases: list[dict[str, Any]] = [
+        # Case 1: explicit profile_id is preserved even if id differs; None compositions preserved.
+        {
+            "config_hash": "sha256:mp-case-1",
+            "runtime_config": {
+                "agent_id": "agt_1",
+                "machine_profile": {
+                    "id": "mp_wire_id",
+                    "profile_id": "mp_explicit_id",
+                    "name": "Explicit Profile",
+                    "backend": "local",
+                    "ownership_mode": "managed",
+                    "opensol_config": {},
+                    "default_sandbox_spec": {},
+                    "opensol_connection_config": None,
+                    "opensol_process_manager_config": None,
+                    "daemon_dial": {"mode": "local_uds"},
+                    "idle_stop_ttl_seconds": 600,
+                    "max_keep_awake_seconds": 1800,
+                },
+            },
+            "ephemeral_credentials": {"api_key": "sk-mp-1"},
+        },
+        # Case 2: attached ownership + non-null connection/process-manager + ssh_forward dial.
+        {
+            "config_hash": "sha256:mp-case-2",
+            "runtime_config": {
+                "agent_id": "agt_2",
+                "machine_profile": {
+                    "id": "mp_attached",
+                    "name": "Attached SSH Host",
+                    "backend": "ssh",
+                    "ownership_mode": "attached",
+                    "opensol_config": {"destination": "dev@host.internal"},
+                    "default_sandbox_spec": {},
+                    "opensol_connection_config": {"backend": "ssh"},
+                    "opensol_process_manager_config": {"backend": "tmux"},
+                    "daemon_dial": {
+                        "mode": "ssh_forward",
+                        "ssh_host": "host.internal",
+                        "ssh_user": "dev",
+                        "ssh_port": 2222,
+                        "port": 8780,
+                    },
+                    "idle_stop_ttl_seconds": 0,
+                    "max_keep_awake_seconds": 0,
+                },
+            },
+            "ephemeral_credentials": {"api_key": "sk-mp-2"},
+        },
+        # Case 3: machine_profile is None (agent with no bound machine profile).
+        {
+            "config_hash": "sha256:mp-case-3",
+            "runtime_config": {
+                "agent_id": "agt_3",
+                "machine_profile": None,
+            },
+            "ephemeral_credentials": {"api_key": "sk-mp-3"},
+        },
+    ]
+    idx = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        payload = cases[idx]
+        idx += 1
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = KapyAdmissionProvider(_make_settings(), client=client)
+
+        res1 = await provider.admit(_sample_request(profile_id="agt_1"))
+        mp1_raw = res1.runtime_config["machine_profile"]
+        assert mp1_raw["profile_id"] == "mp_explicit_id"
+        parsed1 = MachineBackendProfile.from_dict(mp1_raw)
+        assert parsed1.profile_id == "mp_explicit_id"
+        assert parsed1.backend == "local"
+        assert parsed1.ownership_mode == "managed"
+        assert parsed1.daemon_dial.mode == "local_uds"
+        assert parsed1.daemon_dial.port is None
+        assert parsed1.daemon_dial.daemon_binary is None
+
+        res2 = await provider.admit(_sample_request(profile_id="agt_2"))
+        mp2_raw = res2.runtime_config["machine_profile"]
+        assert mp2_raw["profile_id"] == "mp_attached"
+        parsed2 = MachineBackendProfile.from_dict(mp2_raw)
+        assert parsed2.profile_id == "mp_attached"
+        assert parsed2.ownership_mode == "attached"
+        assert parsed2.opensol_connection_config == {"backend": "ssh"}
+        assert parsed2.opensol_process_manager_config == {"backend": "tmux"}
+        assert parsed2.daemon_dial.mode == "ssh_forward"
+        assert parsed2.daemon_dial.ssh_host == "host.internal"
+        assert parsed2.daemon_dial.ssh_user == "dev"
+        assert parsed2.daemon_dial.ssh_port == 2222
+        assert parsed2.daemon_dial.port == 8780
+
+        res3 = await provider.admit(_sample_request(profile_id="agt_3"))
+        assert res3.runtime_config["machine_profile"] is None

@@ -5,8 +5,9 @@
 
 use async_trait::async_trait;
 use opensol_core::{
-    Api, Backend, BackendAccess, BackendCapabilities, Connection, ConnectionDependency, Error,
-    OpenOptions, ProcessManager, Result, SandboxManager, SandboxRef, TargetRequirement,
+    Api, Backend, BackendAccess, BackendCapabilities, BackendDescriptor, Connection,
+    ConnectionDependency, Error, FullCapabilities, OpenOptions, ProcessManager, Result,
+    SandboxManager, SandboxRef, TargetRequirement,
 };
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -36,52 +37,123 @@ pub enum BackendConfig {
     Tmux(crate::tmux::TmuxConfig),
 }
 
-impl BackendConfig {
-    /// Shared route description for configuration discovery and runtime binding validation.
-    pub fn capabilities(&self) -> BackendCapabilities {
+#[derive(Copy, Clone)]
+enum BuiltinKind {
+    #[cfg(feature = "local")]
+    Local,
+    #[cfg(feature = "ssh")]
+    Ssh,
+    #[cfg(feature = "docker")]
+    Docker,
+    #[cfg(feature = "e2b")]
+    E2b,
+    #[cfg(feature = "envd")]
+    Envd,
+    #[cfg(feature = "agent-sandbox")]
+    AgentSandbox,
+    #[cfg(feature = "openshell")]
+    OpenShell,
+    #[cfg(feature = "sandboxd")]
+    Sandboxd,
+    #[cfg(feature = "pueue")]
+    Pueue,
+    #[cfg(feature = "tmux")]
+    Tmux,
+}
+
+impl BuiltinKind {
+    const ALL: &'static [Self] = &[
+        #[cfg(feature = "local")]
+        Self::Local,
+        #[cfg(feature = "ssh")]
+        Self::Ssh,
+        #[cfg(feature = "docker")]
+        Self::Docker,
+        #[cfg(feature = "e2b")]
+        Self::E2b,
+        #[cfg(feature = "envd")]
+        Self::Envd,
+        #[cfg(feature = "agent-sandbox")]
+        Self::AgentSandbox,
+        #[cfg(feature = "openshell")]
+        Self::OpenShell,
+        #[cfg(feature = "sandboxd")]
+        Self::Sandboxd,
+        #[cfg(feature = "pueue")]
+        Self::Pueue,
+        #[cfg(feature = "tmux")]
+        Self::Tmux,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            #[cfg(feature = "local")]
+            Self::Local => "local",
+            #[cfg(feature = "ssh")]
+            Self::Ssh => "ssh",
+            #[cfg(feature = "docker")]
+            Self::Docker => "docker",
+            #[cfg(feature = "e2b")]
+            Self::E2b => "e2b",
+            #[cfg(feature = "envd")]
+            Self::Envd => "envd",
+            #[cfg(feature = "agent-sandbox")]
+            Self::AgentSandbox => "agent-sandbox",
+            #[cfg(feature = "openshell")]
+            Self::OpenShell => "openshell",
+            #[cfg(feature = "sandboxd")]
+            Self::Sandboxd => "sandboxd",
+            #[cfg(feature = "pueue")]
+            Self::Pueue => "pueue",
+            #[cfg(feature = "tmux")]
+            Self::Tmux => "tmux",
+        }
+    }
+
+    fn backend_capabilities(self) -> BackendCapabilities {
         use ConnectionDependency as Dependency;
         use TargetRequirement as Target;
         let (sandboxes, connection, processes, connection_dependency) = match self {
             #[cfg(feature = "local")]
-            Self::Local(_) => (None, Some(Target::Forbidden), None, Dependency::Forbidden),
+            Self::Local => (None, Some(Target::Forbidden), None, Dependency::Forbidden),
             #[cfg(feature = "ssh")]
-            Self::Ssh(_) => (None, Some(Target::Forbidden), None, Dependency::Forbidden),
+            Self::Ssh => (None, Some(Target::Forbidden), None, Dependency::Forbidden),
             #[cfg(feature = "docker")]
-            Self::Docker(_) => (
+            Self::Docker => (
                 Some(Target::Forbidden),
                 Some(Target::Required),
                 None,
                 Dependency::Forbidden,
             ),
             #[cfg(feature = "e2b")]
-            Self::E2b(_) => (
+            Self::E2b => (
                 Some(Target::Forbidden),
                 Some(Target::Required),
                 Some(Target::Required),
                 Dependency::Forbidden,
             ),
             #[cfg(feature = "envd")]
-            Self::Envd(_) => (
+            Self::Envd => (
                 None,
                 Some(Target::Forbidden),
                 Some(Target::Forbidden),
                 Dependency::Forbidden,
             ),
             #[cfg(feature = "agent-sandbox")]
-            Self::AgentSandbox(_) => (Some(Target::Forbidden), None, None, Dependency::Forbidden),
+            Self::AgentSandbox => (Some(Target::Forbidden), None, None, Dependency::Forbidden),
             #[cfg(feature = "openshell")]
-            Self::OpenShell(_) => (
+            Self::OpenShell => (
                 Some(Target::Forbidden),
                 Some(Target::Required),
                 None,
                 Dependency::Forbidden,
             ),
             #[cfg(feature = "sandboxd")]
-            Self::Sandboxd(_) => (None, Some(Target::Forbidden), None, Dependency::Forbidden),
+            Self::Sandboxd => (None, Some(Target::Forbidden), None, Dependency::Forbidden),
             #[cfg(feature = "pueue")]
-            Self::Pueue(_) => (None, None, Some(Target::Forbidden), Dependency::Required),
+            Self::Pueue => (None, None, Some(Target::Forbidden), Dependency::Required),
             #[cfg(feature = "tmux")]
-            Self::Tmux(_) => (None, None, Some(Target::Forbidden), Dependency::Required),
+            Self::Tmux => (None, None, Some(Target::Forbidden), Dependency::Required),
         };
         BackendCapabilities {
             sandboxes,
@@ -91,30 +163,136 @@ impl BackendConfig {
         }
     }
 
-    pub fn backend(&self) -> &'static str {
-        match self {
+    fn descriptor(self, pueue_has_directory: bool) -> BackendDescriptor {
+        let _ = pueue_has_directory;
+        let (sandbox_manager, connection, process_manager) = match self {
             #[cfg(feature = "local")]
-            Self::Local(_) => "local",
+            Self::Local => (
+                None,
+                Some(crate::local::local_connection_capabilities()),
+                None,
+            ),
             #[cfg(feature = "ssh")]
-            Self::Ssh(_) => "ssh",
+            Self::Ssh => (None, Some(crate::ssh::ssh_connection_capabilities()), None),
             #[cfg(feature = "docker")]
-            Self::Docker(_) => "docker",
+            Self::Docker => (
+                Some(crate::docker::docker_sandbox_manager_capabilities()),
+                Some(crate::docker::docker_connection_capabilities()),
+                None,
+            ),
             #[cfg(feature = "e2b")]
-            Self::E2b(_) => "e2b",
+            Self::E2b => (
+                Some(crate::e2b::e2b_sandbox_manager_capabilities()),
+                Some(crate::envd::envd_connection_capabilities()),
+                Some(crate::envd::envd_process_manager_capabilities()),
+            ),
             #[cfg(feature = "envd")]
-            Self::Envd(_) => "envd",
+            Self::Envd => (
+                None,
+                Some(crate::envd::envd_connection_capabilities()),
+                Some(crate::envd::envd_process_manager_capabilities()),
+            ),
             #[cfg(feature = "agent-sandbox")]
-            Self::AgentSandbox(_) => "agent-sandbox",
+            Self::AgentSandbox => (
+                Some(opensol_core::SandboxManagerCapabilities::BASIC),
+                None,
+                None,
+            ),
             #[cfg(feature = "openshell")]
-            Self::OpenShell(_) => "openshell",
+            Self::OpenShell => (
+                Some(crate::openshell::openshell_sandbox_manager_capabilities()),
+                Some(crate::openshell::openshell_connection_capabilities()),
+                None,
+            ),
             #[cfg(feature = "sandboxd")]
-            Self::Sandboxd(_) => "sandboxd",
+            Self::Sandboxd => (
+                None,
+                Some(crate::sandboxd::sandboxd_connection_capabilities()),
+                None,
+            ),
             #[cfg(feature = "pueue")]
-            Self::Pueue(_) => "pueue",
+            Self::Pueue => (
+                None,
+                None,
+                Some(crate::pueue::pueue_process_manager_capabilities(
+                    pueue_has_directory,
+                )),
+            ),
             #[cfg(feature = "tmux")]
-            Self::Tmux(_) => "tmux",
+            Self::Tmux => (
+                None,
+                None,
+                Some(crate::tmux::tmux_process_manager_capabilities()),
+            ),
+        };
+        BackendDescriptor {
+            backend: self.name().into(),
+            capabilities: self.backend_capabilities(),
+            sandbox_manager,
+            connection,
+            process_manager,
         }
     }
+}
+
+impl BackendConfig {
+    fn kind(&self) -> BuiltinKind {
+        match self {
+            #[cfg(feature = "local")]
+            Self::Local(_) => BuiltinKind::Local,
+            #[cfg(feature = "ssh")]
+            Self::Ssh(_) => BuiltinKind::Ssh,
+            #[cfg(feature = "docker")]
+            Self::Docker(_) => BuiltinKind::Docker,
+            #[cfg(feature = "e2b")]
+            Self::E2b(_) => BuiltinKind::E2b,
+            #[cfg(feature = "envd")]
+            Self::Envd(_) => BuiltinKind::Envd,
+            #[cfg(feature = "agent-sandbox")]
+            Self::AgentSandbox(_) => BuiltinKind::AgentSandbox,
+            #[cfg(feature = "openshell")]
+            Self::OpenShell(_) => BuiltinKind::OpenShell,
+            #[cfg(feature = "sandboxd")]
+            Self::Sandboxd(_) => BuiltinKind::Sandboxd,
+            #[cfg(feature = "pueue")]
+            Self::Pueue(_) => BuiltinKind::Pueue,
+            #[cfg(feature = "tmux")]
+            Self::Tmux(_) => BuiltinKind::Tmux,
+        }
+    }
+
+    /// Shared route description for configuration discovery and runtime binding validation.
+    pub fn capabilities(&self) -> BackendCapabilities {
+        self.kind().backend_capabilities()
+    }
+
+    pub fn backend(&self) -> &'static str {
+        self.kind().name()
+    }
+
+    /// Zero-I/O static capability aggregation across all three OpenSOL layers for this config.
+    pub fn inspect_capabilities(&self) -> FullCapabilities {
+        #[cfg(feature = "pueue")]
+        let pueue_has_dir = matches!(self, Self::Pueue(config) if config.pueue_directory.is_some());
+        #[cfg(not(feature = "pueue"))]
+        let pueue_has_dir = false;
+        let desc = self.kind().descriptor(pueue_has_dir);
+        FullCapabilities {
+            backend_name: desc.backend,
+            backend: desc.capabilities,
+            sandbox_manager: desc.sandbox_manager,
+            connection: desc.connection,
+            process_manager: desc.process_manager,
+        }
+    }
+}
+
+/// Lists all compiled-in OpenSOL backends with their static, zero-I/O capability trees.
+pub fn list_backends() -> Vec<BackendDescriptor> {
+    BuiltinKind::ALL
+        .iter()
+        .map(|kind| kind.descriptor(false))
+        .collect()
 }
 
 fn binding(
@@ -279,6 +457,23 @@ impl BackendAccess for Context {
     }
     fn capabilities(&self) -> BackendCapabilities {
         self.config.capabilities()
+    }
+    fn inspect_capabilities(&self) -> FullCapabilities {
+        #[cfg_attr(not(any(feature = "tmux", feature = "pueue")), allow(unused_mut))]
+        let mut caps = self.config.inspect_capabilities();
+        #[cfg(feature = "tmux")]
+        if let Native::Tmux(client) = &self.native {
+            caps.process_manager = Some(opensol_core::raw::ProcessManagerAccess::capabilities(
+                client,
+            ));
+        }
+        #[cfg(feature = "pueue")]
+        if let Native::Pueue(client) = &self.native {
+            caps.process_manager = Some(opensol_core::raw::ProcessManagerAccess::capabilities(
+                client,
+            ));
+        }
+        caps
     }
     fn validate_open(&self, api: Api, target: Option<&SandboxRef>) -> Result<()> {
         binding(self.backend(), self.capabilities(), api, target)

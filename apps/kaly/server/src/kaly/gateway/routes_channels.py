@@ -40,6 +40,7 @@ from .deps import (
     GatewayDepsDep,
     best_effort_retire_machines,
     publish_cancel_nudges,
+    publish_keep_awake_cancel,
     publish_subscription_control,
 )
 from .errors import GatewayHTTPError
@@ -463,6 +464,10 @@ async def archive_channel(
         thread_ids=res.archived_thread_ids,
     )
     await best_effort_retire_machines(deps.machine_dispatcher, retired_machines)
+    if retired_machines:
+        await publish_keep_awake_cancel(
+            deps.redis, [m.machine_id for m in retired_machines]
+        )
 
     return {
         "channel_id": res.channel.channel_id,

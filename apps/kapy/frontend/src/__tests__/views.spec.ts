@@ -84,11 +84,14 @@ function makeProfile(overrides: Partial<MachineProfileResponse> = {}): MachinePr
     id: "mp_1",
     name: "Docker Default",
     backend: "docker",
-    config_json: {},
-    default_spec_json: { snapshot_ref: "snap_seed_1" },
+    ownership_mode: "managed",
+    opensol_config_json: {},
+    default_sandbox_spec_json: {},
+    opensol_connection_config_json: null,
+    opensol_process_manager_config_json: null,
+    daemon_dial_json: { mode: "opensol_expose", port: 8780 },
     idle_stop_ttl_seconds: 900,
     max_keep_awake_seconds: 3600,
-    transport_dial_mode: "docker_net",
     updated_at: "2026-12-16T00:00:00Z",
     ...overrides,
   };
@@ -173,16 +176,27 @@ function makeMachine(overrides: Partial<Machine> = {}): Machine {
     machine_id: "m_1",
     resource_group_id: "rg_1",
     backend_type: "docker",
-    status: "active",
-    sleep_behavior: "terminate_processes",
-    supports_keep_awake: true,
-    max_keep_awake_seconds: 3600,
+    ownership_mode: "managed",
+    parent_machine_id: null,
     base_snapshot_id: "snap_base",
+    status: "active",
     access_mode: "concurrent",
     allow_cross_group_mount: false,
     last_used_at: "2026-12-16T10:00:00Z",
     awake_until: null,
     mounted_thread_ids: ["th_1"],
+    capabilities: {
+      ownership_mode: "managed",
+      sleep_behavior: "ephemeral",
+      supports_keep_awake: true,
+      max_keep_awake_seconds: 3600,
+      fork_fidelity: "filesystem_only",
+      snapshot_fidelity: "filesystem_only",
+      exec: { supports_stdin: true, cancellation: "best_effort", supports_timeout: true },
+      files: { enabled: true, mode: "rw", supports_list: true, via: "machine_daemon" },
+      processes: { enabled: false },
+      daemon: { enabled: true, supports_reverse_tunnel: true, supports_oar: true },
+    },
     ...overrides,
   };
 }
@@ -260,7 +274,11 @@ describe("Kapy Vue components and views", () => {
             headers: { "Content-Type": "application/json" },
           });
         }
-        if (url === "/api/machine-profiles" || url === "/api/agents") {
+        if (
+          url === "/api/machine-profiles" ||
+          url === "/api/agents" ||
+          url === "/api/machine-backends"
+        ) {
           return new Response(JSON.stringify([]), {
             status: 200,
             headers: { "Content-Type": "application/json" },
@@ -1488,15 +1506,32 @@ describe("Kapy Vue components and views", () => {
   // -------------------------------------------------------------------------
 
   describe("MachinesPanel", () => {
-    it("obeys LD-7 (no fake pause/resume/sleep/suspend buttons), creates profile-prefilled machine once, and resets state across channels", async () => {
+    it("obeys LD-7 (no fake pause/resume/sleep/suspend buttons), creates profile-prefilled machine with structured options.machine_profile & unified source, forks live, and resets state across channels", async () => {
       const profile = makeProfile({
         id: "mp_e2b",
         name: "E2B Sandbox",
         backend: "e2b",
-        default_spec_json: { snapshot_ref: "snap_e2b_v1" },
+        ownership_mode: "managed",
+        opensol_config_json: { api_key_env: "E2B_API_KEY" },
+        default_sandbox_spec_json: { template: "base-py" },
+        opensol_connection_config_json: { backend: "envd" },
+        opensol_process_manager_config_json: { backend: "envd" },
+        daemon_dial_json: { mode: "opensol_expose", port: 8780 },
+        idle_stop_ttl_seconds: 600,
+        max_keep_awake_seconds: 1800,
       });
       const m1 = makeMachine({ machine_id: "m_1" });
-      const m2 = makeMachine({ machine_id: "m_2", backend_type: "e2b" });
+      const m2 = makeMachine({
+        machine_id: "m_2",
+        backend_type: "e2b",
+        base_snapshot_id: "snap_e2b_v1",
+      });
+      const mFork = makeMachine({
+        machine_id: "m_fork_1",
+        backend_type: "docker",
+        parent_machine_id: "m_1",
+        actual_fidelity: "filesystem_only",
+      });
 
       vi.spyOn(kapyApi, "getChannel").mockImplementation(async (cid) => {
         if (cid === "ch_fallback") {
@@ -1515,15 +1550,25 @@ describe("Kapy Vue components and views", () => {
         makeThread({ thread_id: tid }),
       );
       vi.spyOn(kapyApi, "listMachineProfiles").mockResolvedValue([profile]);
+      vi.spyOn(kapyApi, "listMachineBackends").mockResolvedValue([
+        { backend: "local" },
+        { backend: "docker" },
+        { backend: "e2b" },
+        { backend: "daytona" },
+      ]);
       const listMachinesSpy = vi
         .spyOn(kapyApi, "listMachines")
         .mockResolvedValueOnce([m1])
         .mockResolvedValueOnce([m1, m2])
+        .mockResolvedValueOnce([m1, m2, mFork])
         .mockResolvedValueOnce([]);
       const getMachineSpy = vi
         .spyOn(kapyApi, "getMachine")
-        .mockImplementation(async (id) => (id === "m_2" ? m2 : m1));
+        .mockImplementation(async (id) =>
+          id === "m_2" ? m2 : id === "m_fork_1" ? mFork : m1,
+        );
       const createMachineSpy = vi.spyOn(kapyApi, "createMachine").mockResolvedValue(m2);
+      const forkMachineSpy = vi.spyOn(kapyApi, "forkMachine").mockResolvedValue(mFork);
 
       const router = createKapyRouter(createMemoryHistory());
       await router.push("/channels/ch_1/machines");
@@ -1532,38 +1577,83 @@ describe("Kapy Vue components and views", () => {
       const wrapper = mount(MachinesPanel, { global: { plugins: [router] } });
       await flushPromises();
 
-      // LD-7: check every rendered button label against forbidden physical sleep/pause controls.
+      // LD-7: check projected static capabilities & ownership_mode; zero physical sleep buttons.
       expect(wrapper.find('[data-testid="machine-status-badge"]').text()).toBe("active");
-      expect(wrapper.find('[data-testid="machine-sleep-behavior"]').text()).toBe(
-        "terminate_processes",
-      );
+      expect(wrapper.find('[data-testid="machine-ownership-mode"]').text()).toBe("managed");
+      expect(wrapper.find('[data-testid="machine-sleep-behavior"]').text()).toBe("ephemeral");
       const buttonLabels = wrapper.findAll("button").map((b) => b.text());
       for (const label of buttonLabels) {
         expect(label).not.toMatch(/\b(pause|resume|sleep|suspend)\b/i);
       }
 
-      // Create Machine modal prefills from MachineProfile and fetches the new machine only once.
+      // Create Machine modal prefills from orthogonal MachineProfile & supports explicit source.
       getMachineSpy.mockClear();
       await wrapper.find('[data-testid="create-machine-btn"]').trigger("click");
       expect(
-        (wrapper.find('[data-testid="create-machine-backend-select"]').element as HTMLSelectElement)
+        (wrapper.find('[data-testid="create-machine-backend-input"]').element as HTMLInputElement)
           .value,
       ).toBe("e2b");
       expect(
-        (wrapper.find('[data-testid="create-machine-snapshot-input"]').element as HTMLInputElement)
+        wrapper
+          .findAll('[data-testid="create-machine-backend-options"] option')
+          .map((o) => o.text()),
+      ).toContain("e2b");
+      expect(
+        (wrapper.find('[data-testid="create-machine-source-kind"]').element as HTMLSelectElement)
           .value,
-      ).toBe("snap_e2b_v1");
+      ).toBe("none");
 
+      // Switching ownership_mode to attached resets source kind back to none & disables it.
+      await wrapper.find('[data-testid="create-machine-source-kind"]').setValue("snapshot");
+      await wrapper.find('[data-testid="create-machine-snapshot-input"]').setValue("snap_tmp");
+      await wrapper.find('[data-testid="create-machine-ownership-select"]').setValue("attached");
+      await flushPromises();
+      expect(
+        (wrapper.find('[data-testid="create-machine-source-kind"]').element as HTMLSelectElement)
+          .value,
+      ).toBe("none");
+      expect(
+        (wrapper.find('[data-testid="create-machine-source-kind"]').element as HTMLSelectElement)
+          .disabled,
+      ).toBe(true);
+
+      // Switch back to managed + explicit snapshot source and submit structured machine_profile.
+      await wrapper.find('[data-testid="create-machine-ownership-select"]').setValue("managed");
+      await wrapper.find('[data-testid="create-machine-source-kind"]').setValue("snapshot");
+      await wrapper.find('[data-testid="create-machine-snapshot-input"]').setValue("snap_e2b_v1");
       await wrapper.find('[data-testid="create-machine-form"]').trigger("submit");
       await flushPromises();
       expect(createMachineSpy).toHaveBeenCalledWith("rg_1", {
         backend_type: "e2b",
-        snapshot_ref: "snap_e2b_v1",
+        ownership_mode: "managed",
+        source: { kind: "snapshot", snapshot_id: "snap_e2b_v1" },
         access_mode: "concurrent",
         allow_cross_group_mount: false,
+        options: {
+          machine_profile: {
+            profile_id: "mp_e2b",
+            name: "E2B Sandbox",
+            backend: "e2b",
+            ownership_mode: "managed",
+            opensol_config: { api_key_env: "E2B_API_KEY" },
+            default_sandbox_spec: { template: "base-py" },
+            opensol_connection_config: { backend: "envd" },
+            opensol_process_manager_config: { backend: "envd" },
+            daemon_dial: { mode: "opensol_expose", port: 8780 },
+            idle_stop_ttl_seconds: 600,
+            max_keep_awake_seconds: 1800,
+          },
+        },
       });
       expect(getMachineSpy).toHaveBeenCalledTimes(1);
       expect(getMachineSpy).toHaveBeenCalledWith("m_2");
+
+      // Live Fork action calls POST /api/machines/{id}/fork with explicit fidelity.
+      await wrapper.find('[data-testid="fork-fidelity-select"]').setValue("filesystem_only");
+      await wrapper.find('[data-testid="fork-machine-form"]').trigger("submit");
+      await flushPromises();
+      expect(forkMachineSpy).toHaveBeenCalledWith("m_2", { fidelity: "filesystem_only" });
+      expect(wrapper.find('[data-testid="machine-parent-id"]').text()).toBe("m_1");
 
       // Channel switch falls back to bookmark when getChannel fails & clears stale machines/RG.
       await router.push("/channels/ch_fallback/machines");
@@ -1580,6 +1670,7 @@ describe("Kapy Vue components and views", () => {
       vi.spyOn(kapyApi, "getChannel").mockResolvedValue(makeChannel());
       vi.spyOn(kapyApi, "getThread").mockResolvedValue(makeThread());
       vi.spyOn(kapyApi, "listMachineProfiles").mockResolvedValue([]);
+      vi.spyOn(kapyApi, "listMachineBackends").mockResolvedValue([{ backend: "docker" }]);
       const listMachinesSpy = vi.spyOn(kapyApi, "listMachines").mockResolvedValue([mActive]);
       const getMachineSpy = vi.spyOn(kapyApi, "getMachine").mockResolvedValue(mActive);
       const mountSpy = vi.spyOn(kapyApi, "mountThreadMachine").mockResolvedValue(makeThread());
@@ -1590,12 +1681,16 @@ describe("Kapy Vue components and views", () => {
       const createSnapSpy = vi
         .spyOn(kapyApi, "createMachineSnapshot")
         .mockResolvedValue({
-          snapshot_id: "artifact://snap_99",
-          snapshot_ref: "artifact://snap_99",
+          snapshot_id: "snap_99",
+          actual_fidelity: "filesystem_only",
           label: "checkpoint-1",
         });
       const deleteSnapSpy = vi.spyOn(kapyApi, "deleteSnapshot").mockResolvedValue({});
-      const retireSpy = vi.spyOn(kapyApi, "retireMachine").mockResolvedValue(mRetired);
+      const retireSpy = vi.spyOn(kapyApi, "retireMachine").mockResolvedValue({
+        ...mRetired,
+        detached_thread_ids: ["th_1"],
+        invalidated_checkpoint_count: 1,
+      });
 
       const router = createKapyRouter(createMemoryHistory());
       await router.push("/channels/ch_1/machines");
@@ -1633,12 +1728,17 @@ describe("Kapy Vue components and views", () => {
         "supported: false",
       );
 
-      // Capture and delete snapshot.
+      // Capture and delete logical snapshot with explicit fidelity.
       await wrapper.find('[data-testid="snapshot-label-input"]').setValue("checkpoint-1");
+      await wrapper.find('[data-testid="snapshot-fidelity-select"]').setValue("filesystem_only");
       await wrapper.find('[data-testid="create-snapshot-form"]').trigger("submit");
       await flushPromises();
-      expect(createSnapSpy).toHaveBeenCalledWith("m_1", { label: "checkpoint-1" });
+      expect(createSnapSpy).toHaveBeenCalledWith("m_1", {
+        label: "checkpoint-1",
+        fidelity: "filesystem_only",
+      });
       expect(wrapper.find('[data-testid="snapshot-item"]').text()).toContain("snap_99");
+      expect(wrapper.find('[data-testid="snapshot-item"]').text()).toContain("filesystem_only");
       await wrapper.find('[data-testid="delete-snapshot-btn"]').trigger("click");
       await flushPromises();
       expect(deleteSnapSpy).toHaveBeenCalledWith("snap_99");
@@ -1661,10 +1761,209 @@ describe("Kapy Vue components and views", () => {
       ).toBe(true);
     });
 
+    it("adapts Direct Files for daemonless OpenSOL transfer, disabled files, and read-only mode, handles attached/detached/destroyed states, and falls back to free-text backend input when discovery is empty", async () => {
+      const mDaemonless = makeMachine({
+        machine_id: "m_daemonless",
+        backend_type: "e2b",
+        ownership_mode: "managed",
+        status: "active",
+        capabilities: {
+          ownership_mode: "managed",
+          sleep_behavior: "hibernate_on_idle",
+          supports_keep_awake: true,
+          max_keep_awake_seconds: 3600,
+          fork_fidelity: "none",
+          snapshot_fidelity: "none",
+          exec: { supports_stdin: false, cancellation: "none", supports_timeout: true },
+          files: { enabled: true, mode: "ro", supports_list: false, via: "opensol_transfer" },
+          processes: { enabled: false },
+          daemon: { enabled: false, supports_reverse_tunnel: false, supports_oar: false },
+        },
+      });
+      const mDisabledFiles = makeMachine({
+        machine_id: "m_nofiles",
+        ownership_mode: "attached",
+        status: "active",
+        capabilities: {
+          ownership_mode: "attached",
+          sleep_behavior: "never",
+          supports_keep_awake: false,
+          max_keep_awake_seconds: 0,
+          fork_fidelity: "none",
+          snapshot_fidelity: "none",
+          exec: { supports_stdin: true, cancellation: "best_effort", supports_timeout: true },
+          files: { enabled: false, mode: null, supports_list: false, via: "none" },
+          processes: { enabled: false },
+          daemon: { enabled: false, supports_reverse_tunnel: false, supports_oar: false },
+        },
+      });
+      const mDetached = makeMachine({
+        machine_id: "m_detached",
+        ownership_mode: "attached",
+        status: "detached",
+      });
+      const mDestroyed = makeMachine({
+        machine_id: "m_destroyed",
+        ownership_mode: "managed",
+        status: "destroyed",
+      });
+
+      vi.spyOn(kapyApi, "getChannel").mockResolvedValue(makeChannel());
+      vi.spyOn(kapyApi, "getThread").mockResolvedValue(makeThread());
+      vi.spyOn(kapyApi, "listMachineProfiles").mockResolvedValue([]);
+      // Empty backend discovery -> Create modal must render free-text backend input fallback!
+      vi.spyOn(kapyApi, "listMachineBackends").mockResolvedValue([]);
+      vi.spyOn(kapyApi, "listMachines").mockResolvedValue([
+        mDaemonless,
+        mDisabledFiles,
+        mDetached,
+        mDestroyed,
+      ]);
+      vi.spyOn(kapyApi, "getMachine").mockImplementation(async (id) => {
+        const map: Record<string, Machine> = {
+          m_daemonless: mDaemonless,
+          m_nofiles: mDisabledFiles,
+          m_detached: mDetached,
+          m_destroyed: mDestroyed,
+        };
+        return map[id] ?? mDaemonless;
+      });
+      const downloadSpy = vi.spyOn(kapyApi, "downloadMachineFile").mockResolvedValue({
+        blob: new Blob(["ro-data"]),
+        filename: "report.txt",
+        contentType: "text/plain",
+      });
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:direct-dl");
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+
+      const router = createKapyRouter(createMemoryHistory());
+      await router.push("/channels/ch_1/machines");
+      await router.isReady();
+
+      const wrapper = mount(MachinesPanel, { global: { plugins: [router] } });
+      await flushPromises();
+
+      // 1. Daemonless ro files: no list form, direct download works, textarea readonly (not disabled), write/upload disabled.
+      expect(wrapper.find('[data-testid="files-no-list-notice"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="files-list-form"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="files-capabilities-summary"]').text()).toContain(
+        "via=opensol_transfer",
+      );
+      await wrapper.find('[data-testid="file-edit-path-input"]').setValue("report.txt");
+      await wrapper.find('[data-testid="file-direct-download-btn"]').trigger("click");
+      await flushPromises();
+      expect(downloadSpy).toHaveBeenCalledWith("m_daemonless", "report.txt");
+      const textarea = wrapper.find('[data-testid="file-content-textarea"]')
+        .element as HTMLTextAreaElement;
+      expect(textarea.readOnly).toBe(true);
+      expect(textarea.disabled).toBe(false);
+      expect(
+        (wrapper.find('[data-testid="file-write-btn"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
+      expect(
+        (wrapper.find('[data-testid="file-upload-btn"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
+      // fork_fidelity === "none" and snapshot_fidelity === "none" disable Fork/Snapshot buttons.
+      expect(
+        (wrapper.find('[data-testid="fork-machine-btn"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
+      expect(
+        (wrapper.find('[data-testid="create-snapshot-btn"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
+
+      // 2. Empty availableBackends renders free-text backend <input> in Create modal & validates non-empty/custom/source.kind=machine.
+      await wrapper.find('[data-testid="create-machine-btn"]').trigger("click");
+      const backendInput = wrapper.find('[data-testid="create-machine-backend-input"]');
+      expect(backendInput.exists()).toBe(true);
+
+      // Blank backend_type rejected client-side without issuing API call.
+      const createErrSpy = vi.spyOn(kapyApi, "createMachine").mockResolvedValue(mDaemonless);
+      await backendInput.setValue("   ");
+      await wrapper.find('[data-testid="create-machine-form"]').trigger("submit");
+      await flushPromises();
+      expect(createErrSpy).not.toHaveBeenCalled();
+
+      // source.kind="snapshot" validates non-empty snapshot_id without calling createMachine.
+      await backendInput.setValue("custom-sandbox");
+      await wrapper.find('[data-testid="create-machine-source-kind"]').setValue("snapshot");
+      await wrapper.find('[data-testid="create-machine-snapshot-input"]').setValue("   ");
+      await wrapper.find('[data-testid="create-machine-form"]').trigger("submit");
+      await flushPromises();
+      expect(createErrSpy).not.toHaveBeenCalled();
+
+      // source.kind="machine" validates non-empty source machine_id, then submits cleanly with custom backend!
+      await wrapper.find('[data-testid="create-machine-source-kind"]').setValue("machine");
+      await wrapper.find('[data-testid="create-machine-source-machine-input"]').setValue("   ");
+      await wrapper.find('[data-testid="create-machine-form"]').trigger("submit");
+      await flushPromises();
+      expect(createErrSpy).not.toHaveBeenCalled();
+
+      await wrapper
+        .find('[data-testid="create-machine-source-machine-input"]')
+        .setValue("m_daemonless");
+      await wrapper
+        .find('[data-testid="create-machine-source-fidelity"]')
+        .setValue("filesystem_only");
+      await wrapper.find('[data-testid="create-machine-form"]').trigger("submit");
+      await flushPromises();
+      expect(createErrSpy).toHaveBeenCalledWith(
+        "rg_1",
+        expect.objectContaining({
+          backend_type: "custom-sandbox",
+          source: {
+            kind: "machine",
+            machine_id: "m_daemonless",
+            fidelity: "filesystem_only",
+          },
+        }),
+      );
+
+      // 3. Attached machine with files.enabled=false shows disabled notice, locks fork/snapshot, and supports Detach action.
+      const retireSpy = vi.spyOn(kapyApi, "retireMachine").mockResolvedValue({
+        machine_id: "m_attached",
+        resource_group_id: "rg_1",
+        ownership_mode: "attached",
+        status: "detached",
+        detached_thread_ids: [],
+        invalidated_checkpoint_count: 0,
+      });
+      const items = wrapper.findAll('[data-testid="machine-list-item"]');
+      await items[1].trigger("click");
+      await flushPromises();
+      expect(wrapper.find('[data-testid="machine-ownership-mode"]').text()).toBe("attached");
+      expect(wrapper.find('[data-testid="files-disabled-notice"]').exists()).toBe(true);
+      expect(
+        (wrapper.find('[data-testid="fork-machine-btn"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
+      const detachTrigger = wrapper.find('[data-testid="retire-machine-btn"]');
+      expect(detachTrigger.text()).toContain("Detach");
+      await detachTrigger.trigger("click");
+      await flushPromises();
+      await wrapper.find('[data-testid="retire-machine-confirm-btn"]').trigger("click");
+      await flushPromises();
+      expect(retireSpy).toHaveBeenCalledWith("m_nofiles");
+
+      // 4. Detached & destroyed honest statuses render badge and lock controls.
+      await items[2].trigger("click");
+      await flushPromises();
+      expect(wrapper.find('[data-testid="machine-status-badge"]').text()).toBe("detached");
+      expect(
+        (wrapper.find('[data-testid="exec-run-btn"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
+
+      await items[3].trigger("click");
+      await flushPromises();
+      expect(wrapper.find('[data-testid="machine-status-badge"]').text()).toBe("destroyed");
+      expect(
+        (wrapper.find('[data-testid="exec-run-btn"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
+    });
+
     it("supports Direct Files (dir nav, Up, read, write, raw upload, blob download) and Direct Exec stdout/stderr", async () => {
       vi.spyOn(kapyApi, "getChannel").mockResolvedValue(makeChannel());
       vi.spyOn(kapyApi, "getThread").mockResolvedValue(makeThread());
       vi.spyOn(kapyApi, "listMachineProfiles").mockResolvedValue([]);
+      vi.spyOn(kapyApi, "listMachineBackends").mockResolvedValue([{ backend: "docker" }]);
       vi.spyOn(kapyApi, "listMachines").mockResolvedValue([makeMachine()]);
       vi.spyOn(kapyApi, "getMachine").mockResolvedValue(makeMachine());
 
@@ -1850,66 +2149,124 @@ describe("Kapy Vue components and views", () => {
       );
     });
 
-    it("manages Machine Profiles with all 6 OpenSOL backends & 7 dial modes and refreshes Agents on profile delete", async () => {
+    it("manages orthogonal Machine Profiles with dynamic OpenSOL backends & 5 dial modes, falls back to free-text backend input when discovery is empty, and refreshes Agents on profile delete", async () => {
       const profile = makeProfile();
       const agent = makeAgent({ machine_profile_id: "mp_1", active_snapshot_hash: "hash_1" });
 
       vi.spyOn(kapyApi, "listProviders").mockResolvedValue([makeProvider()]);
       vi.spyOn(kapyApi, "listMachineProfiles").mockResolvedValue([profile]);
+      vi.spyOn(kapyApi, "listMachineBackends").mockResolvedValue([
+        { backend: "local" },
+        { backend: "docker" },
+        { backend: "e2b" },
+        { backend: "openshell" },
+        { backend: "agent-sandbox" },
+        { backend: "ssh" },
+        { backend: "daytona" },
+      ]);
       const listAgentsSpy = vi
         .spyOn(kapyApi, "listAgents")
         .mockResolvedValueOnce([agent])
         .mockResolvedValueOnce([{ ...agent, machine_profile_id: null, active_snapshot_hash: "hash_2" }]);
       const createProfSpy = vi
         .spyOn(kapyApi, "createMachineProfile")
-        .mockResolvedValue(makeProfile({ id: "mp_2", name: "SSH Box", backend: "ssh" }));
+        .mockResolvedValue(
+          makeProfile({
+            id: "mp_2",
+            name: "SSH Box",
+            backend: "ssh",
+            ownership_mode: "attached",
+            opensol_config_json: { destination: "dev@host.internal" },
+            default_sandbox_spec_json: { working_dir: "/srv/work" },
+            opensol_connection_config_json: { backend: "ssh" },
+            opensol_process_manager_config_json: { backend: "tmux" },
+            daemon_dial_json: { mode: "ssh_forward", port: 8780, ssh_host: "host.internal" },
+          }),
+        );
       const updateProfSpy = vi
         .spyOn(kapyApi, "updateMachineProfile")
-        .mockResolvedValue(makeProfile({ id: "mp_1", name: "Docker Updated" }));
+        .mockResolvedValue(
+          makeProfile({
+            id: "mp_2",
+            name: "SSH Box Cleared",
+            backend: "ssh",
+            ownership_mode: "attached",
+            opensol_connection_config_json: null,
+            opensol_process_manager_config_json: null,
+          }),
+        );
       const deleteProfSpy = vi.spyOn(kapyApi, "deleteMachineProfile").mockResolvedValue(undefined);
 
       const wrapper = mount(SettingsView);
       await flushPromises();
       await wrapper.find('[data-testid="tab-machine-profiles"]').trigger("click");
 
-      // Verify exact 6 OpenSOL backends and exact 7 transport_dial_mode wire values.
+      // Verify dynamic OpenSOL backend discovery (including non-hardcoded 'daytona') & 5 orthogonal daemon dial modes.
       expect(
-        wrapper.findAll('[data-testid="profile-backend-select"] option').map((o) => o.text()),
-      ).toEqual(["local", "docker", "e2b", "openshell", "agent-sandbox", "ssh"]);
+        wrapper.findAll('[data-testid="profile-backend-options"] option').map((o) => o.text()),
+      ).toEqual(["local", "docker", "e2b", "openshell", "agent-sandbox", "ssh", "daytona"]);
       expect(
         wrapper.findAll('[data-testid="profile-dial-select"] option').map((o) => o.text()),
-      ).toEqual([
-        "none",
-        "local_uds",
-        "docker_net",
-        "e2b_port",
-        "openshell_expose",
-        "k8s_service",
-        "ssh_forward",
-      ]);
+      ).toEqual(["none", "local_uds", "direct_http", "opensol_expose", "ssh_forward"]);
 
-      // Create profile.
+      // Create orthogonal attached SSH profile with non-empty Layer-1/2/3 & dial fields.
       await wrapper.find('[data-testid="profile-name-input"]').setValue("SSH Box");
-      await wrapper.find('[data-testid="profile-backend-select"]').setValue("ssh");
+      await wrapper.find('[data-testid="profile-backend-input"]').setValue("ssh");
+      await wrapper.find('[data-testid="profile-ownership-select"]').setValue("attached");
       await wrapper.find('[data-testid="profile-dial-select"]').setValue("ssh_forward");
+      await wrapper
+        .find('[data-testid="profile-config-textarea"]')
+        .setValue('{"destination":"dev@host.internal"}');
+      await wrapper
+        .find('[data-testid="profile-spec-textarea"]')
+        .setValue('{"working_dir":"/srv/work"}');
+      await wrapper
+        .find('[data-testid="profile-dial-extra-textarea"]')
+        .setValue('{"port":8780,"ssh_host":"host.internal"}');
+      await wrapper
+        .find('[data-testid="profile-conn-textarea"]')
+        .setValue('{"backend":"ssh"}');
+      await wrapper
+        .find('[data-testid="profile-pm-textarea"]')
+        .setValue('{"backend":"tmux"}');
       await wrapper.find('[data-testid="profile-form"]').trigger("submit");
       await flushPromises();
       expect(createProfSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           name: "SSH Box",
           backend: "ssh",
-          transport_dial_mode: "ssh_forward",
+          ownership_mode: "attached",
+          opensol_config_json: { destination: "dev@host.internal" },
+          default_sandbox_spec_json: { working_dir: "/srv/work" },
+          opensol_connection_config_json: { backend: "ssh" },
+          opensol_process_manager_config_json: { backend: "tmux" },
+          daemon_dial_json: { mode: "ssh_forward", port: 8780, ssh_host: "host.internal" },
         }),
       );
 
-      // Edit profile.
-      await wrapper.findAll('[data-testid="profile-edit-btn"]')[0].trigger("click");
-      await wrapper.find('[data-testid="profile-name-input"]').setValue("Docker Updated");
+      // Edit mp_2 (which has non-null connection & process-manager JSON!) to verify BOTH
+      // form hydration from existing values AND non-null -> explicit null clearing on PATCH!
+      await wrapper.findAll('[data-testid="profile-edit-btn"]')[1].trigger("click");
+      const connTextarea = wrapper.find('[data-testid="profile-conn-textarea"]');
+      const pmTextarea = wrapper.find('[data-testid="profile-pm-textarea"]');
+      expect(JSON.parse((connTextarea.element as HTMLTextAreaElement).value)).toEqual({
+        backend: "ssh",
+      });
+      expect(JSON.parse((pmTextarea.element as HTMLTextAreaElement).value)).toEqual({
+        backend: "tmux",
+      });
+      await wrapper.find('[data-testid="profile-name-input"]').setValue("SSH Box Cleared");
+      await connTextarea.setValue("");
+      await pmTextarea.setValue("");
       await wrapper.find('[data-testid="profile-form"]').trigger("submit");
       await flushPromises();
       expect(updateProfSpy).toHaveBeenCalledWith(
-        "mp_1",
-        expect.objectContaining({ name: "Docker Updated" }),
+        "mp_2",
+        expect.objectContaining({
+          name: "SSH Box Cleared",
+          opensol_connection_config_json: null,
+          opensol_process_manager_config_json: null,
+        }),
       );
 
       // Delete profile triggers listAgents() re-fetch to reflect unbound machine_profile_id & new hash.
@@ -1917,12 +2274,160 @@ describe("Kapy Vue components and views", () => {
       await flushPromises();
       expect(deleteProfSpy).toHaveBeenCalledWith("mp_1");
       expect(listAgentsSpy).toHaveBeenCalledTimes(2);
+
+      // Async backend discovery syncs default backend & still allows arbitrary custom/unlisted backend entry!
+      vi.spyOn(kapyApi, "listAgents").mockResolvedValue([agent]);
+      vi.spyOn(kapyApi, "listMachineBackends").mockResolvedValue([{ backend: "daytona" }]);
+      const customWrapper = mount(SettingsView);
+      await flushPromises();
+      await customWrapper.find('[data-testid="tab-machine-profiles"]').trigger("click");
+      const customBackendInput = customWrapper.find('[data-testid="profile-backend-input"]');
+      expect((customBackendInput.element as HTMLInputElement).value).toBe("daytona");
+      await customWrapper.find('[data-testid="profile-name-input"]').setValue("Custom Cloud");
+      await customBackendInput.setValue("my-unlisted-backend");
+      await customWrapper.find('[data-testid="profile-form"]').trigger("submit");
+      await flushPromises();
+      expect(createProfSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          name: "Custom Cloud",
+          backend: "my-unlisted-backend",
+        }),
+      );
+    });
+
+    it("MachineFilesBrowser skips list refresh on daemonless rw upload and guards readOnly & ro handlers", async () => {
+      const listFilesSpy = vi.spyOn(kapyApi, "listMachineFiles").mockResolvedValue({
+        path: ".",
+        entries: [
+          { name: "subdir", path: "subdir", is_dir: true },
+          { name: "notes.txt", path: "notes.txt", is_dir: false, size: 10 },
+        ],
+      });
+      const readFileSpy = vi.spyOn(kapyApi, "readMachineFile").mockResolvedValue({
+        path: "notes.txt",
+        content: "hello",
+        size: 5,
+        truncated: false,
+      });
+      const writeFileSpy = vi.spyOn(kapyApi, "writeMachineFile").mockResolvedValue({
+        path: "notes.txt",
+        written_bytes: 5,
+      });
+      const uploadSpy = vi.spyOn(kapyApi, "uploadMachineFile").mockResolvedValue({
+        uploaded_bytes: 5,
+      });
+
+      const { default: MachineFilesBrowser } = await import(
+        "../components/MachineFilesBrowser.vue"
+      );
+
+      // 1. Daemonless rw (supports_list=false): upload succeeds WITHOUT calling listMachineFiles!
+      const rwDaemonless = mount(MachineFilesBrowser, {
+        props: {
+          machineId: "m_dl_rw",
+          readOnly: false,
+          filesCapabilities: {
+            enabled: true,
+            mode: "rw",
+            supports_list: false,
+            via: "opensol_transfer",
+          },
+        },
+      });
+      await rwDaemonless.find('[data-testid="file-upload-path-input"]').setValue("up.bin");
+      const fileInput = rwDaemonless.find('[data-testid="file-upload-input"]');
+      const fakeFile = new File(["hello"], "up.bin", { type: "application/octet-stream" });
+      Object.defineProperty(fileInput.element, "files", { value: [fakeFile], configurable: true });
+      await fileInput.trigger("change");
+      await rwDaemonless.find('[data-testid="file-upload-btn"]').trigger("click");
+      await flushPromises();
+      expect(uploadSpy).toHaveBeenCalledWith("m_dl_rw", fakeFile, { path: "up.bin" });
+      expect(listFilesSpy).not.toHaveBeenCalled();
+
+      // 2. Active daemon machine lists both dir & file rows, then flipping readOnly=true blocks
+      //    Download AND live clicks on both directory & file [data-testid="file-entry"] rows!
+      const daemonBrowser = mount(MachineFilesBrowser, {
+        props: {
+          machineId: "m_daemon",
+          readOnly: false,
+          filesCapabilities: {
+            enabled: true,
+            mode: "rw",
+            supports_list: true,
+            via: "machine_daemon",
+          },
+        },
+      });
+      await daemonBrowser.find('[data-testid="files-list-form"]').trigger("submit");
+      await flushPromises();
+      expect(
+        (daemonBrowser.find('[data-testid="file-download-btn"]').element as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+      await daemonBrowser.setProps({ readOnly: true });
+      await flushPromises();
+      expect(
+        (daemonBrowser.find('[data-testid="file-download-btn"]').element as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+
+      const listCountBefore = listFilesSpy.mock.calls.length;
+      const readCountBefore = readFileSpy.mock.calls.length;
+      await daemonBrowser.find('[data-testid="files-list-form"]').trigger("submit");
+      // Click BOTH directory and file [data-testid="file-entry"] rows under readOnly: true!
+      const entryRows = daemonBrowser.findAll('[data-testid="file-entry"]');
+      expect(entryRows.length).toBe(2);
+      await entryRows[0]!.trigger("click"); // directory row
+      await entryRows[1]!.trigger("click"); // file row
+      await flushPromises();
+      expect(listFilesSpy.mock.calls.length).toBe(listCountBefore);
+      expect(readFileSpy.mock.calls.length).toBe(readCountBefore);
+
+      // 3. P2-8: Under mode: "ro", write/upload buttons are disabled AND triggering their
+      //    click handlers directly MUST NOT invoke writeMachineFile or uploadMachineFile!
+      await daemonBrowser.setProps({ readOnly: false });
+      await flushPromises();
+      await daemonBrowser.find('[data-testid="file-edit-path-input"]').setValue("notes.txt");
+      await daemonBrowser.find('[data-testid="file-content-textarea"]').setValue("blocked edit");
+      const daemonUploadInput = daemonBrowser.find('[data-testid="file-upload-input"]');
+      const roFakeFile = new File(["ro-data"], "ro.bin", { type: "application/octet-stream" });
+      Object.defineProperty(daemonUploadInput.element, "files", {
+        value: [roFakeFile],
+        configurable: true,
+      });
+      await daemonUploadInput.trigger("change");
+
+      await daemonBrowser.setProps({
+        filesCapabilities: {
+          enabled: true,
+          mode: "ro",
+          supports_list: true,
+          via: "machine_daemon",
+        },
+      });
+      await flushPromises();
+      const writeBtn = daemonBrowser.find('[data-testid="file-write-btn"]');
+      const uploadBtn = daemonBrowser.find('[data-testid="file-upload-btn"]');
+      expect((writeBtn.element as HTMLButtonElement).disabled).toBe(true);
+      expect((uploadBtn.element as HTMLButtonElement).disabled).toBe(true);
+
+      // Force-enable DOM buttons to exercise the internal filesReadOnly handler guards directly
+      const writesBefore = writeFileSpy.mock.calls.length;
+      const uploadsBefore = uploadSpy.mock.calls.length;
+      (writeBtn.element as HTMLButtonElement).disabled = false;
+      (uploadBtn.element as HTMLButtonElement).disabled = false;
+      await writeBtn.trigger("click");
+      await uploadBtn.trigger("click");
+      await flushPromises();
+      expect(writeFileSpy.mock.calls.length).toBe(writesBefore);
+      expect(uploadSpy.mock.calls.length).toBe(uploadsBefore);
     });
 
     it("creates, unbinds machine_profile_id with null on edit, and deletes Agents", async () => {
       const agent = makeAgent({ active_snapshot_hash: "snap_hash_v1" });
       vi.spyOn(kapyApi, "listProviders").mockResolvedValue([makeProvider()]);
       vi.spyOn(kapyApi, "listMachineProfiles").mockResolvedValue([makeProfile()]);
+      vi.spyOn(kapyApi, "listMachineBackends").mockResolvedValue([]);
       vi.spyOn(kapyApi, "listAgents").mockResolvedValue([agent]);
 
       const createAgentSpy = vi

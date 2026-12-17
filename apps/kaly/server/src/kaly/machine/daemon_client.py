@@ -3,6 +3,9 @@
 Speaks the exact HTTP/SSE wire contracts implemented in
 ``packages/kaly-machine`` (embedded by host executables such as ``kapy daemon``):
 - ``GET /healthz`` (unauthenticated)
+- ``GET /v1/capabilities`` (Bearer-authenticated; zero Landlock fields)
+- ``GET /v1/state`` (Bearer-authenticated; active tunnels & OAR sessions)
+- ``POST /v1/reset-ephemeral`` (Bearer-authenticated; post-fork ephemeral state reset)
 - ``POST /v1/tunnels``, ``DELETE /v1/tunnels/{id}``
 - ``GET /v1/files/list``, ``GET /v1/files/read``, ``PUT /v1/files/write``,
   ``POST /v1/files/upload``, ``GET /v1/files/download``
@@ -13,6 +16,7 @@ Speaks the exact HTTP/SSE wire contracts implemented in
 from __future__ import annotations
 
 import json
+import ssl
 import urllib.parse
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
@@ -23,7 +27,72 @@ import httpx
 
 from kaly.spi.plumbing import ManagedAsyncClient
 
-from .backend import ControlEndpoint, FileEntry, MachineConfigError, MachineDaemonError
+from .backend import (
+    ControlEndpoint,
+    FileEntry,
+    MachineConfigError,
+    MachineDaemonError,
+    MachineUnavailableError,
+)
+
+
+@dataclass(frozen=True)
+class DaemonCapabilities:
+    """Response payload of Bearer-authenticated ``GET /v1/capabilities``."""
+
+    app_name: str
+    tunnel_enabled: bool
+    proxy_uds_enabled: bool
+    files_enabled: bool
+    files_mode: str | None
+    oar_enabled: bool
+    extra_capabilities: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "app_name": self.app_name,
+            "tunnel": {
+                "enabled": self.tunnel_enabled,
+                "proxy_uds_enabled": self.proxy_uds_enabled,
+            },
+            "files": {
+                "enabled": self.files_enabled,
+                **({"mode": self.files_mode} if self.files_mode else {}),
+            },
+            "oar": {"enabled": self.oar_enabled},
+            "extra_capabilities": dict(self.extra_capabilities),
+        }
+
+
+@dataclass(frozen=True)
+class DaemonState:
+    """Response payload of Bearer-authenticated ``GET /v1/state``."""
+
+    active_tunnels: int
+    active_oar_sessions: int
+
+    @property
+    def is_busy(self) -> bool:
+        return self.active_tunnels > 0 or self.active_oar_sessions > 0
+
+
+@dataclass(frozen=True)
+class ResetEphemeralResult:
+    """Response payload of Bearer-authenticated ``POST /v1/reset-ephemeral``."""
+
+    reset: bool
+    tunnels_cleared: int
+    oar_sessions_terminated: int
+    oar_session_dirs_purged: bool
+
+
+@dataclass(frozen=True)
+class FileReadResult:
+    """Response payload and metadata for ``GET /v1/files/read``."""
+
+    content: bytes
+    total_size: int | None
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -56,7 +125,6 @@ class OarSessionDescriptor:
     pid: int
     pgid: int
     status: str
-    landlock: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -103,7 +171,7 @@ class MachineDaemonClient:
 
     Uses ``ManagedAsyncClient`` so caller-injected ``httpx.AsyncClient``
     instances are never closed on ``aclose()``, while lazily owned pools are
-    closed cleanly.
+    closed cleanly. Honors ``ControlEndpoint.tls_ca`` when supplied.
     """
 
     def __init__(
@@ -114,27 +182,44 @@ class MachineDaemonClient:
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 30.0,
     ) -> None:
+        tls_ca: str | None = None
         if isinstance(endpoint, ControlEndpoint):
-            self._base_url = endpoint.control_url.rstrip("/")
+            self._base_url = endpoint.control_url.strip().rstrip("/")
             self._control_token = (
                 control_token if control_token is not None else endpoint.control_token
             )
             self._extra_headers = dict(endpoint.extra_headers)
             self._host_override = endpoint.host_override
+            tls_ca = endpoint.tls_ca
         else:
             if not control_token:
                 raise MachineConfigError(
                     "control_token is required when constructing MachineDaemonClient "
                     "from a URL string"
                 )
-            self._base_url = endpoint.rstrip("/")
+            self._base_url = endpoint.strip().rstrip("/")
             self._control_token = control_token
             self._extra_headers = {}
             self._host_override = None
 
+        verify: Any = True
+        if (
+            client is None
+            and tls_ca
+            and urllib.parse.urlparse(self._base_url).scheme.lower() == "https"
+        ):
+            try:
+                verify = ssl.create_default_context(cadata=tls_ca)
+            except (ssl.SSLError, ValueError, TypeError) as exc:
+                raise MachineUnavailableError(
+                    f"Invalid TLS CA bundle for machine daemon '{self._base_url}': {exc}",
+                    code="daemon_tls_error",
+                ) from exc
+
         self._http = ManagedAsyncClient(
             client=client,
             timeout=httpx.Timeout(timeout_seconds, connect=10.0),
+            verify=verify,
         )
 
     def _url(self, path: str) -> str:
@@ -160,7 +245,7 @@ class MachineDaemonClient:
             raise _parse_daemon_error(resp)
 
     # ------------------------------------------------------------------
-    # Health
+    # Health, Capabilities, State, & Ephemeral Reset
     # ------------------------------------------------------------------
 
     async def healthz(self) -> bool:
@@ -175,6 +260,61 @@ class MachineDaemonClient:
             return isinstance(data, dict) and data.get("status") == "ok"
         except (httpx.HTTPError, ValueError):
             return False
+
+    async def get_capabilities(self) -> DaemonCapabilities:
+        """Query Bearer-authenticated ``GET /v1/capabilities``."""
+        resp = await self._http.get().get(
+            self._url("/v1/capabilities"),
+            headers=self._headers(),
+        )
+        self._check_response(resp)
+        body = resp.json()
+        tunnel = body.get("tunnel") if isinstance(body.get("tunnel"), Mapping) else {}
+        files = body.get("files") if isinstance(body.get("files"), Mapping) else {}
+        oar = body.get("oar") if isinstance(body.get("oar"), Mapping) else {}
+        extra = (
+            body.get("extra_capabilities")
+            if isinstance(body.get("extra_capabilities"), Mapping)
+            else {}
+        )
+        return DaemonCapabilities(
+            app_name=str(body.get("app_name") or ""),
+            tunnel_enabled=bool(tunnel.get("enabled", False)),
+            proxy_uds_enabled=bool(tunnel.get("proxy_uds_enabled", False)),
+            files_enabled=bool(files.get("enabled", False)),
+            files_mode=str(files["mode"]) if files.get("mode") else None,
+            oar_enabled=bool(oar.get("enabled", False)),
+            extra_capabilities=dict(extra),
+        )
+
+    async def get_state(self) -> DaemonState:
+        """Query Bearer-authenticated ``GET /v1/state`` for active tunnel & OAR counts."""
+        resp = await self._http.get().get(
+            self._url("/v1/state"),
+            headers=self._headers(),
+        )
+        self._check_response(resp)
+        body = resp.json()
+        return DaemonState(
+            active_tunnels=int(body.get("active_tunnels", 0)),
+            active_oar_sessions=int(body.get("active_oar_sessions", 0)),
+        )
+
+    async def reset_ephemeral(self, *, purge_oar_session_dirs: bool = True) -> ResetEphemeralResult:
+        """Reset cloned tunnels & OAR state via Bearer ``POST /v1/reset-ephemeral``."""
+        resp = await self._http.get().post(
+            self._url("/v1/reset-ephemeral"),
+            headers=self._headers(),
+            json={"purge_oar_session_dirs": purge_oar_session_dirs},
+        )
+        self._check_response(resp)
+        body = resp.json()
+        return ResetEphemeralResult(
+            reset=bool(body.get("reset", True)),
+            tunnels_cleared=int(body.get("tunnels_cleared", 0)),
+            oar_sessions_terminated=int(body.get("oar_sessions_terminated", 0)),
+            oar_session_dirs_purged=bool(body.get("oar_session_dirs_purged", False)),
+        )
 
     # ------------------------------------------------------------------
     # Tunnels (/v1/tunnels)
@@ -245,14 +385,14 @@ class MachineDaemonClient:
             )
         return entries
 
-    async def read_file(
+    async def read_file_with_meta(
         self,
         path: str,
         *,
         offset: int = 0,
         limit: int | None = None,
-    ) -> bytes:
-        """Read bounded bytes via ``GET /v1/files/read``."""
+    ) -> FileReadResult:
+        """Read bounded bytes via ``GET /v1/files/read`` and compute exact ``truncated``."""
         params: dict[str, str] = {"path": path}
         if offset:
             params["offset"] = str(offset)
@@ -264,7 +404,27 @@ class MachineDaemonClient:
             headers=self._headers(),
         )
         self._check_response(resp)
-        return resp.content
+        raw_total = resp.headers.get("x-file-size")
+        total_size: int | None = None
+        if raw_total is not None:
+            try:
+                total_size = int(raw_total)
+            except ValueError:
+                total_size = None
+        data = resp.content
+        truncated = total_size is not None and (offset + len(data)) < total_size
+        return FileReadResult(content=data, total_size=total_size, truncated=truncated)
+
+    async def read_file(
+        self,
+        path: str,
+        *,
+        offset: int = 0,
+        limit: int | None = None,
+    ) -> bytes:
+        """Read bounded bytes via ``GET /v1/files/read``."""
+        res = await self.read_file_with_meta(path, offset=offset, limit=limit)
+        return res.content
 
     async def write_file(
         self,
@@ -385,7 +545,6 @@ class MachineDaemonClient:
             pid=int(body["pid"]),
             pgid=int(body["pgid"]),
             status=str(body["status"]),
-            landlock=dict(body.get("landlock") or {}),
         )
 
     async def _oar_action(
@@ -440,11 +599,7 @@ class MachineDaemonClient:
         after_seq: int | None = None,
         last_event_id: str | None = None,
     ) -> AsyncIterator[OarEvent]:
-        """Stream ordered SSE records from ``GET /v1/oar/sessions/{id}/events``.
-
-        Honors ``after_seq`` and ``Last-Event-ID``, ignores ``: keepalive``
-        comments, and yields the terminal ``session_closed`` event before EOF.
-        """
+        """Stream ordered SSE records from ``GET /v1/oar/sessions/{id}/events``."""
         encoded = urllib.parse.quote(session_id, safe="")
         params: dict[str, str] = {}
         if after_seq is not None:
@@ -479,7 +634,6 @@ class MachineDaemonClient:
                     event_type = "message"
                     continue
                 if line.startswith(":"):
-                    # Keepalive comment (: keepalive)
                     continue
                 if line.startswith("id:"):
                     event_id_raw = line.removeprefix("id:").strip()
@@ -511,7 +665,7 @@ class MachineDaemonClient:
     # ------------------------------------------------------------------
 
     async def aclose(self) -> None:
-        """Close the owned HTTP client pool (never closes caller-injected clients)."""
+        """Close owned HTTP pools (never closes caller-injected clients)."""
         await self._http.aclose()
 
     async def __aenter__(self) -> MachineDaemonClient:
@@ -537,9 +691,13 @@ def _build_oar_event(event_id_raw: str | None, event_type: str, raw_data: str) -
 
 
 __all__ = [
+    "DaemonCapabilities",
+    "DaemonState",
+    "FileReadResult",
     "FileWriteResult",
+    "MachineDaemonClient",
     "OarEvent",
     "OarSessionDescriptor",
-    "MachineDaemonClient",
+    "ResetEphemeralResult",
     "TunnelDescriptor",
 ]

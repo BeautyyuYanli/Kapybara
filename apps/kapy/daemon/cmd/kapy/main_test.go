@@ -106,14 +106,13 @@ func TestDaemonRunsEndToEndWithKapyEnvPrecedence(t *testing.T) {
 
 	// Verify KAPY_DAEMON_* takes precedence over KALY_MACHINE_*.
 	env := map[string]string{
-		"KAPY_DAEMON_CONTROL_TOKEN":       "kapy-secret-token",
-		"KALY_MACHINE_CONTROL_TOKEN": "kaly-fallback-token",
-		"KAPY_DAEMON_CONTROL_LISTEN":         "127.0.0.1:0",
-		"KAPY_DAEMON_PROXY_LISTEN":           "127.0.0.1:0",
-		"KAPY_DAEMON_RUNTIME_DIR":            runtimeDir,
-		"KAPY_DAEMON_FILES_ROOT":             filesRoot,
-		"KAPY_DAEMON_OAR_SESSIONS_ROOT":      oarRoot,
-		"KAPY_DAEMON_OAR_LANDLOCK":           "false",
+		"KAPY_DAEMON_CONTROL_TOKEN":     "kapy-secret-token",
+		"KALY_MACHINE_CONTROL_TOKEN":    "kaly-fallback-token",
+		"KAPY_DAEMON_CONTROL_LISTEN":    "127.0.0.1:0",
+		"KAPY_DAEMON_PROXY_LISTEN":      "127.0.0.1:0",
+		"KAPY_DAEMON_RUNTIME_DIR":       runtimeDir,
+		"KAPY_DAEMON_FILES_ROOT":        filesRoot,
+		"KAPY_DAEMON_OAR_SESSIONS_ROOT": oarRoot,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -181,7 +180,49 @@ func TestDaemonRunsEndToEndWithKapyEnvPrecedence(t *testing.T) {
 		t.Fatalf("expected 401 with overridden token, got %d", respBad.StatusCode)
 	}
 
-	// 3. KAPY_DAEMON_CONTROL_TOKEN succeeds on /v1/files/list.
+	// 3. KAPY_DAEMON_CONTROL_TOKEN succeeds on /v1/capabilities, /v1/state, and /v1/files/list.
+	reqCaps, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/capabilities", nil)
+	reqCaps.Header.Set("Authorization", "Bearer kapy-secret-token")
+	respCaps, err := client.Do(reqCaps)
+	if err != nil {
+		t.Fatalf("GET /v1/capabilities: %v", err)
+	}
+	var caps struct {
+		AppName string `json:"app_name"`
+		Files   struct {
+			Enabled bool   `json:"enabled"`
+			Mode    string `json:"mode"`
+		} `json:"files"`
+		OAR struct {
+			Enabled bool `json:"enabled"`
+		} `json:"oar"`
+	}
+	if err := json.NewDecoder(respCaps.Body).Decode(&caps); err != nil {
+		t.Fatalf("decode /v1/capabilities: %v", err)
+	}
+	_ = respCaps.Body.Close()
+	if respCaps.StatusCode != http.StatusOK || caps.AppName != "kapy daemon" || !caps.Files.Enabled || caps.Files.Mode != "rw" || !caps.OAR.Enabled {
+		t.Fatalf("unexpected /v1/capabilities: status=%d %+v", respCaps.StatusCode, caps)
+	}
+
+	reqState, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/state", nil)
+	reqState.Header.Set("Authorization", "Bearer kapy-secret-token")
+	respState, err := client.Do(reqState)
+	if err != nil {
+		t.Fatalf("GET /v1/state: %v", err)
+	}
+	var state struct {
+		ActiveTunnels     int `json:"active_tunnels"`
+		ActiveOARSessions int `json:"active_oar_sessions"`
+	}
+	if err := json.NewDecoder(respState.Body).Decode(&state); err != nil {
+		t.Fatalf("decode /v1/state: %v", err)
+	}
+	_ = respState.Body.Close()
+	if respState.StatusCode != http.StatusOK || state.ActiveTunnels != 0 || state.ActiveOARSessions != 0 {
+		t.Fatalf("unexpected /v1/state: status=%d %+v", respState.StatusCode, state)
+	}
+
 	reqOK, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/files/list?path=.", nil)
 	reqOK.Header.Set("Authorization", "Bearer kapy-secret-token")
 	respOK, err := client.Do(reqOK)

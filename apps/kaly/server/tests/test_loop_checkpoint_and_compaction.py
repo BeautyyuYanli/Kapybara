@@ -4,7 +4,7 @@ Covers Proposal §3.1 & Required Test Coverage #2:
 - ``ContinuableSnapshot`` strict Pydantic schema validation and corruption handling.
 - Two-phase ``ToolEffect`` persistence and recovery of dangling ``started`` effects.
 - ``repair_interrupted_history`` (synthetic ``ToolReturnPart``, ``[system:recovery]``,
-  ``[system:machine_detached]``, and ``is_provider_valid`` gating).
+  preserved ``mounted_machines``/``last_machine_state_digest``, and ``is_provider_valid`` gating).
 - 4-step ``rebuild_context_from_channel`` (Channel Replay Projection) with ``member`` vs
   ``direct`` visibility boundaries, ``outbound_mirror`` visibility, ``takeover=True/False``,
   ``max_verbatim_messages`` Tier 2 compaction, and persisted PG state assertions.
@@ -26,7 +26,6 @@ from kaly.loop.checkpoint import (
     ContinuableSnapshot,
     TieredCompaction,
     clear_tool_results,
-    detect_machine_change_notices,
     is_message_visible_to_thread,
     is_provider_valid,
     make_text_message,
@@ -263,25 +262,14 @@ async def test_repair_interrupted_history_injects_synthetic_tool_return_and_noti
 
     assert is_provider_valid(messages) is False
 
-    machine_notices = detect_machine_change_notices(
-        previous_mounts=[
-            {"alias": "dev", "machine_id": "mc_old"},
-            {"alias": "gpu", "machine_id": "mc_gpu_1"},
-        ],
-        current_mounts=[
-            {"alias": "gpu", "machine_id": "mc_gpu_2"},
-        ],
-    )
-    assert len(machine_notices) == 2
-    assert any("[system:machine_detached]" in n and "mc_old" in n for n in machine_notices)
-    assert any("[system:machine_detached]" in n and "mc_gpu_2" in n for n in machine_notices)
-
+    prev_mounts = [
+        {"alias": "dev", "machine_id": "mc_old"},
+        {"alias": "gpu", "machine_id": "mc_gpu_1"},
+    ]
     snap = ContinuableSnapshot(
         messages=messages,
-        mounted_machines=[
-            {"alias": "dev", "machine_id": "mc_old"},
-            {"alias": "gpu", "machine_id": "mc_gpu_1"},
-        ],
+        mounted_machines=list(prev_mounts),
+        last_machine_state_digest="sha256:prev_digest",
         provider_family="openai",
     )
     current_mount = ThreadMachine(
@@ -302,6 +290,10 @@ async def test_repair_interrupted_history_injects_synthetic_tool_return_and_noti
 
     assert any("[system:recovery]" in n for n in notices)
     assert is_provider_valid(repaired_snap.messages) is True
+    # P1-13: repair preserves previous mounted_machines & last_machine_state_digest so the
+    # single <machine_state_update> delta path detects both mc_old removal & same-alias rebind!
+    assert repaired_snap.mounted_machines == prev_mounts
+    assert repaired_snap.last_machine_state_digest == "sha256:prev_digest"
 
     synthetic_returns = [
         part
@@ -321,7 +313,7 @@ async def test_repair_interrupted_history_injects_synthetic_tool_return_and_noti
     )
     assert "[system:recovery]" in all_user_text
     assert "worker_lease_expired" in all_user_text
-    assert "[system:machine_detached]" in all_user_text
+    assert "[system:machine_detached]" not in all_user_text
 
 
 @pytest.mark.asyncio
@@ -499,43 +491,51 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
 
 
 def test_tool_policy_resolution_and_provider_schemas() -> None:
-    pol_no_mount = build_effective_tool_policies(
-        None, harness_type="pydantic_ai", mounted_machine_count=0
-    )
-    assert pol_no_mount["reply_to"] == "allow"
-    assert pol_no_mount["machine_exec"] == "deny"
-    assert pol_no_mount["remote_machine_exec"] == "deny"
-    assert pol_no_mount["create_machine"] == "deny"
+    # Per-session tool catalog is frozen independent of live mount count (Overlay §6.2).
+    pol_default = build_effective_tool_policies(None, harness_type="pydantic_ai")
+    assert pol_default["reply_to"] == "allow"
+    assert pol_default["machine_exec"] == "allow"
+    assert pol_default["machine_files_list"] == "allow"
+    assert pol_default["remote_machine_exec"] == "deny"
+    assert pol_default["create_machine"] == "deny"
+    assert pol_default["machine_fork"] == "deny"
+    assert pol_default["machine_snapshot"] == "deny"
+    assert pol_default["machine_process_spawn"] == "deny"
 
-    pol_one_mount = build_effective_tool_policies(
+    pol_custom = build_effective_tool_policies(
         {
+            "enabled_capability_families": ["processes"],
             "tool_policies": {
                 "create_machine": "require_approval",
+                "machine_fork": "allow",
+                "machine_snapshot": "require_approval",
                 "machine_exec": True,
                 "update_channel_members": False,
-            }
+            },
         },
         harness_type="pydantic_ai",
-        mounted_machine_count=1,
         artifact_store_enabled=True,
     )
-    assert pol_one_mount["machine_exec"] == "allow"
-    assert pol_one_mount["remote_machine_exec"] == "deny"
-    assert pol_one_mount["create_machine"] == "require_approval"
-    assert pol_one_mount["update_channel_members"] == "deny"
-    assert pol_one_mount["upload_artifact"] == "allow"
+    assert pol_custom["machine_exec"] == "allow"
+    assert pol_custom["remote_machine_exec"] == "deny"
+    assert pol_custom["create_machine"] == "require_approval"
+    assert pol_custom["machine_fork"] == "allow"
+    assert pol_custom["machine_snapshot"] == "require_approval"
+    assert pol_custom["machine_process_spawn"] == "allow"
+    assert pol_custom["machine_terminal_screen"] == "allow"
+    assert pol_custom["update_channel_members"] == "deny"
+    assert pol_custom["upload_artifact"] == "allow"
 
-    pol_oar_1 = build_effective_tool_policies(None, harness_type="oar", mounted_machine_count=1)
-    assert pol_oar_1["machine_exec"] == "deny"
-    assert pol_oar_1["remote_machine_exec"] == "deny"
+    pol_oar = build_effective_tool_policies(None, harness_type="oar")
+    assert pol_oar["machine_exec"] == "deny"
+    assert pol_oar["remote_machine_exec"] == "allow"
 
-    pol_oar_2 = build_effective_tool_policies(None, harness_type="oar", mounted_machine_count=2)
-    assert pol_oar_2["machine_exec"] == "deny"
-    assert pol_oar_2["remote_machine_exec"] == "allow"
-
-    defs = get_active_tool_definitions(pol_one_mount)
+    defs = get_active_tool_definitions(pol_custom)
     assert any(d["name"] == "machine_exec" for d in defs)
     assert any(d["name"] == "create_machine" for d in defs)
+    assert any(d["name"] == "machine_fork" for d in defs)
+    assert any(d["name"] == "machine_snapshot" for d in defs)
+    assert any(d["name"] == "machine_process_spawn" for d in defs)
     assert not any(d["name"] == "remote_machine_exec" for d in defs)
     assert not any(d["name"] == "update_channel_members" for d in defs)
 

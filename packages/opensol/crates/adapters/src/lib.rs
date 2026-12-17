@@ -25,7 +25,7 @@ pub mod backend;
     feature = "pueue",
     feature = "tmux"
 ))]
-pub use backend::BackendConfig;
+pub use backend::{BackendConfig, list_backends};
 
 #[cfg(feature = "agent-sandbox")]
 pub mod agent_sandbox;
@@ -53,6 +53,8 @@ pub mod grpc;
 #[cfg(feature = "envd")]
 mod http;
 pub mod secret;
+#[cfg(any(feature = "local", feature = "docker"))]
+mod tar_util;
 #[cfg(any(
     feature = "local",
     feature = "docker",

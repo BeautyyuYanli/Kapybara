@@ -36,13 +36,21 @@ pub struct StopCapabilities {
     pub preserves_memory: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct ForkCapabilities {
+    pub preserves_memory: bool,
+    pub supports_immutable_point: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct SandboxCapabilities {
     pub inspect: bool,
     pub start: bool,
     pub stop: Option<StopCapabilities>,
     pub delete: bool,
-    pub fork: bool,
+    pub fork: Option<ForkCapabilities>,
+    pub set_timeout: bool,
+    pub port_exposure: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -63,7 +71,9 @@ impl SandboxManagerCapabilities {
                 preserves_memory: false,
             }),
             delete: true,
-            fork: false,
+            fork: None,
+            set_timeout: false,
+            port_exposure: false,
         },
     };
 }
@@ -112,12 +122,27 @@ pub enum ExecCancellation {
     NoTargetTerminationGuarantee,
 }
 
+/// Byte and archive transfer primitives supported over a Connection (Layer 2).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct TransferCapabilities {
+    pub file: bool,
+    pub archive: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ConnectionCapabilities {
     pub stdin: Option<InputConstraints>,
     pub timeout: bool,
     pub separate_stderr: bool,
     pub cancellation: ExecCancellation,
+    pub transfer: Option<TransferCapabilities>,
+}
+
+impl ConnectionCapabilities {
+    pub(crate) fn normalized(mut self) -> Self {
+        self.transfer = self.transfer.filter(|t| t.file || t.archive);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -253,4 +278,34 @@ impl ProcessManagerCapabilities {
         self.output = self.output.normalized();
         self
     }
+}
+
+/// Aggregated zero-I/O static capabilities across all three OpenSOL layers for one configuration.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct FullCapabilities {
+    pub backend_name: String,
+    pub backend: BackendCapabilities,
+    pub sandbox_manager: Option<SandboxManagerCapabilities>,
+    pub connection: Option<ConnectionCapabilities>,
+    pub process_manager: Option<ProcessManagerCapabilities>,
+}
+
+impl FullCapabilities {
+    pub(crate) fn normalized(mut self) -> Self {
+        self.connection = self.connection.map(ConnectionCapabilities::normalized);
+        self.process_manager = self
+            .process_manager
+            .map(ProcessManagerCapabilities::normalized);
+        self
+    }
+}
+
+/// Static descriptor of a compiled-in OpenSOL backend adapter.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BackendDescriptor {
+    pub backend: String,
+    pub capabilities: BackendCapabilities,
+    pub sandbox_manager: Option<SandboxManagerCapabilities>,
+    pub connection: Option<ConnectionCapabilities>,
+    pub process_manager: Option<ProcessManagerCapabilities>,
 }

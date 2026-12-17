@@ -43,9 +43,12 @@ from kaly.gateway.machine_dispatch import (
 )
 from kaly.machine.backend import (
     ControlEndpoint,
+    DaemonDialConfig,
+    DaemonDialMode,
     ExecResult,
-    MachineBackendCapabilities,
+    FilesCapabilitiesProjection,
     MachineBackendProfile,
+    MachineCapabilities,
     MachineConfigError,
     MachineCreateSpec,
     MachineDaemonError,
@@ -54,11 +57,10 @@ from kaly.machine.backend import (
     MachineLostError,
     MachineUnavailableError,
     SnapshotError,
-    TransportDialMode,
 )
 from kaly.machine.daemon_client import FileEntry, FileWriteResult
 from kaly.machine.keepalive import KeepAwakeManager
-from kaly.machine.opensol_backend import OpenSolMachineBackend
+from kaly.machine.opensol_runtime import OpenSolMachineRuntime
 from kaly.machine.registry import MachineBackendRegistry
 from kaly.machine.snapshots import PortableSnapshotBackend
 from kaly.spi.plumbing import KalyMetrics
@@ -201,9 +203,13 @@ def test_create_app_rejects_worker_mode_and_does_not_import_uvicorn() -> None:
 
 
 def test_map_domain_error_all_http_statuses() -> None:
+    from kaly.machine import MachineBusyError, MachineUnsupportedError
+
     assert _map_domain_error(MachineLostError("gone")).status_code == 410
     assert _map_domain_error(MachineUnavailableError("down")).status_code == 503
     assert _map_domain_error(MachineConfigError("bad cfg")).status_code == 400
+    assert _map_domain_error(MachineBusyError("busy")).status_code == 409
+    assert _map_domain_error(MachineUnsupportedError("unsupported")).status_code == 400
     assert _map_domain_error(SnapshotError("missing", code="snapshot_not_found")).status_code == 404
     assert _map_domain_error(SnapshotError("corrupt", code="snapshot_io")).status_code == 500
     assert _map_domain_error(MachineDaemonError("bad gw", status_code=502)).status_code == 502
@@ -220,13 +226,17 @@ async def test_machine_rpc_worker_error_and_limit_paths(tmp_path: Path) -> None:
     class _FaultBackend:
         backend_type = "fault"
 
-        def capabilities(self) -> MachineBackendCapabilities:
-            return MachineBackendCapabilities(
-                backend_type="fault",
+        def capabilities(
+            self,
+            *,
+            profile: MachineBackendProfile | None = None,
+            ownership_mode: Any = None,
+        ) -> MachineCapabilities:
+            del profile, ownership_mode
+            return MachineCapabilities(
+                ownership_mode="managed",
                 sleep_behavior="ephemeral",
-                supported_dial_modes=("none",),
                 supports_keep_awake=True,
-                native_idle_ttl=False,
             )
 
         async def create(self, spec: MachineCreateSpec) -> MachineHandle:
@@ -249,7 +259,7 @@ async def test_machine_rpc_worker_error_and_limit_paths(tmp_path: Path) -> None:
             )
 
         async def get_control_endpoint(
-            self, handle: MachineHandle, *, dial_mode: TransportDialMode | None = None
+            self, handle: MachineHandle, *, dial_mode: DaemonDialMode | None = None
         ) -> ControlEndpoint:
             raise MachineUnavailableError("no endpoint")
 
@@ -267,12 +277,12 @@ async def test_machine_rpc_worker_error_and_limit_paths(tmp_path: Path) -> None:
     profile = MachineBackendProfile(
         profile_id="local-lim",
         backend="local",
-        transport_dial_mode="none",
+        ownership_mode="managed",
+        daemon_dial=DaemonDialConfig(mode="none"),
         local_root=str(tmp_path / "machines"),
     )
-    local_backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
-    registry = MachineBackendRegistry()
-    registry.register(local_backend)
+    runtime = OpenSolMachineRuntime(profiles={"local": profile})
+    registry = MachineBackendRegistry(opensol_runtime=runtime)
     registry.register(_FaultBackend())
     ka = KeepAwakeManager()
     dispatcher = LocalMachineCommandDispatcher(
@@ -405,9 +415,19 @@ async def test_local_machine_dispatcher_daemon_delegation_and_keep_awake_lease_c
                 )
             ]
 
-        async def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> bytes:
+        async def read_file(
+            self, path: str, *, offset: int = 0, limit: int | None = None
+        ) -> bytes:
             td_calls.append(("read_file", (path, offset, limit)))
             return b"hello-td"
+
+        async def read_file_with_meta(
+            self, path: str, *, offset: int = 0, limit: int | None = None
+        ) -> Any:
+            from kaly.machine.daemon_client import FileReadResult
+
+            td_calls.append(("read_file", (path, offset, limit)))
+            return FileReadResult(content=b"hello-td", total_size=8, truncated=False)
 
         async def write_file(
             self, path: str, data: bytes, *, mkdir: bool = True
@@ -429,13 +449,20 @@ async def test_local_machine_dispatcher_daemon_delegation_and_keep_awake_lease_c
     class _RemoteTdBackend:
         backend_type = "remote_td"
 
-        def capabilities(self) -> MachineBackendCapabilities:
-            return MachineBackendCapabilities(
-                backend_type="remote_td",
+        def capabilities(
+            self,
+            *,
+            profile: MachineBackendProfile | None = None,
+            ownership_mode: Any = None,
+        ) -> MachineCapabilities:
+            del profile, ownership_mode
+            return MachineCapabilities(
+                ownership_mode="managed",
                 sleep_behavior="ephemeral",
-                supported_dial_modes=("local_uds",),
                 supports_keep_awake=True,
-                native_idle_ttl=False,
+                files=FilesCapabilitiesProjection(
+                    enabled=True, mode="rw", supports_list=True, via="machine_daemon"
+                ),
             )
 
         async def create(self, spec: MachineCreateSpec) -> MachineHandle:
@@ -458,7 +485,7 @@ async def test_local_machine_dispatcher_daemon_delegation_and_keep_awake_lease_c
             )
 
         async def get_control_endpoint(
-            self, handle: MachineHandle, *, dial_mode: TransportDialMode | None = None
+            self, handle: MachineHandle, *, dial_mode: DaemonDialMode | None = None
         ) -> ControlEndpoint:
             return ControlEndpoint(
                 control_url="http://127.0.0.1:19000",
@@ -557,12 +584,13 @@ async def test_local_machine_dispatcher_rejects_path_traversal_and_symlink_escap
     profile = MachineBackendProfile(
         profile_id="local-sec",
         backend="local",
-        transport_dial_mode="none",
+        ownership_mode="managed",
+        daemon_dial=DaemonDialConfig(mode="none"),
         local_root=str(tmp_path / "machines"),
     )
-    backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
-    registry = MachineBackendRegistry()
-    registry.register(backend)
+    runtime = OpenSolMachineRuntime(profiles={"local": profile})
+    backend = runtime.backend_view("local")
+    registry = MachineBackendRegistry(opensol_runtime=runtime)
     ka = KeepAwakeManager()
     dispatcher = LocalMachineCommandDispatcher(registry=registry, keep_awake_manager=ka)
 
@@ -614,13 +642,10 @@ async def test_local_machine_dispatcher_restore_snapshot_failure_destroys_machin
     profile = MachineBackendProfile(
         profile_id="local-snap-fail",
         backend="local",
-        transport_dial_mode="none",
+        ownership_mode="managed",
+        daemon_dial=DaemonDialConfig(mode="none"),
         local_root=str(machines_root),
     )
-    backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
-    registry = MachineBackendRegistry()
-    registry.register(backend)
-    ka = KeepAwakeManager()
 
     class _FailingSnapshotBackend:
         async def restore_snapshot(
@@ -633,10 +658,18 @@ async def test_local_machine_dispatcher_restore_snapshot_failure_destroys_machin
             del snapshot_ref, namespace, dest_dir
             raise SnapshotError("corrupt_snapshot_archive")
 
+    failing_snap = _FailingSnapshotBackend()
+    runtime = OpenSolMachineRuntime(
+        profiles={"local": profile},
+        snapshot_backend=failing_snap,  # type: ignore[arg-type]
+    )
+    registry = MachineBackendRegistry(opensol_runtime=runtime)
+    ka = KeepAwakeManager()
+
     dispatcher = LocalMachineCommandDispatcher(
         registry=registry,
         keep_awake_manager=ka,
-        snapshot_backend=_FailingSnapshotBackend(),  # type: ignore[arg-type]
+        snapshot_backend=failing_snap,  # type: ignore[arg-type]
     )
     try:
         with pytest.raises(GatewayHTTPError) as exc_info:
@@ -644,7 +677,11 @@ async def test_local_machine_dispatcher_restore_snapshot_failure_destroys_machin
                 resource_group_id="rg_snap_fail",
                 namespace="ns_snap_fail",
                 backend_type="local",
-                snapshot_ref="artifact://bad-snap",
+                resolved_source={
+                    "kind": "snapshot",
+                    "snapshot_id": "snap_bad",
+                    "snapshot_ref": "artifact://bad-snap",
+                },
             )
         assert exc_info.value.status_code == 500
         remaining_workspaces = (
@@ -940,8 +977,15 @@ async def test_composed_artifact_store_unwraps_local_fs_and_preserves_lifecycle(
             enable_machine_rpc=False,
         )
         # 2a. machine_dispatcher.delete_snapshot uses direct LocalFsArtifactStore.
-        del_res = await rt.machine_dispatcher.delete_snapshot(snapshot_id=snap_id)
-        assert del_res == {"snapshot_id": snap_id, "deleted": True}
+        del_res = await rt.machine_dispatcher.delete_snapshot(
+            snapshot_id=snap_id, namespace="ns_wrap"
+        )
+        assert del_res == {
+            "snapshot_id": snap_id,
+            "deleted": True,
+            "supported": True,
+            "already_missing": False,
+        }
 
         # 2b. snapshot_backend creates & restores directly via local FS (base_url is unreachable).
         snap_meta = await rt.snapshot_backend.create_snapshot(
@@ -1013,7 +1057,9 @@ async def test_composed_artifact_store_unwraps_local_fs_and_preserves_lifecycle(
             redis=_FakeInjectedRedis(),  # type: ignore[arg-type]
             enable_machine_rpc=False,
         )
-        s3_del = await s3_rt.machine_dispatcher.delete_snapshot(snapshot_id=snap_id)
+        s3_del = await s3_rt.machine_dispatcher.delete_snapshot(
+            snapshot_id=snap_id, namespace="ns_wrap"
+        )
         assert s3_del["deleted"] is False
         assert s3_del["supported"] is False
         await s3_rt.stop()
@@ -1035,14 +1081,18 @@ async def test_split_mode_gateway_redis_rpc_worker_full_machine_lifecycle(
     profile = MachineBackendProfile(
         profile_id="local-split-rpc",
         backend="local",
-        transport_dial_mode="none",
+        ownership_mode="managed",
+        daemon_dial=DaemonDialConfig(mode="none"),
         local_root=str(tmp_path / "machines"),
     )
-    backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
-    registry = MachineBackendRegistry()
-    registry.register(backend)
-    keep_awake = KeepAwakeManager(max_keep_awake_seconds=3600)
     snapshot_backend = PortableSnapshotBackend(integration.artifact_store)
+    runtime = OpenSolMachineRuntime(
+        profiles={"local": profile},
+        snapshot_backend=snapshot_backend,
+        artifact_store=integration.artifact_store,
+    )
+    registry = MachineBackendRegistry(opensol_runtime=runtime)
+    keep_awake = KeepAwakeManager(max_keep_awake_seconds=3600)
 
     local_dispatcher = LocalMachineCommandDispatcher(
         registry=registry,
@@ -1121,12 +1171,13 @@ async def test_split_mode_gateway_redis_rpc_worker_full_machine_lifecycle(
             assert r_rd.status_code == 200, r_rd.text
             assert r_rd.json()["content"] == "line2"
 
+            # Daemonless local profile (mode="none") honestly reports files/list unsupported.
             r_ls = await client.post(
                 f"/v3/machines/{machine_id}/files/list",
                 json={"path": "sub"},
             )
-            assert r_ls.status_code == 200, r_ls.text
-            assert any(e["name"] == "hello.txt" for e in r_ls.json()["entries"])
+            assert r_ls.status_code == 400, r_ls.text
+            assert r_ls.json()["code"] == "unsupported"
 
             raw_binary = bytes([0x00, 0xFF, 0x10, 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A])
             r_up = await client.post(
@@ -1162,17 +1213,21 @@ async def test_split_mode_gateway_redis_rpc_worker_full_machine_lifecycle(
                 json={"label": "v1"},
             )
             assert r_snap.status_code == 201, r_snap.text
-            snap_ref: str = r_snap.json()["snapshot_ref"]
-            assert snap_ref.startswith("artifact://")
-            snap_id = snap_ref.removeprefix("artifact://")
+            snap_id: str = r_snap.json()["snapshot_id"]
+            assert snap_id.startswith("snap_")
+            assert r_snap.json()["actual_fidelity"] == "filesystem_only"
 
-            # Restore snapshot into a second Machine and verify workspace contents match!
+            # Restore logical snapshot into a second Machine via unified source and verify!
             r_mc2 = await client.post(
                 f"/v3/resource-groups/{rg_id}/machines",
-                json={"backend_type": "local", "snapshot_ref": snap_ref},
+                json={
+                    "backend_type": "local",
+                    "source": {"kind": "snapshot", "snapshot_id": snap_id},
+                },
             )
             assert r_mc2.status_code == 201, r_mc2.text
             machine_id_2 = r_mc2.json()["machine_id"]
+            assert r_mc2.json()["base_snapshot_id"] == snap_id
             r_rd2 = await client.post(
                 f"/v3/machines/{machine_id_2}/files/read",
                 json={"path": "sub/hello.txt"},
@@ -1184,6 +1239,23 @@ async def test_split_mode_gateway_redis_rpc_worker_full_machine_lifecycle(
                 json={"reason": "restore_verified"},
             )
             assert r_ret2.status_code == 200
+
+            # Also verify POST /v3/machines/{machine_id}/fork live fork!
+            r_fork = await client.post(
+                f"/v3/machines/{machine_id}/fork",
+                json={"fidelity": "filesystem_only"},
+            )
+            assert r_fork.status_code == 201, r_fork.text
+            fork_id = r_fork.json()["machine_id"]
+            assert r_fork.json()["parent_machine_id"] == machine_id
+            assert r_fork.json()["actual_fidelity"] == "filesystem_only"
+            r_rd_fork = await client.post(
+                f"/v3/machines/{fork_id}/files/read",
+                json={"path": "sub/hello.txt"},
+            )
+            assert r_rd_fork.status_code == 200
+            assert r_rd_fork.json()["content"] == "line1\nline2\nline3\n"
+            assert (await client.post(f"/v3/machines/{fork_id}/retire", json={})).status_code == 200
 
             r_del_snap = await client.delete(f"/v3/snapshots/{snap_id}")
             assert r_del_snap.status_code == 200, r_del_snap.text
@@ -1260,12 +1332,24 @@ async def test_worker_mode_zero_listening_tcp_ports_health_file_rpc_and_turn(
         assert datetime.fromisoformat(hb_text).tzinfo is not None
 
         # Exercise REAL Machine RPC against the portless run_worker process!
+        async with pg_database.session() as session:
+            rg_rpc = await repositories.create_resource_group(session, namespace="ns_wk_rpc")
+            await session.commit()
         rpc_client = RedisMachineCommandDispatcher(redis_client)
         created = await rpc_client.create_machine(
-            resource_group_id="rg_wk_rpc",
+            resource_group_id=rg_rpc.resource_group_id,
             namespace="ns_wk_rpc",
             backend_type="local",
         )
+        async with pg_database.session() as session:
+            await repositories.create_machine(
+                session,
+                resource_group_id=rg_rpc.resource_group_id,
+                backend_type="local",
+                machine_ref=created["machine_ref"],
+                machine_id=created["machine_id"],
+            )
+            await session.commit()
         exec_res = await rpc_client.exec_machine(
             machine_id=created["machine_id"],
             machine_ref=created["machine_ref"],

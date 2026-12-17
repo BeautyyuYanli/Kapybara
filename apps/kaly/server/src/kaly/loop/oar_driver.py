@@ -38,21 +38,27 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import ssl
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+import httpx
 import sqlalchemy as sa
+import websockets.exceptions as ws_exceptions
 from sqlmodel import col
 
 from kaly.egress.gate import EgressGate, TurnStreamFilter
 from kaly.egress.router import ActorRef
 from kaly.machine.backend import (
     ControlEndpoint,
+    MachineDaemonError,
     MachineError,
     MachineHandle,
+    MachineLease,
     MachineLostError,
+    MachineUnavailableError,
 )
 from kaly.machine.daemon_client import MachineDaemonClient, OarEvent
 from kaly.machine.registry import MachineBackendRegistry
@@ -73,7 +79,11 @@ from kaly.transport.ext_mcp import ExternalMcpProxyApp
 from kaly.transport.llm_proxy import LlmProxyApp
 from kaly.transport.reverse_h2 import ASGIApp, ReverseH2TunnelClient, TunnelDialConfig
 from kaly.transport.router import TransportRouter
-from kaly.transport.runtime_mcp import RuntimeMcpApp, RuntimeToolExecutor
+from kaly.transport.runtime_mcp import (
+    RuntimeMcpApp,
+    RuntimeToolExecutor,
+    is_tool_error_result,
+)
 
 from ._stream import (
     DeltaCoalescer,
@@ -253,14 +263,19 @@ class _ToolEffectRecordingExecutor:
             )
             raise
 
+        is_err = is_tool_error_result(result)
         await self._finish_effect(
             ctx=ctx,
             meta=meta,
             tool_call_id=tool_call_id,
             tool_name=tool_name,
             turn_id=turn_id,
-            status="completed",
-            summary={"ok": True},
+            status="failed" if is_err else "completed",
+            summary=(
+                {"ok": False, "error": str(result.get("error"))}
+                if is_err and isinstance(result, Mapping)
+                else {"ok": not is_err}
+            ),
         )
         return result
 
@@ -416,6 +431,26 @@ class OarTurnDriver:
         """Worker-scoped shared ``RuntimeMcpApp``."""
         return self._runtime_mcp_app
 
+    def evict_credentials(
+        self,
+        *,
+        profile_id: str | None = None,
+        credential_fingerprint: str | None = None,
+        resource_group_ids: Sequence[str] | None = None,
+        machine_ids: Sequence[str] | None = None,
+        namespace: str | None = None,
+        preserve_gc_profiles: bool = False,
+    ) -> int:
+        """Evict pooled credentials from the underlying ``MachineBackendRegistry``."""
+        return self._registry.evict_credentials(
+            profile_id=profile_id,
+            credential_fingerprint=credential_fingerprint,
+            resource_group_ids=resource_group_ids,
+            machine_ids=machine_ids,
+            namespace=namespace,
+            preserve_gc_profiles=preserve_gc_profiles,
+        )
+
     async def aclose(self) -> None:
         """Close all shared proxy HTTP connection pools once on Worker shutdown."""
         await self._llm_app.aclose()
@@ -454,7 +489,10 @@ class OarTurnDriver:
         turn_id: str,
         egress_gate: EgressGate,
         causation_message_id: str | None,
-    ) -> tuple[ThreadMachine, Machine, MachineHandle, ControlEndpoint] | OarTurnOutcome:
+    ) -> (
+        tuple[ThreadMachine, Machine, MachineHandle, ControlEndpoint, MachineLease | None]
+        | OarTurnOutcome
+    ):
         """Verify an active ``rw`` execution host and acquire its ``ControlEndpoint``."""
         async with self._database.session() as session:
             mounts = await repositories.list_thread_machines(session, thread.thread_id)
@@ -494,9 +532,15 @@ class OarTurnDriver:
 
         handle = machine_handle_from_row(machine)
         backend = self._registry.get(machine.backend_type)
+        lease: MachineLease | None = None
+        acquire_fn = getattr(backend, "acquire", None)
+        handed_off = False
 
         try:
+            if callable(acquire_fn):
+                lease = await acquire_fn(handle, enable_keepalive=True)
             endpoint = await backend.get_control_endpoint(handle)
+            handed_off = True
         except MachineLostError as exc:
             await self._invalidate_lost_machine_checkpoints(
                 thread_id=thread.thread_id,
@@ -540,8 +584,12 @@ class OarTurnDriver:
                 reason=exc.code,
                 host_machine_id=machine.machine_id,
             )
+        finally:
+            if not handed_off and lease is not None:
+                with contextlib.suppress(Exception):
+                    await lease.release()
 
-        return exec_mount, machine, handle, endpoint
+        return exec_mount, machine, handle, endpoint, lease
 
     async def _default_consume_steer(
         self,
@@ -803,6 +851,8 @@ class OarTurnDriver:
         drain_event: asyncio.Event | None = None,
         causation_message_id: str | None = None,
         last_channel_seq: int = 0,
+        last_machine_state_digest: str | None = None,
+        mounted_machines: Sequence[Mapping[str, Any]] | None = None,
         want_compact: bool = False,
         steer_consumer: SteerConsumerFn | None = None,
         renew_admission: RenewAdmissionFn | None = None,
@@ -832,57 +882,86 @@ class OarTurnDriver:
         )
         if isinstance(resolved, OarTurnOutcome):
             return resolved
-        _exec_mount, machine, handle, endpoint = resolved
+        _exec_mount, machine, handle, endpoint, lease = resolved
 
-        harness_cfg = thread.harness_config if isinstance(thread.harness_config, Mapping) else {}
-        oar_runtime = str(
-            harness_cfg.get("oar_runtime")
-            or admission.runtime_config.get("oar_runtime")
-            or "default"
-        )
-        caps_cfg = harness_cfg.get("capabilities")
-        oar_caps: Mapping[str, Any] = caps_cfg if isinstance(caps_cfg, Mapping) else {}
-        supports_mid_turn_steer = bool(oar_caps.get("supports_mid_turn_steer", True))
-        supports_compact = bool(oar_caps.get("supports_compact", True))
-
-        resume_session_id = ""
-        if (
-            rebuilt_context_text is None
-            and checkpoint is not None
-            and checkpoint.locality == "machine_local"
-            and checkpoint.state != "invalidated"
-            and checkpoint.host_machine_id == machine.machine_id
-            and (checkpoint.oar_runtime or "default") == oar_runtime
-            and checkpoint.harness_session_id
-        ):
-            resume_session_id = checkpoint.harness_session_id
-
-        state = _OarRunState(
-            observed_harness_session_id=resume_session_id or None,
-            last_channel_seq=last_channel_seq,
-        )
-
-        # Idle turn with no prompt and no supported compact command: no-op cleanly
-        # without spawning a session, sending an empty prompt, or overwriting checkpoint.
-        if not inbound_prompt.strip() and not (want_compact and supports_compact):
-            return OarTurnOutcome(
-                status="completed",
-                reason="compact_not_supported" if want_compact else "no_prompt",
-                harness_session_id=state.observed_harness_session_id,
-                host_machine_id=machine.machine_id,
-                session_dir=checkpoint.session_dir if checkpoint is not None else None,
-                checkpoint_id=checkpoint.checkpoint_id if checkpoint is not None else None,
-                last_consumed_channel_seq=last_channel_seq,
-            )
-
-        td = self._control_client_factory(endpoint)
+        td: MachineDaemonClient | None = None
         tunnel_id: str | None = None
         h2_client: ReverseH2TunnelClient | None = None
         oar_session_id: str | None = None
         oar_session_dir: str | None = None
         control_task: asyncio.Task[None] | None = None
+        touch_last_used = False
+        state = _OarRunState(last_channel_seq=last_channel_seq)
 
         try:
+            harness_cfg = (
+                thread.harness_config if isinstance(thread.harness_config, Mapping) else {}
+            )
+            oar_runtime = str(
+                harness_cfg.get("oar_runtime")
+                or admission.runtime_config.get("oar_runtime")
+                or "default"
+            )
+            caps_cfg = harness_cfg.get("capabilities")
+            oar_caps: Mapping[str, Any] = caps_cfg if isinstance(caps_cfg, Mapping) else {}
+            supports_mid_turn_steer = bool(oar_caps.get("supports_mid_turn_steer", True))
+            supports_compact = bool(oar_caps.get("supports_compact", True))
+
+            resume_session_id = ""
+            if (
+                rebuilt_context_text is None
+                and checkpoint is not None
+                and checkpoint.locality == "machine_local"
+                and checkpoint.state != "invalidated"
+                and checkpoint.host_machine_id == machine.machine_id
+                and (checkpoint.oar_runtime or "default") == oar_runtime
+                and checkpoint.harness_session_id
+            ):
+                resume_session_id = checkpoint.harness_session_id
+
+            state.observed_harness_session_id = resume_session_id or None
+
+            # Idle turn with no prompt and no supported compact command: no-op cleanly
+            # without spawning a session, sending an empty prompt, or overwriting checkpoint.
+            if not inbound_prompt.strip() and not (want_compact and supports_compact):
+                return OarTurnOutcome(
+                    status="completed",
+                    reason="compact_not_supported" if want_compact else "no_prompt",
+                    harness_session_id=state.observed_harness_session_id,
+                    host_machine_id=machine.machine_id,
+                    session_dir=checkpoint.session_dir if checkpoint is not None else None,
+                    checkpoint_id=checkpoint.checkpoint_id if checkpoint is not None else None,
+                    last_consumed_channel_seq=last_channel_seq,
+                )
+
+            td = self._control_client_factory(endpoint)
+            touch_last_used = True
+
+            # Verify guest daemon advertises OAR enabled before opening tunnel/session.
+            daemon_caps = await td.get_capabilities()
+            if not daemon_caps.oar_enabled:
+                await emit_execution_step_committed(
+                    database=self._database,
+                    egress_gate=egress_gate,
+                    channel_id=thread.channel_id,
+                    thread_id=thread.thread_id,
+                    fencing_token=fencing_token,
+                    turn_id=turn_id,
+                    event_type="turn_failed",
+                    payload={
+                        "reason": "oar_disabled",
+                        "machine_id": machine.machine_id,
+                    },
+                    causation_message_id=causation_message_id,
+                    suppress_errors=True,
+                )
+                return OarTurnOutcome(
+                    status="failed",
+                    reason="oar_disabled",
+                    host_machine_id=machine.machine_id,
+                    last_consumed_channel_seq=state.last_channel_seq,
+                )
+
             tunnel_desc = await td.create_tunnel(
                 thread_id=thread.thread_id,
                 machine_id=machine.machine_id,
@@ -908,11 +987,23 @@ class OarTurnDriver:
                 mcp_servers=parse_external_mcp_servers(admission.runtime_config),
                 capabilities=dict(oar_caps),
             )
+            ws_url = endpoint.tunnel_stream_ws_url(tunnel_id)
+            ssl_context: ssl.SSLContext | None = None
+            if endpoint.tls_ca and ws_url.startswith("wss://"):
+                try:
+                    ssl_context = ssl.create_default_context(cadata=endpoint.tls_ca)
+                except (ssl.SSLError, ValueError, TypeError) as exc:
+                    raise MachineUnavailableError(
+                        f"Invalid TLS CA bundle for OAR tunnel '{tunnel_id}': {exc}",
+                        code="oar_tls_error",
+                        details={"machine_id": machine.machine_id, "tunnel_id": tunnel_id},
+                    ) from exc
             dial_cfg = TunnelDialConfig(
-                ws_url=endpoint.tunnel_stream_ws_url(tunnel_id),
+                ws_url=ws_url,
                 control_token=endpoint.control_token,
                 host_override=endpoint.host_override,
                 extra_headers=endpoint.extra_headers,
+                ssl_context=ssl_context,
             )
             h2_client = self._tunnel_client_factory(dial_cfg, self._transport_router, tunnel_ctx)
             await h2_client.start()
@@ -995,6 +1086,17 @@ class OarTurnDriver:
                             causation_message_id=causation_message_id,
                             suppress_errors=True,
                         )
+                    # Standalone compact sends no prompt: preserve prior digest/mounts.
+                    prev_digest = (
+                        checkpoint.last_machine_state_digest if checkpoint is not None else None
+                    )
+                    prev_mounts = (
+                        checkpoint.snapshot_payload.get("mounted_machines")
+                        if checkpoint is not None
+                        and isinstance(checkpoint.snapshot_payload, Mapping)
+                        and isinstance(checkpoint.snapshot_payload.get("mounted_machines"), list)
+                        else None
+                    )
                     return await self._persist_checkpoint_and_build_outcome(
                         thread=thread,
                         fencing_token=fencing_token,
@@ -1006,6 +1108,8 @@ class OarTurnDriver:
                         egress_gate=egress_gate,
                         drain_event=drain_event,
                         state=state,
+                        last_machine_state_digest=prev_digest,
+                        mounted_machines=prev_mounts,
                     )
                 await emit_execution_step_committed(
                     database=self._database,
@@ -1056,6 +1160,52 @@ class OarTurnDriver:
                 egress_gate=egress_gate,
                 drain_event=drain_event,
                 state=state,
+                last_machine_state_digest=last_machine_state_digest,
+                mounted_machines=mounted_machines,
+            )
+        except (
+            MachineDaemonError,
+            MachineError,
+            httpx.HTTPError,
+            TimeoutError,
+            ws_exceptions.WebSocketException,
+            ssl.SSLError,
+            ConnectionError,
+        ) as exc:
+            if isinstance(exc, (MachineDaemonError, MachineError)):
+                reason = exc.code
+            elif isinstance(exc, ssl.SSLError):
+                reason = "oar_tls_error"
+            elif isinstance(exc, TimeoutError):
+                reason = "oar_transport_timeout"
+            elif isinstance(exc, ws_exceptions.WebSocketException):
+                reason = "oar_tunnel_error"
+            else:
+                reason = "oar_transport_error"
+            await emit_execution_step_committed(
+                database=self._database,
+                egress_gate=egress_gate,
+                channel_id=thread.channel_id,
+                thread_id=thread.thread_id,
+                fencing_token=fencing_token,
+                turn_id=turn_id,
+                event_type="turn_failed",
+                payload={"reason": reason, "message": str(exc)},
+                causation_message_id=causation_message_id,
+                suppress_errors=True,
+            )
+            with contextlib.suppress(ConflictError):
+                await egress_gate.abort_turn(
+                    thread.channel_id, thread.thread_id, turn_id, reason=reason
+                )
+            return OarTurnOutcome(
+                status="failed",
+                reason=reason,
+                harness_session_id=state.observed_harness_session_id,
+                host_machine_id=machine.machine_id,
+                session_dir=oar_session_dir,
+                usage=state.usage_totals,
+                last_consumed_channel_seq=state.last_channel_seq,
             )
         finally:
             if control_task is not None and not control_task.done():
@@ -1068,16 +1218,21 @@ class OarTurnDriver:
             if tunnel_id is not None:
                 self._active_turns.pop(tunnel_id, None)
                 self._runtime_mcp_app.clear_tunnel_sessions(tunnel_id)
-            if oar_session_id is not None:
+            if td is not None and oar_session_id is not None:
                 with contextlib.suppress(Exception):
                     await td.delete_oar_session(oar_session_id, cleanup=False)
-            if tunnel_id is not None:
+            if td is not None and tunnel_id is not None:
                 with contextlib.suppress(Exception):
                     await td.delete_tunnel(tunnel_id)
-            with contextlib.suppress(Exception):
-                await td.aclose()
-            with contextlib.suppress(Exception):
-                await touch_machine_last_used(self._database, machine.machine_id)
+            if td is not None:
+                with contextlib.suppress(Exception):
+                    await td.aclose()
+            if lease is not None:
+                with contextlib.suppress(Exception):
+                    await lease.release()
+            if touch_last_used:
+                with contextlib.suppress(Exception):
+                    await touch_machine_last_used(self._database, machine.machine_id)
 
     async def _await_oar_compact_completion(
         self,
@@ -1340,6 +1495,8 @@ class OarTurnDriver:
         egress_gate: EgressGate,
         drain_event: asyncio.Event | None,
         state: _OarRunState,
+        last_machine_state_digest: str | None = None,
+        mounted_machines: Sequence[Mapping[str, Any]] | None = None,
     ) -> OarTurnOutcome:
         draining = drain_event is not None and drain_event.is_set()
         is_aborted_turn = (
@@ -1372,6 +1529,11 @@ class OarTurnDriver:
         chk_state: Literal["complete", "interrupted"] = (
             "interrupted" if is_interrupted else "complete"
         )
+        metadata_payload = (
+            {"mounted_machines": [dict(m) for m in mounted_machines]}
+            if mounted_machines is not None
+            else None
+        )
         checkpoint_id: str | None = None
         with contextlib.suppress(FencingError):
             async with self._database.session() as session:
@@ -1384,10 +1546,12 @@ class OarTurnDriver:
                     state=chk_state,
                     config_hash=admission.config_hash,
                     last_consumed_channel_seq=state.last_channel_seq,
+                    snapshot_payload=metadata_payload,
                     oar_runtime=oar_runtime,
                     harness_session_id=state.observed_harness_session_id,
                     host_machine_id=machine_id,
                     session_dir=oar_session_dir,
+                    last_machine_state_digest=last_machine_state_digest,
                 )
                 await session.commit()
                 checkpoint_id = saved_chk.checkpoint_id

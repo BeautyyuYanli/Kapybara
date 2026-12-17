@@ -30,7 +30,6 @@ const (
 	defaultSSEKeepalive    = 15 * time.Second
 	maxControlCommandBytes = 4 * 1024 * 1024 // 4 MiB
 	sessionIDBytes         = 16              // 128-bit -> 32 lowercase hex chars
-	controlTokenEnvVar     = "KALY_MACHINE_CONTROL_TOKEN"
 )
 
 var threadIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -52,11 +51,9 @@ type Config struct {
 	ProxyURL func() string
 	// TunnelManager resolves active tunnels and their 0600 token_file paths.
 	TunnelManager *tunnel.Manager
-	// EnableLandlock enables Linux Landlock scoping when the kernel supports it.
-	EnableLandlock bool
-	// ForbiddenEnvVars lists additional environment variable keys (beyond
-	// KALY_MACHINE_CONTROL_TOKEN) that callers may never pass and that
-	// are stripped from OAR child processes (e.g. host daemon control token vars).
+	// ForbiddenEnvVars lists environment variable keys that callers may never
+	// pass and that are stripped from OAR child processes (e.g. host daemon
+	// control token vars automatically populated by ParseConfig).
 	ForbiddenEnvVars []string
 	// KillGrace bounds the SIGTERM -> SIGKILL escalation delay. Defaults to 3s.
 	KillGrace time.Duration
@@ -82,14 +79,13 @@ type CreateSessionRequest struct {
 
 // CreateSessionResponse is returned by POST /v1/oar/sessions.
 type CreateSessionResponse struct {
-	SessionID  string         `json:"session_id"`
-	ThreadID   string         `json:"thread_id"`
-	TunnelID   string         `json:"tunnel_id"`
-	SessionDir string         `json:"session_dir"`
-	PID        int            `json:"pid"`
-	PGID       int            `json:"pgid"`
-	Status     string         `json:"status"`
-	Landlock   LandlockStatus `json:"landlock"`
+	SessionID  string `json:"session_id"`
+	ThreadID   string `json:"thread_id"`
+	TunnelID   string `json:"tunnel_id"`
+	SessionDir string `json:"session_dir"`
+	PID        int    `json:"pid"`
+	PGID       int    `json:"pgid"`
+	Status     string `json:"status"`
 }
 
 // AcceptResponse is returned by prompt, steer, and compact control endpoints.
@@ -118,9 +114,21 @@ type Manager struct {
 	log          *log.Logger
 	forbiddenEnv map[string]struct{}
 
-	mu       sync.RWMutex
-	sessions map[string]*Session
-	closed   bool
+	// resetMu serializes Reset(purgeSessionDirs) exclusively against concurrent
+	// CreateSession calls (RLock) and concurrent/retried Reset calls (Lock) so
+	// fresh session_dirs are never wiped mid-create and retried Reset calls wait
+	// for in-flight runner teardowns to finish before returning.
+	resetMu sync.RWMutex
+
+	mu              sync.RWMutex
+	sessions        map[string]*Session
+	inFlightDirs    map[string]int
+	inFlightCreated map[string]bool
+	closed          bool
+
+	// Test-only hooks for deterministic concurrency testing inside package oar.
+	onAfterSessionDirCreate func(sessionDir string)
+	onBeforeDeleteAbort     func(sessionID, sessionDir string)
 }
 
 // NewManager validates cfg (including verifying SessionsRoot lies strictly
@@ -153,9 +161,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		logger = log.Default()
 	}
 
-	forbiddenEnv := map[string]struct{}{
-		controlTokenEnvVar: {},
-	}
+	forbiddenEnv := make(map[string]struct{}, len(cfg.ForbiddenEnvVars))
 	for _, k := range cfg.ForbiddenEnvVars {
 		if trimmed := strings.TrimSpace(k); trimmed != "" {
 			forbiddenEnv[trimmed] = struct{}{}
@@ -163,11 +169,13 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 
 	return &Manager{
-		cfg:          cfg,
-		sessionsRoot: sessionsRoot,
-		log:          logger,
-		forbiddenEnv: forbiddenEnv,
-		sessions:     make(map[string]*Session),
+		cfg:             cfg,
+		sessionsRoot:    sessionsRoot,
+		log:             logger,
+		forbiddenEnv:    forbiddenEnv,
+		sessions:        make(map[string]*Session),
+		inFlightDirs:    make(map[string]int),
+		inFlightCreated: make(map[string]bool),
 	}, nil
 }
 
@@ -203,19 +211,14 @@ func ValidateThreadID(threadID string) error {
 
 // CreateSession validates req, prepares the 0700 per-thread session_dir outside
 // $HOME, resolves the active tunnel, spawns the configured OAR runner in its
-// own process group (with Landlock scoping when enabled/supported), and registers
-// the Session. Validation and lookup failures return *httpx.Error.
+// own Unix process group (Setpgid), and registers the Session. Validation and
+// lookup failures return *httpx.Error.
 func (m *Manager) CreateSession(req CreateSessionRequest) (*Session, error) {
 	if err := ValidateThreadID(req.ThreadID); err != nil {
 		return nil, httpx.NewError(http.StatusBadRequest, "invalid_thread_id", err.Error())
 	}
 	if strings.TrimSpace(req.TunnelID) == "" {
 		return nil, httpx.NewError(http.StatusBadRequest, "invalid_tunnel_id", "tunnel_id is required")
-	}
-
-	tun, ok := m.cfg.TunnelManager.LookupByID(req.TunnelID)
-	if !ok {
-		return nil, httpx.NewError(http.StatusNotFound, "tunnel_not_found", fmt.Sprintf("tunnel %q not found", req.TunnelID))
 	}
 
 	if err := validateCallerEnv(req.Env, m.forbiddenEnv); err != nil {
@@ -246,14 +249,19 @@ func (m *Manager) CreateSession(req CreateSessionRequest) (*Session, error) {
 		return nil, httpx.NewError(http.StatusForbidden, "invalid_session_dir", err.Error())
 	}
 
-	if err := os.MkdirAll(m.sessionsRoot, 0o700); err != nil {
-		return nil, httpx.NewError(http.StatusInternalServerError, "session_dir_error", fmt.Sprintf("create sessions root: %v", err))
+	m.resetMu.RLock()
+	defer m.resetMu.RUnlock()
+
+	m.mu.RLock()
+	closedEarly := m.closed
+	m.mu.RUnlock()
+	if closedEarly {
+		return nil, httpx.NewError(http.StatusServiceUnavailable, "manager_closed", "oar manager is shutting down")
 	}
-	if err := os.MkdirAll(sessionDir, 0o700); err != nil {
-		return nil, httpx.NewError(http.StatusInternalServerError, "session_dir_error", fmt.Sprintf("create session_dir: %v", err))
-	}
-	if err := os.Chmod(sessionDir, 0o700); err != nil {
-		return nil, httpx.NewError(http.StatusInternalServerError, "session_dir_error", fmt.Sprintf("chmod session_dir: %v", err))
+
+	tun, ok := m.cfg.TunnelManager.LookupByID(req.TunnelID)
+	if !ok {
+		return nil, httpx.NewError(http.StatusNotFound, "tunnel_not_found", fmt.Sprintf("tunnel %q not found", req.TunnelID))
 	}
 
 	sessionID, err := httpx.RandomHex(sessionIDBytes)
@@ -317,6 +325,93 @@ func (m *Manager) CreateSession(req CreateSessionRequest) (*Session, error) {
 		_ = stderrR.Close()
 	}
 
+	// Reject closed managers and reserve sessionDir in inFlightDirs BEFORE creating any
+	// directory on disk so concurrent CreateSession / DeleteSession(cleanup=true) calls
+	// sharing the same thread_id never remove sessionDir out from under an in-flight spawn.
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		closeChildFDs()
+		closeParentFDs()
+		return nil, httpx.NewError(http.StatusServiceUnavailable, "manager_closed", "oar manager is shutting down")
+	}
+	m.inFlightDirs[sessionDir]++
+	m.mu.Unlock()
+
+	inFlightReleased := false
+	releaseInFlightLocked := func() {
+		if inFlightReleased {
+			return
+		}
+		inFlightReleased = true
+		if n := m.inFlightDirs[sessionDir] - 1; n <= 0 {
+			delete(m.inFlightDirs, sessionDir)
+			delete(m.inFlightCreated, sessionDir)
+		} else {
+			m.inFlightDirs[sessionDir] = n
+		}
+	}
+	defer func() {
+		m.mu.Lock()
+		releaseInFlightLocked()
+		m.mu.Unlock()
+	}()
+
+	// Defer sessionDir creation until after RandomHex/LookPath/Pipe succeed so pre-spawn
+	// errors never leak empty 0700 directories. Use atomic os.Mkdir so exactly the creator
+	// in a concurrent batch marks inFlightCreated[sessionDir] = true without TOCTOU races.
+	cleanupCreatedDir := func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		wasCreated := m.inFlightCreated[sessionDir]
+		releaseInFlightLocked()
+		if m.inFlightDirs[sessionDir] > 0 {
+			if wasCreated {
+				m.inFlightCreated[sessionDir] = true
+			}
+			return
+		}
+		if !wasCreated {
+			return
+		}
+		for _, existing := range m.sessions {
+			if existing.sessionDir == sessionDir {
+				return
+			}
+		}
+		// Non-recursive os.Remove guarantees we never wipe a concurrent session's files.
+		_ = os.Remove(sessionDir)
+	}
+	if err := os.MkdirAll(m.sessionsRoot, 0o700); err != nil {
+		closeChildFDs()
+		closeParentFDs()
+		return nil, httpx.NewError(http.StatusInternalServerError, "session_dir_error", fmt.Sprintf("create sessions root: %v", err))
+	}
+	if mkErr := os.Mkdir(sessionDir, 0o700); mkErr == nil {
+		m.mu.Lock()
+		m.inFlightCreated[sessionDir] = true
+		m.mu.Unlock()
+	} else if errors.Is(mkErr, os.ErrExist) {
+		if fi, statErr := os.Stat(sessionDir); statErr != nil || !fi.IsDir() {
+			closeChildFDs()
+			closeParentFDs()
+			return nil, httpx.NewError(http.StatusInternalServerError, "session_dir_error", fmt.Sprintf("session_dir %q exists and is not a directory", sessionDir))
+		}
+	} else {
+		closeChildFDs()
+		closeParentFDs()
+		return nil, httpx.NewError(http.StatusInternalServerError, "session_dir_error", fmt.Sprintf("create session_dir: %v", mkErr))
+	}
+	if err := os.Chmod(sessionDir, 0o700); err != nil {
+		closeChildFDs()
+		closeParentFDs()
+		cleanupCreatedDir()
+		return nil, httpx.NewError(http.StatusInternalServerError, "session_dir_error", fmt.Sprintf("chmod session_dir: %v", err))
+	}
+	if hook := m.onAfterSessionDirCreate; hook != nil {
+		hook(sessionDir)
+	}
+
 	cmd := exec.Command(runnerPath, m.cfg.RunnerArgs...)
 	cmd.Dir = absCwd
 	cmd.Env = env
@@ -326,26 +421,23 @@ func (m *Manager) CreateSession(req CreateSessionRequest) (*Session, error) {
 	// Isolate every OAR runner in its own process group (pgid == pid).
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	spec := landlockSpec{
-		rwDirs:  []string{absCwd, sessionDir},
-		roFiles: []string{tun.TokenFilePath()},
-	}
-
 	m.mu.RLock()
 	isClosed := m.closed
 	m.mu.RUnlock()
 	if isClosed {
 		closeChildFDs()
 		closeParentFDs()
+		cleanupCreatedDir()
 		return nil, httpx.NewError(http.StatusServiceUnavailable, "manager_closed", "oar manager is shutting down")
 	}
 
-	llStatus, err := startCmdWithLandlock(cmd, spec, m.cfg.EnableLandlock)
+	err = cmd.Start()
 	// Always close the child ends in the parent immediately after Start so EOF
 	// and EPIPE propagate cleanly as soon as the runner exits.
 	closeChildFDs()
 	if err != nil {
 		closeParentFDs()
+		cleanupCreatedDir()
 		return nil, httpx.NewError(http.StatusInternalServerError, "runner_spawn_failed", fmt.Sprintf("start runner: %v", err))
 	}
 
@@ -358,7 +450,6 @@ func (m *Manager) CreateSession(req CreateSessionRequest) (*Session, error) {
 		stdinW,
 		stdoutR,
 		stderrR,
-		llStatus,
 		m.cfg.EventBufferSize,
 		m.cfg.MaxLineBytes,
 		m.log,
@@ -368,9 +459,12 @@ func (m *Manager) CreateSession(req CreateSessionRequest) (*Session, error) {
 	if m.closed {
 		m.mu.Unlock()
 		sess.Abort(m.cfg.KillGrace)
+		cleanupCreatedDir()
 		return nil, httpx.NewError(http.StatusServiceUnavailable, "manager_closed", "oar manager is shutting down")
 	}
 	m.sessions[sessionID] = sess
+	delete(m.inFlightCreated, sessionDir)
+	releaseInFlightLocked()
 	m.mu.Unlock()
 
 	return sess, nil
@@ -390,10 +484,17 @@ func (m *Manager) GetSession(sessionID string) (*Session, bool) {
 // (preserving sibling threads). Unknown or already-deleted session IDs return
 // nil cleanly.
 func (m *Manager) DeleteSession(sessionID string, cleanup bool) error {
+	m.resetMu.RLock()
+	defer m.resetMu.RUnlock()
+
 	m.mu.Lock()
 	s, ok := m.sessions[sessionID]
 	if ok {
 		delete(m.sessions, sessionID)
+		// Keep sessionDir pinned in inFlightDirs across Abort() so a concurrent
+		// DeleteSession(sibling, cleanup=true) never removes sessionDir while this
+		// runner process group is still draining.
+		m.inFlightDirs[s.sessionDir]++
 	}
 	m.mu.Unlock()
 
@@ -401,22 +502,117 @@ func (m *Manager) DeleteSession(sessionID string, cleanup bool) error {
 		return nil
 	}
 
+	if hook := m.onBeforeDeleteAbort; hook != nil {
+		hook(sessionID, s.sessionDir)
+	}
 	s.Abort(m.cfg.KillGrace)
 
-	if cleanup {
-		// Guard removal so sibling threads and parent directories can never be touched.
-		if isWithinPath(s.sessionDir, m.sessionsRoot) && s.sessionDir != m.sessionsRoot {
-			if err := os.RemoveAll(s.sessionDir); err != nil {
-				return fmt.Errorf("remove session_dir %q: %w", s.sessionDir, err)
+	var rmErr error
+	m.mu.Lock()
+	if n := m.inFlightDirs[s.sessionDir] - 1; n <= 0 {
+		delete(m.inFlightDirs, s.sessionDir)
+		delete(m.inFlightCreated, s.sessionDir)
+	} else {
+		m.inFlightDirs[s.sessionDir] = n
+	}
+	if cleanup && isWithinPath(s.sessionDir, m.sessionsRoot) && s.sessionDir != m.sessionsRoot {
+		inUse := m.inFlightDirs[s.sessionDir] > 0
+		if !inUse {
+			for _, existing := range m.sessions {
+				if existing.sessionDir == s.sessionDir {
+					inUse = true
+					break
+				}
+			}
+		}
+		if !inUse {
+			rmErr = os.RemoveAll(s.sessionDir)
+		}
+	}
+	m.mu.Unlock()
+	if rmErr != nil {
+		return fmt.Errorf("remove session_dir %q: %w", s.sessionDir, rmErr)
+	}
+	return nil
+}
+
+// ActiveCount returns the number of currently running (non-closed) OAR sessions.
+func (m *Manager) ActiveCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	count := 0
+	for _, s := range m.sessions {
+		if !s.IsClosed() {
+			count++
+		}
+	}
+	return count
+}
+
+func abortSessions(sessions []*Session, killGrace time.Duration) {
+	var wg sync.WaitGroup
+	for _, s := range sessions {
+		wg.Add(1)
+		go func(sess *Session) {
+			defer wg.Done()
+			sess.Abort(killGrace)
+		}(s)
+	}
+	wg.Wait()
+}
+
+// Reset terminates all registered OAR runner process groups (SIGTERM -> SIGKILL),
+// clears the in-memory session registry, and—when purgeSessionDirs is true—
+// removes all child entries beneath SessionsRoot while keeping the Manager open
+// for fresh sessions (used when taking over a memory_and_fs forked sandbox).
+// Returns the count of previously active (non-closed) sessions terminated.
+func (m *Manager) Reset(purgeSessionDirs bool) (int, error) {
+	m.resetMu.Lock()
+	defer m.resetMu.Unlock()
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return 0, errors.New("oar: manager is closed")
+	}
+	sessions := make([]*Session, 0, len(m.sessions))
+	activeTerminated := 0
+	for _, s := range m.sessions {
+		if !s.IsClosed() {
+			activeTerminated++
+		}
+		sessions = append(sessions, s)
+	}
+	clear(m.sessions)
+	m.mu.Unlock()
+
+	abortSessions(sessions, m.cfg.KillGrace)
+
+	var errs []error
+	if purgeSessionDirs {
+		entries, err := os.ReadDir(m.sessionsRoot)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("oar: read sessions root %q: %w", m.sessionsRoot, err))
+		} else {
+			for _, entry := range entries {
+				target := filepath.Join(m.sessionsRoot, entry.Name())
+				if isWithinPath(target, m.sessionsRoot) && target != m.sessionsRoot {
+					if err := os.RemoveAll(target); err != nil {
+						errs = append(errs, fmt.Errorf("oar: purge session dir %q: %w", target, err))
+					}
+				}
 			}
 		}
 	}
-	return nil
+	return activeTerminated, errors.Join(errs...)
 }
 
 // Close terminates all active OAR runner process groups and unblocks any open
 // SSE event streams.
 func (m *Manager) Close() error {
+	m.resetMu.Lock()
+	defer m.resetMu.Unlock()
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -430,15 +626,7 @@ func (m *Manager) Close() error {
 	clear(m.sessions)
 	m.mu.Unlock()
 
-	var wg sync.WaitGroup
-	for _, s := range sessions {
-		wg.Add(1)
-		go func(sess *Session) {
-			defer wg.Done()
-			sess.Abort(m.cfg.KillGrace)
-		}(s)
-	}
-	wg.Wait()
+	abortSessions(sessions, m.cfg.KillGrace)
 	return nil
 }
 
@@ -642,7 +830,7 @@ func validateCallerEnv(env map[string]string, forbidden map[string]struct{}) err
 		if strings.ContainsRune(v, '\x00') {
 			return fmt.Errorf("env variable %q contains NUL byte", k)
 		}
-		if _, blocked := forbidden[k]; blocked || k == controlTokenEnvVar {
+		if _, blocked := forbidden[k]; blocked {
 			return fmt.Errorf("env variable %s is forbidden", k)
 		}
 	}
@@ -675,7 +863,7 @@ func buildRunnerEnv(in runnerEnvInput) []string {
 	// Merge caller-supplied env before authoritative Kaly wiring vars so
 	// callers cannot override tunnel token paths, session_dir, or proxy URLs.
 	for k, v := range in.callerEnv {
-		if _, blocked := in.forbiddenEnv[k]; blocked || k == controlTokenEnvVar {
+		if _, blocked := in.forbiddenEnv[k]; blocked {
 			continue
 		}
 		merged[k] = v
@@ -699,8 +887,7 @@ func buildRunnerEnv(in runnerEnvInput) []string {
 	merged["ANTHROPIC_BASE_URL"] = in.proxyURL + "/llm/anthropic"
 	merged["GEMINI_BASE_URL"] = in.proxyURL + "/llm/gemini"
 
-	// Defense-in-depth: never leak control-plane Bearer tokens to child runners.
-	delete(merged, controlTokenEnvVar)
+	// Defense-in-depth: never leak forbidden variables (such as control tokens) to child runners.
 	for k := range in.forbiddenEnv {
 		delete(merged, k)
 	}

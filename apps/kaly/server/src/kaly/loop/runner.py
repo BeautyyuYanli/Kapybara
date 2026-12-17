@@ -60,6 +60,7 @@ from kaly.egress.router import (
     publish_notifications_best_effort,
     serialize_thread_event,
 )
+from kaly.machine.registry import MachineBackendRegistry
 from kaly.spi.plumbing import (
     AdmissionGuard,
     sanitize_history_for_provider_switch,
@@ -84,6 +85,7 @@ from kaly.storage.models import (
     ControlSignal,
     HarnessType,
     InboxDelivery,
+    Machine,
     Thread,
     ThreadCheckpoint,
     ThreadEvent,
@@ -97,6 +99,7 @@ from kaly.storage.redis import (
     thread_events_key,
 )
 from kaly.transport.context import ToolPolicyDecision, TunnelContext
+from kaly.transport.runtime_mcp import resolve_effective_tool_policy
 
 from ._stream import (
     DeltaCoalescer,
@@ -109,10 +112,12 @@ from .checkpoint import (
     CompactionResult,
     ContinuableSnapshot,
     TieredCompaction,
+    build_machine_state_entries,
     close_unresolved_tool_effects_interrupted,
     compact_json,
-    detect_machine_change_notices,
+    compute_machine_state_digest,
     format_inbound_channel_message,
+    format_machine_state_update,
     format_recovery_notice,
     get_thread_channel_role,
     is_message_visible_to_thread,
@@ -121,7 +126,6 @@ from .checkpoint import (
     make_text_message,
     make_tool_call_part,
     make_tool_return_part,
-    mounts_to_snapshot,
     normalize_message_alternation,
     normalize_provider_family,
     rebuild_context_from_channel,
@@ -230,6 +234,7 @@ class _ToolBatchOutcome:
     yield_turn_triggered: bool
     degraded_to_force: str | None
     cancelled_cooperatively: bool
+    revoked_outcome: TurnOutcome | None = None
 
 
 def _resolve_harness_type(
@@ -548,6 +553,7 @@ class ThreadLoopRunner:
         telemetry: TelemetrySink | None = None,
         actor_callbacks: ActorCallbackSink | None = None,
         oar_driver: OarTurnDriver | None = None,
+        machine_registry: MachineBackendRegistry | None = None,
         compaction: TieredCompaction | None = None,
         default_request_limit: int = 20,
         default_turn_timeout_seconds: float = 300.0,
@@ -567,6 +573,7 @@ class ThreadLoopRunner:
         self._telemetry = telemetry
         self._actor_callbacks = actor_callbacks
         self._oar_driver = oar_driver
+        self._machine_registry = machine_registry
         self._compaction = compaction if compaction is not None else TieredCompaction()
         self._default_request_limit = max(1, default_request_limit)
         self._default_turn_timeout_seconds = max(0.1, default_turn_timeout_seconds)
@@ -629,9 +636,16 @@ class ThreadLoopRunner:
                 recent_events=recent_events,
             )
 
-            pre_cancel_mode, pre_cancel_reason, want_compact, want_rebuild, rebuild_reason = (
-                self._parse_pre_signals(pre_signals)
-            )
+            (
+                pre_cancel_mode,
+                pre_cancel_reason,
+                want_compact,
+                want_rebuild,
+                rebuild_reason,
+                want_revocation_check,
+            ) = self._parse_pre_signals(pre_signals)
+            if want_revocation_check:
+                await self._evict_thread_machine_credentials(thread)
             if pre_cancel_mode is not None:
                 return await self._handle_pre_turn_cancel(
                     thread=thread,
@@ -663,7 +677,6 @@ class ThreadLoopRunner:
             effective_tool_policies = build_effective_tool_policies(
                 runtime_config,
                 harness_type=harness_type,
-                mounted_machine_count=len(mounts),
                 artifact_store_enabled=self._tool_executor.artifact_store_enabled,
             )
             await self._record_config_change_if_needed(
@@ -796,7 +809,28 @@ class ThreadLoopRunner:
                 },
             )
 
+            # Compute canonical machine-state digest and optional <machine_state_update> delta
+            # without ever mutating system prompt prefix or tools JSON Schema (Overlay §6.2).
+            prev_machine_digest = (
+                latest_checkpoint.last_machine_state_digest
+                if latest_checkpoint is not None
+                else None
+            ) or snapshot.last_machine_state_digest
+            prev_machine_entries = list(snapshot.mounted_machines)
+            current_machine_entries, current_machine_digest, machine_state_block = (
+                await self._compute_machine_state_delta(
+                    mounts=mounts,
+                    previous_entries=prev_machine_entries,
+                    previous_digest=prev_machine_digest,
+                )
+            )
+            if not standalone_oar_compact:
+                snapshot.mounted_machines = current_machine_entries
+                snapshot.last_machine_state_digest = current_machine_digest
+
             inbound_blocks: list[str] = list(pre_inbound_notices)
+            if machine_state_block and not standalone_oar_compact:
+                inbound_blocks.append(machine_state_block)
             action_blocks, consumed_msg_ids, causation_message_id = (
                 await self._process_action_and_message_deliveries(
                     consumed_deliveries,
@@ -853,6 +887,14 @@ class ThreadLoopRunner:
                     drain_event=drain_event,
                     causation_message_id=causation_message_id,
                     highest_consumed_seq=highest_consumed_seq,
+                    last_machine_state_digest=(
+                        prev_machine_digest if standalone_oar_compact else current_machine_digest
+                    ),
+                    mounted_machines=(
+                        prev_machine_entries
+                        if standalone_oar_compact
+                        else current_machine_entries
+                    ),
                     has_deferred_deliveries=has_deferred_deliveries,
                 )
 
@@ -923,12 +965,13 @@ class ThreadLoopRunner:
     @staticmethod
     def _parse_pre_signals(
         pre_signals: Sequence[ControlSignal],
-    ) -> tuple[str | None, str | None, bool, bool, str | None]:
+    ) -> tuple[str | None, str | None, bool, bool, str | None, bool]:
         pre_cancel_mode: str | None = None
         pre_cancel_reason: str | None = None
         want_compact = False
         want_rebuild = False
         rebuild_reason: str | None = None
+        want_revocation_check = False
         for sig in pre_signals:
             payload = sig.payload_json or {}
             if sig.kind == "cancel":
@@ -945,7 +988,16 @@ class ThreadLoopRunner:
                 rebuild_reason = (
                     str(payload.get("reason")) if payload.get("reason") else "explicit_rebuild"
                 )
-        return pre_cancel_mode, pre_cancel_reason, want_compact, want_rebuild, rebuild_reason
+            elif sig.kind == "revocation_check":
+                want_revocation_check = True
+        return (
+            pre_cancel_mode,
+            pre_cancel_reason,
+            want_compact,
+            want_rebuild,
+            rebuild_reason,
+            want_revocation_check,
+        )
 
     async def _admit_turn(
         self,
@@ -977,6 +1029,7 @@ class ThreadLoopRunner:
         if admission_outcome.status == "denied":
             self._admission_failures.pop(thread.thread_id, None)
             self._admission_guard.clear_credentials(thread.thread_id)
+            await self._evict_thread_machine_credentials(thread)
             return await self._handle_admission_denied(
                 thread=thread,
                 fencing_token=fencing_token,
@@ -1043,6 +1096,67 @@ class ThreadLoopRunner:
         await self._egress_gate.publish(step)
         thread.last_config_hash = config_hash
 
+    async def _compute_machine_state_delta(
+        self,
+        *,
+        mounts: Sequence[ThreadMachine],
+        previous_entries: Sequence[Mapping[str, Any]],
+        previous_digest: str | None,
+    ) -> tuple[list[dict[str, Any]], str, str | None]:
+        """Compute mounted-machine state entries, digest, and optional Prompt delta block."""
+        mounted_ids = [m.machine_id for m in mounts]
+        prev_ids = [
+            str(e.get("machine_id") or "")
+            for e in previous_entries
+            if e.get("machine_id") and str(e.get("machine_id")) not in mounted_ids
+        ]
+        all_lookup_ids = list(dict.fromkeys([*mounted_ids, *prev_ids]))
+        machines_by_id: dict[str, Machine] = {}
+        if all_lookup_ids:
+            async with self._database.session() as session:
+                rows = (
+                    (
+                        await session.execute(
+                            select(Machine).where(col(Machine.machine_id).in_(all_lookup_ids))
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                machines_by_id = {m.machine_id: m for m in rows}
+
+        current_entries = build_machine_state_entries(mounts, machines_by_id)
+        current_digest = compute_machine_state_digest(current_entries)
+
+        should_inject = (
+            previous_digest is None and (len(current_entries) > 0 or len(previous_entries) > 0)
+        ) or (previous_digest is not None and current_digest != previous_digest)
+        if not should_inject:
+            return current_entries, current_digest, None
+
+        removed_statuses: dict[str, str] = {}
+        for mid in prev_ids:
+            row = machines_by_id.get(mid)
+            if row is None:
+                removed_statuses[mid] = "removed"
+            elif row.status == "active":
+                removed_statuses[mid] = "unmounted"
+            else:
+                removed_statuses[mid] = row.status
+
+        reason = (
+            "initial_mounts"
+            if previous_digest is None and not previous_entries
+            else "mount_changed"
+        )
+        block = format_machine_state_update(
+            previous_entries,
+            current_entries,
+            removed_statuses=removed_statuses,
+            reason=reason,
+        )
+        return current_entries, current_digest, block
+
     @staticmethod
     async def _save_control_plane_checkpoint(
         session: Any,
@@ -1065,6 +1179,7 @@ class ThreadLoopRunner:
             config_hash=config_hash,
             last_consumed_channel_seq=last_consumed_channel_seq,
             snapshot_payload=snapshot.to_dict(),
+            last_machine_state_digest=snapshot.last_machine_state_digest,
             now=now,
         )
 
@@ -1149,10 +1264,26 @@ class ThreadLoopRunner:
             )
 
         if latest_checkpoint is None or latest_checkpoint.locality == "machine_local":
+            prior_mounts: list[dict[str, Any]] = []
+            if (
+                latest_checkpoint is not None
+                and isinstance(latest_checkpoint.snapshot_payload, Mapping)
+                and isinstance(latest_checkpoint.snapshot_payload.get("mounted_machines"), list)
+            ):
+                prior_mounts = [
+                    dict(m)
+                    for m in latest_checkpoint.snapshot_payload["mounted_machines"]
+                    if isinstance(m, Mapping)
+                ]
             snapshot = ContinuableSnapshot(
                 provider_family=target_provider_family,
                 messages=[],
-                mounted_machines=mounts_to_snapshot(mounts),
+                mounted_machines=prior_mounts,
+                last_machine_state_digest=(
+                    latest_checkpoint.last_machine_state_digest
+                    if latest_checkpoint is not None
+                    else None
+                ),
             )
             if was_interrupted:
                 eff_reason = inferred_reason or "worker_crash"
@@ -1204,13 +1335,6 @@ class ThreadLoopRunner:
                     interrupted_at=inferred_at,
                 )
                 await session.commit()
-        else:
-            machine_notices = detect_machine_change_notices(snapshot.mounted_machines, mounts)
-            if machine_notices:
-                for notice in machine_notices:
-                    snapshot.messages.append(make_text_message("user", notice))
-                snapshot.messages = normalize_message_alternation(snapshot.messages)
-                snapshot.mounted_machines = mounts_to_snapshot(mounts)
 
         # Cross-provider history sanitization (LD-9).
         if (
@@ -1277,6 +1401,32 @@ class ThreadLoopRunner:
         await self._egress_gate.publish(step)
         return compacted
 
+    async def _evict_thread_machine_credentials(self, thread: Thread) -> None:
+        """Evict pooled credentials for ``thread``'s RG and mounted machines (incl. cross-RG)."""
+        mounted_ids: tuple[str, ...] = ()
+        try:
+            async with self._database.session() as session:
+                mounts = await repositories.list_thread_machines(session, thread.thread_id)
+                mounted_ids = tuple(m.machine_id for m in mounts)
+        except Exception:
+            logger.debug(
+                "Failed to load mounted machine_ids for scoped credential eviction on thread %s",
+                thread.thread_id,
+                exc_info=True,
+            )
+        if self._machine_registry is not None:
+            self._machine_registry.evict_credentials(
+                resource_group_ids=(thread.resource_group_id,),
+                machine_ids=mounted_ids or None,
+                preserve_gc_profiles=True,
+            )
+        elif self._oar_driver is not None:
+            self._oar_driver.evict_credentials(
+                resource_group_ids=(thread.resource_group_id,),
+                machine_ids=mounted_ids or None,
+                preserve_gc_profiles=True,
+            )
+
     async def _execute_oar_harness(
         self,
         *,
@@ -1299,6 +1449,8 @@ class ThreadLoopRunner:
         drain_event: asyncio.Event | None,
         causation_message_id: str | None,
         highest_consumed_seq: int,
+        last_machine_state_digest: str | None = None,
+        mounted_machines: Sequence[Mapping[str, Any]] | None = None,
         has_deferred_deliveries: bool,
     ) -> TurnOutcome:
         if self._oar_driver is None:
@@ -1325,6 +1477,7 @@ class ThreadLoopRunner:
             return blocks, seq_box[0]
 
         async def _renew_admission() -> bool:
+            await self._evict_thread_machine_credentials(thread)
             renew = await self._admission_guard.check(
                 AdmissionRequest(
                     resource_group_id=thread.resource_group_id,
@@ -1355,6 +1508,8 @@ class ThreadLoopRunner:
             drain_event=drain_event,
             causation_message_id=causation_message_id,
             last_channel_seq=highest_consumed_seq,
+            last_machine_state_digest=last_machine_state_digest,
+            mounted_machines=mounted_machines,
             want_compact=want_compact,
             steer_consumer=_steer_consumer,
             renew_admission=_renew_admission,
@@ -1374,6 +1529,80 @@ class ThreadLoopRunner:
     # ------------------------------------------------------------------
     # Built-in Streaming Multi-Step Loop
     # ------------------------------------------------------------------
+
+    async def _check_revocation_signal(
+        self,
+        *,
+        thread: Thread,
+        fencing_token: int,
+        turn_id: str,
+        config_hash: str,
+        control: _TurnControlState,
+        snapshot: ContinuableSnapshot | None = None,
+        highest_consumed_seq: int = 0,
+        partial_tool_return_parts: Sequence[dict[str, Any]] | None = None,
+        remaining_tool_calls: Sequence[Mapping[str, Any]] | None = None,
+        steps_executed: int = 0,
+        usage: Mapping[str, int] | None = None,
+    ) -> TurnOutcome | None:
+        """Process a pending revocation signal: evict pooled credentials and renew admission."""
+        if not control.revocation_event.is_set():
+            return None
+        control.revocation_event.clear()
+        await self._evict_thread_machine_credentials(thread)
+        renew = await self._admission_guard.check(
+            AdmissionRequest(
+                resource_group_id=thread.resource_group_id,
+                thread_id=thread.thread_id,
+                namespace=thread.namespace,
+                profile_id=thread.profile_id,
+                last_config_hash=config_hash,
+                purpose="renew",
+                inline_runtime_config=thread.inline_runtime_config,
+            )
+        )
+        if renew.status != "denied":
+            return None
+        self._admission_guard.clear_credentials(thread.thread_id)
+        if snapshot is not None:
+            combined_parts: list[dict[str, Any]] = list(partial_tool_return_parts or ())
+            for rem_tc in remaining_tool_calls or ():
+                combined_parts.append(
+                    make_tool_return_part(
+                        tool_call_id=str(rem_tc["id"]),
+                        tool_name=str(rem_tc.get("name") or ""),
+                        content={"status": "revoked_before_execution"},
+                    )
+                )
+            if combined_parts:
+                snapshot.messages.append({"role": "user", "parts": combined_parts})
+                async with self._database.session() as session:
+                    await self._save_control_plane_checkpoint(
+                        session,
+                        thread_id=thread.thread_id,
+                        fencing_token=fencing_token,
+                        state="complete",
+                        config_hash=config_hash,
+                        last_consumed_channel_seq=highest_consumed_seq,
+                        snapshot=snapshot,
+                    )
+                    await session.commit()
+        with contextlib.suppress(ConflictError):
+            await self._egress_gate.abort_turn(
+                thread.channel_id,
+                thread.thread_id,
+                turn_id,
+                reason="revoked",
+            )
+        return await self._handle_admission_denied(
+            thread=thread,
+            fencing_token=fencing_token,
+            turn_id=turn_id,
+            status_code=renew.status_code,
+            reason=renew.reason or "revoked",
+            steps_executed=steps_executed,
+            usage=usage,
+        )
 
     async def _check_active_abort(
         self,
@@ -1501,34 +1730,17 @@ class ThreadLoopRunner:
             # 1. Step-boundary DB fallback control poll + revocation/compact/abort/steer checks.
             await self._poll_db_controls(thread.thread_id, fencing_token, control)
 
-            if control.revocation_event.is_set():
-                control.revocation_event.clear()
-                renew = await self._admission_guard.check(
-                    AdmissionRequest(
-                        resource_group_id=thread.resource_group_id,
-                        thread_id=thread.thread_id,
-                        namespace=thread.namespace,
-                        profile_id=thread.profile_id,
-                        last_config_hash=config_hash,
-                        purpose="renew",
-                        inline_runtime_config=thread.inline_runtime_config,
-                    )
-                )
-                if renew.status == "denied":
-                    with contextlib.suppress(ConflictError):
-                        await self._egress_gate.abort_turn(
-                            thread.channel_id,
-                            thread.thread_id,
-                            turn_id,
-                            reason="revoked",
-                        )
-                    return await self._handle_admission_denied(
-                        thread=thread,
-                        fencing_token=fencing_token,
-                        turn_id=turn_id,
-                        status_code=renew.status_code,
-                        reason=renew.reason or "revoked",
-                    )
+            revoked_outcome = await self._check_revocation_signal(
+                thread=thread,
+                fencing_token=fencing_token,
+                turn_id=turn_id,
+                config_hash=config_hash,
+                control=control,
+                steps_executed=steps_executed,
+                usage=total_usage,
+            )
+            if revoked_outcome is not None:
+                return revoked_outcome
 
             abort_outcome = await self._check_active_abort(
                 thread=thread,
@@ -1719,7 +1931,11 @@ class ThreadLoopRunner:
                     causation_message_id=causation_message_id,
                     control=control,
                     drain_event=drain_event,
+                    steps_executed=steps_executed,
+                    usage=total_usage,
                 )
+                if batch_outcome.revoked_outcome is not None:
+                    return batch_outcome.revoked_outcome
                 if batch_outcome.degraded_to_force is not None:
                     if batch_outcome.tool_return_parts:
                         snapshot.messages.append(
@@ -1909,6 +2125,8 @@ class ThreadLoopRunner:
         causation_message_id: str | None,
         control: _TurnControlState,
         drain_event: asyncio.Event | None,
+        steps_executed: int = 0,
+        usage: Mapping[str, int] | None = None,
     ) -> _ToolBatchOutcome:
         # Save snapshot containing assistant tool-calls BEFORE dispatching side effects
         # so a crash or force-cancel during tool execution has the exact unpaired tool-call.
@@ -1930,8 +2148,29 @@ class ThreadLoopRunner:
         degraded_to_force: str | None = None
         cancelled_cooperatively = False
 
-        for tc in tool_calls:
+        for idx, tc in enumerate(tool_calls):
             await self._poll_db_controls(thread.thread_id, fencing_token, control)
+            revoked_outcome = await self._check_revocation_signal(
+                thread=thread,
+                fencing_token=fencing_token,
+                turn_id=turn_id,
+                config_hash=config_hash,
+                control=control,
+                snapshot=snapshot,
+                highest_consumed_seq=highest_consumed_seq,
+                partial_tool_return_parts=tool_return_parts,
+                remaining_tool_calls=tool_calls[idx:],
+                steps_executed=steps_executed,
+                usage=usage,
+            )
+            if revoked_outcome is not None:
+                return _ToolBatchOutcome(
+                    tool_return_parts=tool_return_parts,
+                    yield_turn_triggered=yield_turn_triggered,
+                    degraded_to_force=degraded_to_force,
+                    cancelled_cooperatively=cancelled_cooperatively,
+                    revoked_outcome=revoked_outcome,
+                )
             if drain_event is not None and drain_event.is_set():
                 degraded_to_force = "worker_draining"
                 break
@@ -1952,7 +2191,7 @@ class ThreadLoopRunner:
             tc_id = str(tc["id"])
             tc_name = str(tc.get("name") or "")
             tc_args: dict[str, Any] = dict(tc.get("_parsed_args") or {})
-            policy = effective_tool_policies.get(tc_name, "deny")
+            policy = resolve_effective_tool_policy(effective_tool_policies, tc_name, tc_args)
 
             if policy == "deny":
                 tool_return_parts.append(
@@ -3117,6 +3356,8 @@ class ThreadLoopRunner:
         turn_id: str,
         status_code: int | None,
         reason: str,
+        steps_executed: int = 0,
+        usage: Mapping[str, int] | None = None,
     ) -> TurnOutcome:
         notifications: list[PostCommitNotification] = []
         async with self._database.session() as session:
@@ -3166,6 +3407,8 @@ class ThreadLoopRunner:
             turn_id=turn_id,
             status="admission_denied",
             reason=reason,
+            steps_executed=steps_executed,
+            usage=dict(usage) if usage is not None else {},
         )
 
     async def _finish_cooperative_cancel(

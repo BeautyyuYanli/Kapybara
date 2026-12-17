@@ -134,7 +134,7 @@ class KapyProvider(SQLModel, table=True):
 
 
 class KapyMachineProfile(SQLModel, table=True):
-    """OpenSOL machine backend profile template owned by Kapy."""
+    """Three-part orthogonal OpenSOL machine backend profile template owned by Kapy."""
 
     __tablename__ = "kapy_machine_profiles"
 
@@ -146,13 +146,29 @@ class KapyMachineProfile(SQLModel, table=True):
         sa_column=Column(String(255), nullable=False, unique=True, index=True),
     )
     backend: str = Field(sa_column=Column(String(64), nullable=False))
-    config_json: dict[str, Any] = Field(
+    ownership_mode: str = Field(
+        default="managed",
+        sa_column=Column(String(32), nullable=False, server_default=text("'managed'")),
+    )
+    opensol_config_json: dict[str, Any] = Field(
         default_factory=dict,
         sa_column=Column(JSON, nullable=False, server_default=text("'{}'")),
     )
-    default_spec_json: dict[str, Any] = Field(
+    default_sandbox_spec_json: dict[str, Any] = Field(
         default_factory=dict,
         sa_column=Column(JSON, nullable=False, server_default=text("'{}'")),
+    )
+    opensol_connection_config_json: dict[str, Any] | None = Field(
+        default=None,
+        sa_column=Column(JSON, nullable=True),
+    )
+    opensol_process_manager_config_json: dict[str, Any] | None = Field(
+        default=None,
+        sa_column=Column(JSON, nullable=True),
+    )
+    daemon_dial_json: dict[str, Any] = Field(
+        default_factory=lambda: {"mode": "none"},
+        sa_column=Column(JSON, nullable=False, server_default=text("""'{"mode":"none"}'""")),
     )
     idle_stop_ttl_seconds: int = Field(
         default=900,
@@ -161,10 +177,6 @@ class KapyMachineProfile(SQLModel, table=True):
     max_keep_awake_seconds: int = Field(
         default=3600,
         sa_column=Column(Integer, nullable=False, server_default=text("3600")),
-    )
-    transport_dial_mode: str = Field(
-        default="none",
-        sa_column=Column(String(64), nullable=False, server_default=text("'none'")),
     )
     updated_at: datetime = Field(
         default_factory=utc_now,

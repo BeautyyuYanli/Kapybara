@@ -23,6 +23,7 @@ Implements Design 02 §2 & §5 and Proposal §3.1:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import re
@@ -35,7 +36,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
-from kaly.machine.backend import MachineHandle
+from kaly.machine.backend import MachineCapabilities, MachineHandle, MachineOwnershipMode
+from kaly.machine.registry import extract_static_machine_capabilities
 from kaly.storage import repositories
 from kaly.storage.errors import NotFoundError
 from kaly.storage.models import (
@@ -243,20 +245,6 @@ def normalize_message_alternation(messages: Sequence[Mapping[str, Any]]) -> list
     return normalized
 
 
-def mounts_to_snapshot(mounts: Sequence[ThreadMachine]) -> list[dict[str, str]]:
-    """Convert active ``ThreadMachine`` ORM rows into deterministic snapshot entries."""
-    entries = [
-        {
-            "machine_id": m.machine_id,
-            "alias": m.alias,
-            "permissions": m.permissions,
-        }
-        for m in mounts
-    ]
-    entries.sort(key=lambda item: (item["alias"], item["machine_id"]))
-    return entries
-
-
 # ---------------------------------------------------------------------------
 # Control-Plane ContinuableSnapshot
 # ---------------------------------------------------------------------------
@@ -288,7 +276,7 @@ class _SnapshotMessageModel(BaseModel):
 
 
 class _SnapshotMountModel(BaseModel):
-    model_config = ConfigDict(strict=True)
+    model_config = ConfigDict(extra="allow", strict=True)
 
     machine_id: str
     alias: str
@@ -296,12 +284,13 @@ class _SnapshotMountModel(BaseModel):
 
 
 class _ContinuableSnapshotModel(BaseModel):
-    model_config = ConfigDict(strict=True)
+    model_config = ConfigDict(extra="ignore", strict=True)
 
     version: int
     provider_family: str | None = None
     messages: list[_SnapshotMessageModel]
     mounted_machines: list[_SnapshotMountModel] = Field(default_factory=list)
+    last_machine_state_digest: str | None = None
     interrupted_reason: str | None = None
     interrupted_at: str | None = None
 
@@ -319,7 +308,8 @@ class ContinuableSnapshot:
     version: int = SNAPSHOT_VERSION
     provider_family: str | None = None
     messages: list[dict[str, Any]] = field(default_factory=list)
-    mounted_machines: list[dict[str, str]] = field(default_factory=list)
+    mounted_machines: list[dict[str, Any]] = field(default_factory=list)
+    last_machine_state_digest: str | None = None
     interrupted_reason: str | None = None
     interrupted_at: str | None = None
 
@@ -329,7 +319,8 @@ class ContinuableSnapshot:
             "version": self.version,
             "provider_family": self.provider_family,
             "messages": copy.deepcopy(self.messages),
-            "mounted_machines": [dict(m) for m in self.mounted_machines],
+            "mounted_machines": [copy.deepcopy(dict(m)) for m in self.mounted_machines],
+            "last_machine_state_digest": self.last_machine_state_digest,
             "interrupted_reason": self.interrupted_reason,
             "interrupted_at": self.interrupted_at,
         }
@@ -362,18 +353,16 @@ class ContinuableSnapshot:
             }
             for msg in parsed.messages
         ]
-        validated_mounts: list[dict[str, str]] = []
-        for mount in parsed.mounted_machines:
-            item: dict[str, str] = {"machine_id": mount.machine_id, "alias": mount.alias}
-            if mount.permissions is not None:
-                item["permissions"] = mount.permissions
-            validated_mounts.append(item)
+        validated_mounts: list[dict[str, Any]] = [
+            copy.deepcopy(mount.model_dump(exclude_none=True)) for mount in parsed.mounted_machines
+        ]
 
         return cls(
             version=SNAPSHOT_VERSION,
             provider_family=normalize_provider_family(parsed.provider_family),
             messages=validated_messages,
             mounted_machines=validated_mounts,
+            last_machine_state_digest=parsed.last_machine_state_digest,
             interrupted_reason=parsed.interrupted_reason,
             interrupted_at=parsed.interrupted_at,
         )
@@ -522,49 +511,6 @@ def is_provider_valid(messages: Sequence[Mapping[str, Any]]) -> bool:
     return not pending_call_ids
 
 
-def detect_machine_change_notices(
-    previous_mounts: Sequence[Mapping[str, str]],
-    current_mounts: Sequence[ThreadMachine | Mapping[str, str]],
-) -> list[str]:
-    """Detect detached, retired, or replaced mounted Machines across turns (Design 02 §2.2)."""
-    if not previous_mounts:
-        return []
-    curr_by_alias: dict[str, str] = {}
-    curr_ids: set[str] = set()
-    for m in current_mounts:
-        if isinstance(m, ThreadMachine):
-            curr_by_alias[m.alias] = m.machine_id
-            curr_ids.add(m.machine_id)
-        else:
-            alias = m.get("alias") or ""
-            mid = m.get("machine_id") or ""
-            if alias and mid:
-                curr_by_alias[alias] = mid
-                curr_ids.add(mid)
-
-    notices: list[str] = []
-    for prev in previous_mounts:
-        prev_alias = prev.get("alias") or ""
-        prev_mid = prev.get("machine_id") or ""
-        if not prev_alias or not prev_mid:
-            continue
-        if prev_alias not in curr_by_alias:
-            if prev_mid not in curr_ids:
-                notices.append(
-                    f'[system:machine_detached]\nMachine "{prev_alias}" '
-                    f"(machine_id={prev_mid}) was detached or retired; "
-                    "verify current environment before continuing."
-                )
-        elif curr_by_alias[prev_alias] != prev_mid:
-            new_mid = curr_by_alias[prev_alias]
-            notices.append(
-                f'[system:machine_detached]\nMachine "{prev_alias}" was replaced '
-                f"(previous machine_id={prev_mid}, current machine_id={new_mid}); "
-                "verify current environment before continuing."
-            )
-    return notices
-
-
 async def repair_interrupted_history(
     session: AsyncSession | None,
     *,
@@ -572,12 +518,17 @@ async def repair_interrupted_history(
     expected_token: int,
     snapshot: ContinuableSnapshot,
     unresolved_effects: Sequence[ToolEffect],
-    current_mounts: Sequence[ThreadMachine],
+    current_mounts: Sequence[ThreadMachine] = (),
     interrupted_reason: str | None = None,
     interrupted_at: str | None = None,
     now: datetime | None = None,
 ) -> tuple[ContinuableSnapshot, list[str]]:
-    """Repair unpaired tool calls, inject recovery/machine notices, and mark effects interrupted.
+    """Repair unpaired tool calls, inject recovery notice, and mark effects interrupted.
+
+    Preserves ``snapshot.mounted_machines`` and ``snapshot.last_machine_state_digest`` so
+    the unified ``<machine_state_update>`` Prompt delta projector computes the complete
+    delta (including ``Removed since last turn:``) on the resumed turn without duplicate
+    legacy mount notices.
 
     Returns ``(repaired_snapshot, injected_notices)`` guaranteed to satisfy
     ``is_provider_valid(repaired_snapshot.messages)``.
@@ -648,6 +599,7 @@ async def repair_interrupted_history(
             unresolved_summary.append((call_id, eff.tool_name))
             seen_ids.add(call_id)
 
+    del current_mounts
     injected_notices: list[str] = []
     recovery_notice = format_recovery_notice(
         interrupted_at=effective_at,
@@ -655,9 +607,6 @@ async def repair_interrupted_history(
         unresolved_calls=unresolved_summary,
     )
     injected_notices.append(recovery_notice)
-
-    machine_notices = detect_machine_change_notices(snapshot.mounted_machines, current_mounts)
-    injected_notices.extend(machine_notices)
 
     for notice in injected_notices:
         repaired_messages.append(make_text_message("user", notice))
@@ -678,7 +627,8 @@ async def repair_interrupted_history(
         version=SNAPSHOT_VERSION,
         provider_family=snapshot.provider_family,
         messages=repaired_messages,
-        mounted_machines=mounts_to_snapshot(current_mounts),
+        mounted_machines=list(snapshot.mounted_machines),
+        last_machine_state_digest=snapshot.last_machine_state_digest,
         interrupted_reason=None,
         interrupted_at=None,
     )
@@ -855,7 +805,6 @@ async def rebuild_context_from_channel(
     thread_role = await get_thread_channel_role(
         session, channel_id=thread.channel_id, thread_id=thread_id
     )
-    mounts = await repositories.list_thread_machines(session, thread_id)
 
     # Step 1: Visibility-scoped fetch capped strictly before any excluded pending deliveries.
     all_messages = await _fetch_all_channel_messages(session, thread.channel_id)
@@ -935,7 +884,8 @@ async def rebuild_context_from_channel(
         version=SNAPSHOT_VERSION,
         provider_family=normalize_provider_family(provider_family),
         messages=projected,
-        mounted_machines=mounts_to_snapshot(mounts),
+        mounted_machines=[],
+        last_machine_state_digest=None,
         interrupted_reason=None,
         interrupted_at=None,
     )
@@ -1384,13 +1334,149 @@ def format_inbound_channel_message(
 
 def machine_handle_from_row(machine: Machine) -> MachineHandle:
     """Construct a ``MachineHandle`` from a persisted ``Machine`` ORM row."""
+    ownership: MachineOwnershipMode = (
+        "attached" if machine.ownership_mode == "attached" else "managed"
+    )
     return MachineHandle.from_machine_ref(
         machine.machine_ref,
         machine_id=machine.machine_id,
         backend_type=machine.backend_type,
         namespace=machine.namespace,
         resource_group_id=machine.resource_group_id,
+        ownership_mode=ownership,
     )
+
+
+# ---------------------------------------------------------------------------
+# Machine State Digest & <machine_state_update> Prompt Delta Projector (Overlay §6.2)
+# ---------------------------------------------------------------------------
+
+
+def _compact_capabilities_for_digest(caps: MachineCapabilities) -> dict[str, Any]:
+    """Canonical capability subset driving ``last_machine_state_digest`` and prompt lines."""
+    return {
+        "ownership_mode": caps.ownership_mode,
+        "sleep_behavior": caps.sleep_behavior,
+        "supports_keep_awake": caps.supports_keep_awake,
+        "max_keep_awake_seconds": caps.max_keep_awake_seconds,
+        "fork_fidelity": caps.fork_fidelity,
+        "snapshot_fidelity": caps.snapshot_fidelity,
+        "exec_stdin": caps.exec.supports_stdin,
+        "files_enabled": caps.files.enabled,
+        "files_mode": caps.files.mode,
+        "files_supports_list": caps.files.supports_list,
+        "processes_enabled": bool(caps.processes.get("enabled", False)),
+    }
+
+
+def build_machine_state_entries(
+    mounts: Sequence[ThreadMachine],
+    machines_by_id: Mapping[str, Machine],
+) -> list[dict[str, Any]]:
+    """Build deterministic mounted-machine state entries for digesting and prompt injection."""
+    entries: list[dict[str, Any]] = []
+    for mount in mounts:
+        machine = machines_by_id.get(mount.machine_id)
+        if machine is not None:
+            caps_raw = extract_static_machine_capabilities(machine)
+            caps = MachineCapabilities.from_dict(caps_raw)
+            ownership = machine.ownership_mode
+            status = machine.status
+        else:
+            caps = MachineCapabilities()
+            ownership = "managed"
+            status = "unknown"
+        entries.append(
+            {
+                "machine_id": mount.machine_id,
+                "alias": mount.alias,
+                "is_default": mount.is_default,
+                "is_execution_host": mount.is_execution_host,
+                "permissions": mount.permissions,
+                "ownership_mode": ownership,
+                "status": status,
+                "capabilities": _compact_capabilities_for_digest(caps),
+            }
+        )
+    entries.sort(key=lambda item: (str(item["alias"]), str(item["machine_id"])))
+    return entries
+
+
+def compute_machine_state_digest(entries: Sequence[Mapping[str, Any]]) -> str:
+    """Compute canonical ``sha256:`` digest over mounted Machine states & capabilities."""
+    canonical = compact_json(list(entries))
+    return f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
+
+
+def format_machine_state_update(
+    previous_entries: Sequence[Mapping[str, Any]],
+    current_entries: Sequence[Mapping[str, Any]],
+    *,
+    removed_statuses: Mapping[str, str] | None = None,
+    reason: str = "mount_changed",
+) -> str:
+    """Render concise ``<machine_state_update>`` XML Prompt delta block (Overlay §6.2)."""
+    lines: list[str] = [f'<machine_state_update reason="{reason}">']
+    if current_entries:
+        lines.append("Current mounted machines:")
+        for entry in current_entries:
+            alias = str(entry.get("alias") or "")
+            perms = str(entry.get("permissions") or "rw")
+            ownership = str(entry.get("ownership_mode") or "managed")
+            raw_caps = entry.get("capabilities")
+            caps: Mapping[str, Any] = raw_caps if isinstance(raw_caps, Mapping) else {}
+            tags: list[str] = []
+            if entry.get("is_default"):
+                tags.append("default")
+            if entry.get("is_execution_host"):
+                tags.append("exec_host")
+            tags.append(perms)
+            tags.append(ownership)
+            tag_str = ", ".join(tags)
+
+            sleep_b = str(caps.get("sleep_behavior") or "never")
+            if caps.get("supports_keep_awake"):
+                ka_str = f"keep_awake(max={int(caps.get('max_keep_awake_seconds', 3600))}s)"
+            else:
+                ka_str = "keep_awake=unsupported"
+            fork_f = str(caps.get("fork_fidelity") or "none")
+            snap_f = str(caps.get("snapshot_fidelity") or "none")
+            exec_stdin = "true" if caps.get("exec_stdin") else "false"
+            if caps.get("files_enabled"):
+                eff_files_mode = "ro" if perms == "ro" else str(caps.get("files_mode") or "rw")
+                list_suffix = "" if caps.get("files_supports_list") else ",no_list"
+                files_str = f"files={eff_files_mode}{list_suffix}"
+            else:
+                files_str = "files=disabled"
+            procs_str = (
+                "processes=enabled" if caps.get("processes_enabled") else "processes=disabled"
+            )
+
+            lines.append(
+                f'- alias="{alias}" ({tag_str}): sleep={sleep_b}, {ka_str}, '
+                f"fork={fork_f}, snapshot={snap_f}, exec(stdin={exec_stdin}), "
+                f"{files_str}, {procs_str}"
+            )
+    else:
+        lines.append("Current mounted machines: none")
+
+    curr_ids = {str(e.get("machine_id") or "") for e in current_entries}
+    removed_lines: list[str] = []
+    status_lookup = removed_statuses or {}
+    for prev in previous_entries:
+        prev_mid = str(prev.get("machine_id") or "")
+        prev_alias = str(prev.get("alias") or "")
+        if not prev_mid:
+            continue
+        if prev_mid not in curr_ids:
+            st = status_lookup.get(prev_mid, "detached")
+            removed_lines.append(f'- alias="{prev_alias}" ({st})')
+    if removed_lines:
+        lines.append("Removed since last turn:")
+        lines.extend(removed_lines)
+
+    lines.append("</machine_state_update>")
+    return "\n".join(lines)
 
 
 async def list_pending_inbox_deliveries(
@@ -1435,13 +1521,15 @@ __all__ = [
     "ContinuableSnapshot",
     "SummarizerFn",
     "TieredCompaction",
+    "build_machine_state_entries",
     "clear_tool_results",
     "close_unresolved_tool_effects_interrupted",
     "compact_json",
-    "detect_machine_change_notices",
+    "compute_machine_state_digest",
     "estimate_messages_chars",
     "extract_plain_text",
     "format_inbound_channel_message",
+    "format_machine_state_update",
     "format_recovery_notice",
     "get_thread_channel_role",
     "is_message_visible_to_thread",
@@ -1453,7 +1541,6 @@ __all__ = [
     "make_text_message",
     "make_tool_call_part",
     "make_tool_return_part",
-    "mounts_to_snapshot",
     "normalize_egress_tool_pairs",
     "normalize_message_alternation",
     "normalize_provider_family",

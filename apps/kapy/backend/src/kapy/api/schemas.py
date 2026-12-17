@@ -7,7 +7,8 @@ PATCH semantics across all ``*Update`` models:
 - Omitted fields are excluded by ``model_dump(exclude_unset=True)`` and leave
   stored database values unchanged.
 - Explicit ``null`` is permitted only on nullable fields (``base_url``,
-  ``api_key_ref``, ``machine_profile_id``) to clear them; explicit ``null`` on
+  ``api_key_ref``, ``machine_profile_id``, ``opensol_connection_config_json``,
+  ``opensol_process_manager_config_json``) to clear them; explicit ``null`` on
   required fields fails schema validation with HTTP ``422``.
 """
 
@@ -18,19 +19,34 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-MachineBackend = Literal["local", "docker", "e2b", "openshell", "agent-sandbox", "ssh"]
-TransportDialMode = Literal[
-    "none",
-    "local_uds",
-    "docker_net",
-    "e2b_port",
-    "openshell_expose",
-    "k8s_service",
-    "ssh_forward",
-]
+OwnershipMode = Literal["managed", "attached"]
+DaemonDialMode = Literal["none", "local_uds", "direct_http", "opensol_expose", "ssh_forward"]
 AgentHarness = Literal["pydantic_ai", "oar"]
 AgentStatus = Literal["active", "archived"]
 AdmissionPurpose = Literal["wake", "approved_action", "renew"]
+
+
+class DaemonDialConfigSchema(BaseModel):
+    """Orthogonal Tier-2 guest daemon dialing configuration (zero Landlock fields)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: DaemonDialMode = "none"
+    port: int | None = Field(default=None, ge=0, le=65535)
+    control_token: str | None = None
+    endpoint_template: str | None = None
+    ssh_host: str | None = None
+    ssh_user: str | None = None
+    ssh_port: int | None = Field(default=None, ge=1, le=65535)
+    daemon_binary: str | None = None
+    daemon_args: list[str] = Field(default_factory=list)
+    oar_sessions_root: str | None = None
+    oar_runner_cmd: str | None = None
+    enable_files: bool = True
+    files_mode: Literal["rw", "ro"] = "rw"
+    enable_oar: bool = True
+    tls_ca: str | None = None
+    extra_headers: dict[str, str] = Field(default_factory=dict)
 
 
 def _assert_non_null_fields(model: BaseModel, non_nullable: tuple[str, ...]) -> None:
@@ -98,31 +114,43 @@ class ProviderResponse(BaseModel):
 
 
 class MachineProfileCreate(BaseModel):
-    """Payload to create an OpenSOL machine profile template."""
+    """Payload to create a three-part orthogonal OpenSOL machine profile template."""
+
+    model_config = ConfigDict(extra="forbid")
 
     id: str | None = Field(default=None, min_length=1, max_length=128)
     name: str = Field(min_length=1, max_length=255)
-    backend: MachineBackend
-    config_json: dict[str, Any] = Field(default_factory=dict)
-    default_spec_json: dict[str, Any] = Field(default_factory=dict)
+    backend: str = Field(min_length=1, max_length=64)
+    ownership_mode: OwnershipMode = "managed"
+    opensol_config_json: dict[str, Any] = Field(default_factory=dict)
+    default_sandbox_spec_json: dict[str, Any] = Field(default_factory=dict)
+    opensol_connection_config_json: dict[str, Any] | None = None
+    opensol_process_manager_config_json: dict[str, Any] | None = None
+    daemon_dial_json: DaemonDialConfigSchema = Field(default_factory=DaemonDialConfigSchema)
     idle_stop_ttl_seconds: int = Field(default=900, ge=0)
     max_keep_awake_seconds: int = Field(default=3600, ge=0)
-    transport_dial_mode: TransportDialMode = "none"
 
 
 class MachineProfileUpdate(BaseModel):
-    """Partial update payload for an OpenSOL machine profile template.
+    """Partial update payload for a three-part orthogonal OpenSOL machine profile template.
 
-    All fields are non-nullable; omit fields to leave them unchanged.
+    Passing ``null`` is permitted on nullable composition overrides
+    (``opensol_connection_config_json``, ``opensol_process_manager_config_json``);
+    omit fields to leave them unchanged.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     name: str | None = Field(default=None, min_length=1, max_length=255)
-    backend: MachineBackend | None = None
-    config_json: dict[str, Any] | None = None
-    default_spec_json: dict[str, Any] | None = None
+    backend: str | None = Field(default=None, min_length=1, max_length=64)
+    ownership_mode: OwnershipMode | None = None
+    opensol_config_json: dict[str, Any] | None = None
+    default_sandbox_spec_json: dict[str, Any] | None = None
+    opensol_connection_config_json: dict[str, Any] | None = None
+    opensol_process_manager_config_json: dict[str, Any] | None = None
+    daemon_dial_json: DaemonDialConfigSchema | None = None
     idle_stop_ttl_seconds: int | None = Field(default=None, ge=0)
     max_keep_awake_seconds: int | None = Field(default=None, ge=0)
-    transport_dial_mode: TransportDialMode | None = None
 
     @model_validator(mode="after")
     def _validate_non_null(self) -> MachineProfileUpdate:
@@ -131,29 +159,33 @@ class MachineProfileUpdate(BaseModel):
             (
                 "name",
                 "backend",
-                "config_json",
-                "default_spec_json",
+                "ownership_mode",
+                "opensol_config_json",
+                "default_sandbox_spec_json",
+                "daemon_dial_json",
                 "idle_stop_ttl_seconds",
                 "max_keep_awake_seconds",
-                "transport_dial_mode",
             ),
         )
         return self
 
 
 class MachineProfileResponse(BaseModel):
-    """Serialized OpenSOL machine profile template."""
+    """Serialized three-part orthogonal OpenSOL machine profile template."""
 
     model_config = ConfigDict(from_attributes=True)
 
     id: str
     name: str
     backend: str
-    config_json: dict[str, Any]
-    default_spec_json: dict[str, Any]
+    ownership_mode: str
+    opensol_config_json: dict[str, Any]
+    default_sandbox_spec_json: dict[str, Any]
+    opensol_connection_config_json: dict[str, Any] | None
+    opensol_process_manager_config_json: dict[str, Any] | None
+    daemon_dial_json: dict[str, Any]
     idle_stop_ttl_seconds: int
     max_keep_awake_seconds: int
-    transport_dial_mode: str
     updated_at: datetime
 
 
@@ -292,16 +324,17 @@ class WakeAdmissionResponse(BaseModel):
       ``agent_id``, ``agent_name``, ``model``, ``harness``, ``system_prompt``,
       ``tool_policies``, ``mcp_servers``, ``provider`` (``id``, ``name``,
       ``kind``, ``base_url`` — strictly excluding ``api_key`` and
-      ``extra_headers``), and ``machine_profile`` (optional dict with ``id``,
-      ``name``, ``backend``, ``config``, ``default_spec``,
-      ``idle_stop_ttl_seconds``, ``max_keep_awake_seconds``,
-      ``transport_dial_mode``).
+      ``extra_headers``), and ``machine_profile`` (optional three-part orthogonal
+      dict with ``id``, ``profile_id``, ``name``, ``backend``, ``ownership_mode``,
+      ``opensol_config``, ``default_sandbox_spec``, ``opensol_connection_config``,
+      ``opensol_process_manager_config``, ``daemon_dial``,
+      ``idle_stop_ttl_seconds``, ``max_keep_awake_seconds``).
     - ``ephemeral_credentials`` holds Worker-memory-only credentials:
       ``provider_kind``, resolved ``api_key`` (or ``None``), ``base_url``, and
       ``extra_headers``.
-    - ``snapshot_ref`` is extracted from
-      ``machine_profile.default_spec_json["snapshot_ref"]`` when it is a string,
-      else ``None``.
+    - ``snapshot_ref`` is reserved for SPI compatibility (``None`` unless an
+      unmigrated legacy profile stored a ``snapshot_ref`` key, which is stripped
+      from ``default_sandbox_spec`` before reaching OpenSOL).
     """
 
     config_hash: str

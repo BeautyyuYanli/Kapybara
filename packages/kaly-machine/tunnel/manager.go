@@ -108,6 +108,14 @@ type Manager struct {
 	byID        map[string]*Tunnel
 	byTokenHash map[[32]byte]*Tunnel
 	closed      bool
+
+	// fsMu serializes per-tunnel token file creation (RLock) against Reset's
+	// orphaned token directory sweep (Lock) so concurrent Create+Reset is race-free.
+	fsMu sync.RWMutex
+
+	// Test-only hook invoked right before wg.Done() inside serveStream for deterministic
+	// dual Close() m.wg.Wait() verification inside package tunnel tests.
+	onBeforeStreamDone func()
 }
 
 // NewManager validates cfg, normalizes cfg.RuntimeDir to an absolute path,
@@ -174,9 +182,18 @@ func (m *Manager) Create(_ CreateRequest) (*Tunnel, error) {
 	}
 	tokenHash := sha256.Sum256([]byte(token))
 
+	m.fsMu.RLock()
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		m.fsMu.RUnlock()
+		return nil, ErrTunnelClosed
+	}
+	m.mu.RUnlock()
 	tunnelDir := filepath.Join(m.cfg.RuntimeDir, "tunnels", id)
 	tokenFile, err := writeTokenFileAtomic(tunnelDir, token)
 	if err != nil {
+		m.fsMu.RUnlock()
 		return nil, err
 	}
 	// Drop local plaintext reference immediately; only tokenHash is retained.
@@ -197,11 +214,13 @@ func (m *Manager) Create(_ CreateRequest) (*Tunnel, error) {
 	if m.closed {
 		m.mu.Unlock()
 		_ = os.RemoveAll(tunnelDir)
+		m.fsMu.RUnlock()
 		return nil, ErrTunnelClosed
 	}
 	m.byID[id] = t
 	m.byTokenHash[tokenHash] = t
 	m.mu.Unlock()
+	m.fsMu.RUnlock()
 
 	return t, nil
 }
@@ -233,6 +252,9 @@ func (m *Manager) LookupByTokenHash(hash [32]byte) (*Tunnel, bool) {
 // any active WebSocket/H2 connection, invalidating byTokenHash, and removing
 // its 0600 token directory from disk. Sibling tunnels are untouched.
 func (m *Manager) Delete(tunnelID string) error {
+	m.fsMu.RLock()
+	defer m.fsMu.RUnlock()
+
 	m.mu.Lock()
 	t, ok := m.byID[tunnelID]
 	if ok {
@@ -254,6 +276,11 @@ func (m *Manager) Delete(tunnelID string) error {
 // expireGrace destroys t only if it is still registered, disconnected, and at
 // expectedGen (preventing a stale grace timer from removing a reconnected gen).
 func (m *Manager) expireGrace(t *Tunnel, expectedGen uint64) {
+	// Acquire fsMu.RLock before m.mu.Lock (preserving lock order fsMu -> Manager.mu -> Tunnel.mu)
+	// so Close() cannot return before t.tunnelDir/token is removed from disk.
+	m.fsMu.RLock()
+	defer m.fsMu.RUnlock()
+
 	m.mu.Lock()
 	cur, ok := m.byID[t.id]
 	if !ok || cur != t {
@@ -280,13 +307,73 @@ func (m *Manager) expireGrace(t *Tunnel, expectedGen uint64) {
 	}
 }
 
+// ActiveCount returns the number of currently registered open tunnels.
+func (m *Manager) ActiveCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	count := 0
+	for _, t := range m.byID {
+		if !t.IsClosed() {
+			count++
+		}
+	}
+	return count
+}
+
+// Reset revokes all active tunnels, cancels cloned WS/H2 streams and reconnect
+// grace timers, clears byID and byTokenHash, and removes all 0600 token
+// directories under <RuntimeDir>/tunnels/* while keeping the Manager open for
+// subsequent tunnels (used after a memory_and_fs sandbox fork).
+func (m *Manager) Reset() (int, error) {
+	m.fsMu.Lock()
+	defer m.fsMu.Unlock()
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return 0, ErrTunnelClosed
+	}
+	tunnels := make([]*Tunnel, 0, len(m.byID))
+	for _, t := range m.byID {
+		tunnels = append(tunnels, t)
+	}
+	clear(m.byID)
+	clear(m.byTokenHash)
+	m.mu.Unlock()
+
+	var errs []error
+	for _, t := range tunnels {
+		t.closeAndTeardown()
+		if err := os.RemoveAll(t.tunnelDir); err != nil {
+			errs = append(errs, fmt.Errorf("tunnel: remove dir %q: %w", t.tunnelDir, err))
+		}
+	}
+
+	tunnelsDir := filepath.Join(m.cfg.RuntimeDir, "tunnels")
+	entries, err := os.ReadDir(tunnelsDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("tunnel: read tunnels dir %q: %w", tunnelsDir, err))
+	} else {
+		for _, entry := range entries {
+			target := filepath.Join(tunnelsDir, entry.Name())
+			if err := os.RemoveAll(target); err != nil {
+				errs = append(errs, fmt.Errorf("tunnel: remove stale dir %q: %w", target, err))
+			}
+		}
+	}
+	return len(tunnels), errors.Join(errs...)
+}
+
 // Close shuts down the Manager, closing every active tunnel, canceling all
 // Reverse-H2 WebSocket loops, removing all token directories, and waiting for
 // active stream goroutines to exit.
 func (m *Manager) Close() error {
+	m.fsMu.Lock()
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
+		m.fsMu.Unlock()
+		m.wg.Wait()
 		return nil
 	}
 	m.closed = true
@@ -307,6 +394,8 @@ func (m *Manager) Close() error {
 			errs = append(errs, fmt.Errorf("tunnel: remove dir %q: %w", t.tunnelDir, err))
 		}
 	}
+	m.fsMu.Unlock()
+
 	m.wg.Wait()
 	return errors.Join(errs...)
 }

@@ -14,15 +14,16 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/BeautyyuYanli/Kapybara/packages/kaly-machine/httpx"
 	"github.com/BeautyyuYanli/Kapybara/packages/kaly-machine/oar"
 	"github.com/BeautyyuYanli/Kapybara/packages/kaly-machine/tunnel"
 )
@@ -75,42 +76,9 @@ func TestOARHelperRunner(t *testing.T) {
 		os.Exit(0)
 	}
 
-	// Verify own token_file read (and optional write denial under Landlock).
+	// Verify own token_file read.
 	tokenFile := os.Getenv("KALY_TUNNEL_TOKEN_FILE")
 	tokenData, tokenErr := os.ReadFile(tokenFile)
-	var tokenWriteErr string
-	if os.Getenv("TEST_TOKEN_WRITE_CHECK") == "1" {
-		if err := os.WriteFile(tokenFile, []byte("tamper"), 0o600); err != nil {
-			tokenWriteErr = err.Error()
-		}
-	}
-
-	// Verify sibling token read denial under Landlock.
-	var siblingReadErr string
-	if siblingPath := os.Getenv("TEST_SIBLING_TOKEN_FILE"); siblingPath != "" {
-		if _, err := os.ReadFile(siblingPath); err != nil {
-			siblingReadErr = err.Error()
-		}
-	}
-
-	// Verify sibling session_dir read & write denial under Landlock.
-	var siblingSessionReadErr, siblingSessionWriteErr string
-	if siblingSess := os.Getenv("TEST_SIBLING_SESSION_DIR"); siblingSess != "" {
-		if _, err := os.ReadFile(filepath.Join(siblingSess, "secret.json")); err != nil {
-			siblingSessionReadErr = err.Error()
-		}
-		if err := os.WriteFile(filepath.Join(siblingSess, "pwn.json"), []byte("x"), 0o600); err != nil {
-			siblingSessionWriteErr = err.Error()
-		}
-	}
-
-	// Verify /proc/<daemon_pid>/cmdline read denial under Landlock (P0-1).
-	var cmdlineReadErr string
-	if cmdlinePath := os.Getenv("TEST_DAEMON_CMDLINE_PATH"); cmdlinePath != "" {
-		if _, err := os.ReadFile(cmdlinePath); err != nil {
-			cmdlineReadErr = err.Error()
-		}
-	}
 
 	// Verify own session_dir and cwd are writable.
 	sessionDir := os.Getenv("KALY_OAR_SESSION_DIR")
@@ -163,14 +131,10 @@ func TestOARHelperRunner(t *testing.T) {
 		"gemini_base_url":           os.Getenv("GEMINI_BASE_URL"),
 		"custom_var":                os.Getenv("CUSTOM_TEST_VAR"),
 		"control_token_present":     os.Getenv("KALY_MACHINE_CONTROL_TOKEN") != "",
+		"control_token_value":       os.Getenv("KALY_MACHINE_CONTROL_TOKEN"),
 		"token_read_ok":             tokenErr == nil && len(tokenData) == 64,
-		"token_write_err":           tokenWriteErr,
-		"session_dir_write_ok":      markerErr == nil,
-		"cwd_write_ok":              cwdWriteErr == nil,
-		"sibling_token_read_err":    siblingReadErr,
-		"sibling_session_read_err":  siblingSessionReadErr,
-		"sibling_session_write_err": siblingSessionWriteErr,
-		"cmdline_read_err":          cmdlineReadErr,
+		"session_dir_write_ok":    markerErr == nil,
+		"cwd_write_ok":            cwdWriteErr == nil,
 	}
 	if os.Getenv("TEST_IGNORE_SIGTERM") == "1" {
 		sigCh := make(chan os.Signal, 1)
@@ -329,7 +293,7 @@ func TestOARSessionIsolationProcessGroupsControlSSEAndDefaultDelete(t *testing.T
 		DefaultCwd:           workspaceDir,
 		ProxyURL:             func() string { return "http://127.0.0.1:18781" },
 		TunnelManager:        tunMgr,
-		EnableLandlock:       true,
+		ForbiddenEnvVars:     []string{"KALY_MACHINE_CONTROL_TOKEN"},
 		KillGrace:            300 * time.Millisecond,
 		SSEKeepaliveInterval: 60 * time.Millisecond,
 	})
@@ -702,13 +666,12 @@ func TestOARAbortDoesNotDeadlockOnBlockedStdin(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 	oarMgr, err := oar.NewManager(oar.Config{
-		SessionsRoot:   filepath.Join(t.TempDir(), "sessions"),
-		RunnerCmd:      exe,
-		RunnerArgs:     []string{"-test.run=^TestOARHelperRunner$"},
-		DefaultCwd:     t.TempDir(),
-		TunnelManager:  tunMgr,
-		EnableLandlock: false,
-		KillGrace:      200 * time.Millisecond,
+		SessionsRoot:  filepath.Join(t.TempDir(), "sessions"),
+		RunnerCmd:     exe,
+		RunnerArgs:    []string{"-test.run=^TestOARHelperRunner$"},
+		DefaultCwd:    t.TempDir(),
+		TunnelManager: tunMgr,
+		KillGrace:     200 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("oar.NewManager: %v", err)
@@ -795,13 +758,12 @@ func TestOARAbortWithDetachedSetsidGrandchildHoldingStdout(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 	oarMgr, err := oar.NewManager(oar.Config{
-		SessionsRoot:   filepath.Join(t.TempDir(), "sessions"),
-		RunnerCmd:      exe,
-		RunnerArgs:     []string{"-test.run=^TestOARHelperRunner$"},
-		DefaultCwd:     t.TempDir(),
-		TunnelManager:  tunMgr,
-		EnableLandlock: false,
-		KillGrace:      200 * time.Millisecond,
+		SessionsRoot:  filepath.Join(t.TempDir(), "sessions"),
+		RunnerCmd:     exe,
+		RunnerArgs:    []string{"-test.run=^TestOARHelperRunner$"},
+		DefaultCwd:    t.TempDir(),
+		TunnelManager: tunMgr,
+		KillGrace:     200 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("oar.NewManager: %v", err)
@@ -896,7 +858,6 @@ func TestOAREventRingEvictionLargeLineTruncationPlainTextAndNormalExit(t *testin
 		RunnerArgs:      []string{"-test.run=^TestOARHelperRunner$"},
 		DefaultCwd:      t.TempDir(),
 		TunnelManager:   tunMgr,
-		EnableLandlock:  false,
 		EventBufferSize: 4,         // small ring to verify FIFO eviction
 		MaxLineBytes:    80 * 1024, // allows 70 KiB line, truncates 100 KiB line
 	})
@@ -912,7 +873,6 @@ func TestOAREventRingEvictionLargeLineTruncationPlainTextAndNormalExit(t *testin
 		RunnerArgs:      []string{"-test.run=^TestOARHelperRunner$"},
 		DefaultCwd:      t.TempDir(),
 		TunnelManager:   tunMgr,
-		EnableLandlock:  false,
 		EventBufferSize: 16,
 		MaxLineBytes:    80 * 1024,
 	})
@@ -1014,11 +974,7 @@ func TestOAREventRingEvictionLargeLineTruncationPlainTextAndNormalExit(t *testin
 	}
 }
 
-func TestOARLandlockRealIsolationAndDisabledMode(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Linux-only Landlock test")
-	}
-
+func TestOARResetAndForbiddenEnvDrivenPurelyByConfig(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
 	exe, err := os.Executable()
@@ -1026,190 +982,550 @@ func TestOARLandlockRealIsolationAndDisabledMode(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 
-	// 1. Disabled mode works cleanly.
-	{
-		tunMgr, err := tunnel.NewManager(tunnel.Config{RuntimeDir: t.TempDir()})
-		if err != nil {
-			t.Fatalf("tunnel.NewManager: %v", err)
-		}
-		defer func() { _ = tunMgr.Close() }()
-		tun, err := tunMgr.Create(tunnel.CreateRequest{})
-		if err != nil {
-			t.Fatalf("Create tunnel: %v", err)
-		}
-		oarMgr, err := oar.NewManager(oar.Config{
-			SessionsRoot:   filepath.Join(t.TempDir(), "sessions"),
-			RunnerCmd:      exe,
-			RunnerArgs:     []string{"-test.run=^TestOARHelperRunner$"},
-			DefaultCwd:     t.TempDir(),
-			TunnelManager:  tunMgr,
-			EnableLandlock: false,
-			KillGrace:      200 * time.Millisecond,
-		})
-		if err != nil {
-			t.Fatalf("oar.NewManager: %v", err)
-		}
-		defer func() { _ = oarMgr.Close() }()
-
-		sess, err := oarMgr.CreateSession(oar.CreateSessionRequest{
-			ThreadID: "thr_nolandlock",
-			TunnelID: tun.ID(),
-			Env:      map[string]string{"GO_WANT_OAR_HELPER": "1"},
-		})
-		if err != nil {
-			t.Fatalf("CreateSession disabled landlock: %v", err)
-		}
-		if sess.Landlock().Applied || sess.Landlock().Reason != "disabled" {
-			t.Fatalf("expected Applied=false Reason=disabled, got %+v", sess.Landlock())
-		}
-		_ = oarMgr.DeleteSession(sess.ID(), true)
-	}
-
-	// 2. Real kernel Landlock enforcement: place runtimeDir, sessionsRoot, AND
-	// workspaceDir ALL under /dev/shm (outside /tmp) so /tmp RW never masks
-	// Landlock boundaries!
-	probe := oar.ProbeLandlock()
-	if !probe.Supported {
-		t.Skipf("Landlock unsupported on kernel: %s", probe.Reason)
-	}
-	shmBase, err := os.MkdirTemp("/dev/shm", "kaly-ll-test-*")
-	if err != nil {
-		t.Skipf("/dev/shm unavailable for non-/tmp Landlock isolation test: %v", err)
-	}
-	defer func() { _ = os.RemoveAll(shmBase) }()
-
-	shmRuntime := filepath.Join(shmBase, "run")
-	shmSessions := filepath.Join(shmBase, "sessions")
-	shmWorkspace := filepath.Join(shmBase, "workspace")
-	siblingSessDir := filepath.Join(shmSessions, "thr_sibling")
-	if err := os.MkdirAll(shmWorkspace, 0o700); err != nil {
-		t.Fatalf("mkdir workspace: %v", err)
-	}
-	if err := os.MkdirAll(siblingSessDir, 0o700); err != nil {
-		t.Fatalf("mkdir sibling session dir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(siblingSessDir, "secret.json"), []byte(`{"secret":"sibling"}`), 0o600); err != nil {
-		t.Fatalf("write sibling secret: %v", err)
-	}
-
-	tunMgr, err := tunnel.NewManager(tunnel.Config{RuntimeDir: shmRuntime})
+	tunMgr, err := tunnel.NewManager(tunnel.Config{RuntimeDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("tunnel.NewManager: %v", err)
 	}
 	defer func() { _ = tunMgr.Close() }()
-
-	tunOwn, err := tunMgr.Create(tunnel.CreateRequest{ThreadID: "thr_own"})
+	tun, err := tunMgr.Create(tunnel.CreateRequest{ThreadID: "thr_reset"})
 	if err != nil {
-		t.Fatalf("create own tunnel: %v", err)
-	}
-	tunSibling, err := tunMgr.Create(tunnel.CreateRequest{ThreadID: "thr_sibling"})
-	if err != nil {
-		t.Fatalf("create sibling tunnel: %v", err)
+		t.Fatalf("Create tunnel: %v", err)
 	}
 
+	sessionsRoot := filepath.Join(t.TempDir(), "sessions")
 	oarMgr, err := oar.NewManager(oar.Config{
-		SessionsRoot:   shmSessions,
-		RunnerCmd:      exe,
-		RunnerArgs:     []string{"-test.run=^TestOARHelperRunner$"},
-		DefaultCwd:     shmWorkspace,
-		TunnelManager:  tunMgr,
-		EnableLandlock: true,
-		KillGrace:      200 * time.Millisecond,
+		SessionsRoot:     sessionsRoot,
+		RunnerCmd:        exe,
+		RunnerArgs:       []string{"-test.run=^TestOARHelperRunner$"},
+		DefaultCwd:       t.TempDir(),
+		TunnelManager:    tunMgr,
+		ForbiddenEnvVars: []string{"CUSTOM_HOST_CONTROL_TOKEN"},
+		KillGrace:        200 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("oar.NewManager: %v", err)
 	}
 	defer func() { _ = oarMgr.Close() }()
 
-	parentCmdline := fmt.Sprintf("/proc/%d/cmdline", os.Getpid())
+	// ForbiddenEnvVars is honored strictly from config (zero hardcoded KALY_MACHINE_CONTROL_TOKEN).
+	_, err = oarMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: "thr_bad_custom",
+		TunnelID: tun.ID(),
+		Env:      map[string]string{"CUSTOM_HOST_CONTROL_TOKEN": "secret"},
+	})
+	var httpErr *httpx.Error
+	if !errors.As(err, &httpErr) || httpErr.Code != "invalid_env" || !strings.Contains(httpErr.Message, "CUSTOM_HOST_CONTROL_TOKEN") {
+		t.Fatalf("expected invalid_env naming CUSTOM_HOST_CONTROL_TOKEN, got %v", err)
+	}
+
 	sess, err := oarMgr.CreateSession(oar.CreateSessionRequest{
-		ThreadID: "thr_own",
-		TunnelID: tunOwn.ID(),
-		Cwd:      shmWorkspace,
+		ThreadID: "thr_reset_1",
+		TunnelID: tun.ID(),
 		Env: map[string]string{
-			"GO_WANT_OAR_HELPER":           "1",
-			"TEST_TOKEN_WRITE_CHECK":       "1",
-			"TEST_SIBLING_TOKEN_FILE":      tunSibling.TokenFilePath(),
-			"TEST_SIBLING_SESSION_DIR":     siblingSessDir,
-			"TEST_DAEMON_CMDLINE_PATH": parentCmdline,
+			"GO_WANT_OAR_HELPER":         "1",
+			"KALY_MACHINE_CONTROL_TOKEN": "allowed-when-not-configured-forbidden",
 		},
 	})
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	defer func() { _ = oarMgr.DeleteSession(sess.ID(), true) }()
-
-	// Honor container seccomp graceful degradation if restrict/prctl was blocked by EPERM/EOPNOTSUPP/ENOSYS;
-	// fail hard for any unexpected ruleset bug (e.g. EINVAL).
-	ll := sess.Landlock()
-	if !ll.Applied {
-		if strings.Contains(ll.Reason, "EPERM") || strings.Contains(ll.Reason, "EOPNOTSUPP") || strings.Contains(ll.Reason, "ENOSYS") {
-			t.Skipf("Landlock degraded gracefully under container policy: %s", ll.Reason)
-		}
-		t.Fatalf("expected Landlock applied (non-seccomp failure): %+v", ll)
+	// Verify child actually received KALY_MACHINE_CONTROL_TOKEN when not listed in ForbiddenEnvVars.
+	mux := http.NewServeMux()
+	oarMgr.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	evResp, err := http.Get(srv.URL + "/v1/oar/sessions/" + sess.ID() + "/events")
+	if err != nil {
+		t.Fatalf("GET events: %v", err)
 	}
-
-	var readyData string
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		evs, _, closed := sess.ReadSince(0)
-		for _, ev := range evs {
-			if ev.Type == "runner_ready" {
-				readyData = string(ev.Data)
+	br := bufio.NewReader(evResp.Body)
+	var readyData map[string]any
+	for {
+		line, readErr := br.ReadString('\n')
+		if strings.HasPrefix(line, "data: ") {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &parsed) == nil && parsed["type"] == "runner_ready" {
+				readyData = parsed
 				break
 			}
 		}
-		if readyData != "" || closed {
+		if readErr != nil {
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
-	if readyData == "" {
-		t.Fatal("did not receive runner_ready from Landlock-scoped runner")
+	_ = evResp.Body.Close()
+	if readyData["control_token_value"] != "allowed-when-not-configured-forbidden" {
+		t.Fatalf("expected child to receive KALY_MACHINE_CONTROL_TOKEN, got %+v", readyData)
 	}
-
-	var ready struct {
-		TokenReadOK            bool   `json:"token_read_ok"`
-		TokenWriteErr          string `json:"token_write_err"`
-		SessionDirWriteOK      bool   `json:"session_dir_write_ok"`
-		CwdWriteOK             bool   `json:"cwd_write_ok"`
-		SiblingTokenReadErr    string `json:"sibling_token_read_err"`
-		SiblingSessionReadErr  string `json:"sibling_session_read_err"`
-		SiblingSessionWriteErr string `json:"sibling_session_write_err"`
-		CmdlineReadErr         string `json:"cmdline_read_err"`
-	}
-	if err := json.Unmarshal([]byte(readyData), &ready); err != nil {
-		t.Fatalf("unmarshal ready: %v", err)
-	}
-	if !ready.CwdWriteOK || !ready.SessionDirWriteOK {
-		t.Fatalf("expected own cwd and session_dir writable under Landlock: %+v", ready)
-	}
-	if !ready.TokenReadOK {
-		t.Fatal("Landlock-scoped runner could not read its own tunnel token file")
-	}
-	if !strings.Contains(ready.TokenWriteErr, "permission denied") {
-		t.Fatalf("expected own token_file read-only (permission denied on write), got %q", ready.TokenWriteErr)
-	}
-	if !strings.Contains(ready.SiblingTokenReadErr, "permission denied") {
-		t.Fatalf("expected sibling token_file denied, got %q", ready.SiblingTokenReadErr)
-	}
-	if !strings.Contains(ready.SiblingSessionReadErr, "permission denied") {
-		t.Fatalf("expected sibling session_dir read denied, got %q", ready.SiblingSessionReadErr)
-	}
-	if !strings.Contains(ready.SiblingSessionWriteErr, "permission denied") {
-		t.Fatalf("expected sibling session_dir write denied, got %q", ready.SiblingSessionWriteErr)
-	}
-	// P0-1: child must NEVER be able to read the daemon's /proc/<pid>/cmdline.
-	if !strings.Contains(ready.CmdlineReadErr, "permission denied") {
-		t.Fatalf("P0-1 regression: child read /proc/<daemon_pid>/cmdline! err=%q", ready.CmdlineReadErr)
+	snap := sess.Snapshot()
+	if oarMgr.ActiveCount() != 1 {
+		t.Fatalf("ActiveCount=%d want 1", oarMgr.ActiveCount())
 	}
 
-	// Verify the daemon's own goroutines remain UNRESTRICTED (proving the
-	// thread-locked Landlock OS thread was discarded rather than reused).
-	if _, err := os.ReadFile(tunSibling.TokenFilePath()); err != nil {
-		t.Fatalf("parent process lost access to sibling token file (Landlock leaked to parent thread!): %v", err)
+	// Verify Reset(false) terminates active runners while preserving session_dir on disk.
+	marker := filepath.Join(snap.SessionDir, "checkpoint.json")
+	if err := os.WriteFile(marker, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatalf("write marker: %v", err)
 	}
-	if _, err := os.ReadFile(parentCmdline); err != nil {
-		t.Fatalf("parent process lost access to its own cmdline: %v", err)
+	termNoPurge, err := oarMgr.Reset(false)
+	if err != nil || termNoPurge != 1 {
+		t.Fatalf("Reset(false) = (%d, %v), want (1, nil)", termNoPurge, err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("expected checkpoint marker preserved on Reset(false), err=%v", err)
+	}
+
+	// Verify ActiveCount() excludes already-exited sessions and Reset counts only active ones.
+	exiting, err := oarMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: "thr_exited_1",
+		TunnelID: tun.ID(),
+		Env: map[string]string{
+			"GO_WANT_OAR_HELPER":       "1",
+			"TEST_EMIT_PROTOCOL_CASES": "1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession exiting: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !exiting.IsClosed() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !exiting.IsClosed() || oarMgr.ActiveCount() != 0 {
+		t.Fatalf("expected exited session closed with ActiveCount=0, closed=%t count=%d", exiting.IsClosed(), oarMgr.ActiveCount())
+	}
+
+	// Spawn an active session, then run Reset(true) to terminate AND purge all session_dirs.
+	sessActive, err := oarMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: "thr_reset_active",
+		TunnelID: tun.ID(),
+		Env:      map[string]string{"GO_WANT_OAR_HELPER": "1"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession active: %v", err)
+	}
+	snapActive := sessActive.Snapshot()
+	terminated, err := oarMgr.Reset(true)
+	if err != nil {
+		t.Fatalf("oarMgr.Reset(true): %v", err)
+	}
+	if terminated != 1 {
+		t.Fatalf("terminated=%d want 1 (exited session must not inflate count)", terminated)
+	}
+	if oarMgr.ActiveCount() != 0 {
+		t.Fatalf("ActiveCount after Reset=%d want 0", oarMgr.ActiveCount())
+	}
+	if !errors.Is(unix.Kill(-snapActive.PGID, 0), unix.ESRCH) {
+		t.Fatalf("runner PGID %d still alive after Reset", snapActive.PGID)
+	}
+	if _, err := os.Stat(snap.SessionDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected old session_dir purged after Reset(true), err=%v", err)
+	}
+	if _, err := os.Stat(snapActive.SessionDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected active session_dir purged after Reset(true), err=%v", err)
+	}
+	// Post-reset GetSession returns false and HTTP events endpoint returns 404.
+	if _, ok := oarMgr.GetSession(sessActive.ID()); ok {
+		t.Fatalf("expected GetSession(%s) == false after Reset", sessActive.ID())
+	}
+	ev404Resp, err := http.Get(srv.URL + "/v1/oar/sessions/" + sessActive.ID() + "/events")
+	if err != nil {
+		t.Fatalf("GET events after reset: %v", err)
+	}
+	_ = ev404Resp.Body.Close()
+	if ev404Resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for post-reset session events, got %d", ev404Resp.StatusCode)
+	}
+
+	// SIGTERM-ignoring runner must be serialized & SIGKILLed before Reset(true) returns.
+	stubborn, err := oarMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: "thr_sigterm_ignore",
+		TunnelID: tun.ID(),
+		Env: map[string]string{
+			"GO_WANT_OAR_HELPER":  "1",
+			"TEST_IGNORE_SIGTERM": "1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession stubborn: %v", err)
+	}
+	stubbornSnap := stubborn.Snapshot()
+	// Wait for runner_ready so SIGTERM handler is installed before Reset.
+	stubbornEv, err := http.Get(srv.URL + "/v1/oar/sessions/" + stubborn.ID() + "/events")
+	if err != nil {
+		t.Fatalf("GET stubborn events: %v", err)
+	}
+	readyRes := readSSEUntil(t, stubbornEv.Body, func(ev sseEvent, _ int) bool {
+		return ev.Type == "runner_ready"
+	})
+	_ = stubbornEv.Body.Close()
+	if len(readyRes.Events) == 0 || readyRes.Events[len(readyRes.Events)-1].Type != "runner_ready" {
+		t.Fatalf("expected runner_ready SSE event before Reset, got %+v", readyRes)
+	}
+
+	// Race two overlapping Reset(true) calls on the SIGTERM-ignoring runner:
+	// the second caller MUST block behind resetMu until the first finishes SIGKILL + purge.
+	type resetRes struct {
+		term     int
+		err      error
+		pgidDead bool
+		dirGone  bool
+	}
+	resCh := make(chan resetRes, 2)
+	for i := range 2 {
+		go func(delay time.Duration) {
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			term, rErr := oarMgr.Reset(true)
+			pgidDead := errors.Is(unix.Kill(-stubbornSnap.PGID, 0), unix.ESRCH)
+			_, statErr := os.Stat(stubbornSnap.SessionDir)
+			resCh <- resetRes{
+				term:     term,
+				err:      rErr,
+				pgidDead: pgidDead,
+				dirGone:  errors.Is(statErr, os.ErrNotExist),
+			}
+		}(time.Duration(i) * 20 * time.Millisecond)
+	}
+	totalTerm := 0
+	for range 2 {
+		r := <-resCh
+		if r.err != nil {
+			t.Fatalf("overlapping Reset(true) error: %v", r.err)
+		}
+		if !r.pgidDead {
+			t.Fatalf("overlapping Reset(true) returned before stubborn PGID %d died", stubbornSnap.PGID)
+		}
+		if !r.dirGone {
+			t.Fatalf("overlapping Reset(true) returned before stubborn session_dir was purged")
+		}
+		totalTerm += r.term
+	}
+	if totalTerm != 1 {
+		t.Fatalf("overlapping Reset(true) terminated=%d want 1", totalTerm)
+	}
+
+	// Concurrent CreateSession + Reset(true) race keeping surviving sessions, followed by
+	// deterministic post-wg.Wait() registry <-> disk consistency verification (no TOCTOU).
+	var (
+		wg          sync.WaitGroup
+		createdMu   sync.Mutex
+		createdSess []*oar.Session
+	)
+	for i := range 3 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 2 {
+				s, createErr := oarMgr.CreateSession(oar.CreateSessionRequest{
+					ThreadID: fmt.Sprintf("thr_race_%d_%d", idx, j),
+					TunnelID: tun.ID(),
+					Env:      map[string]string{"GO_WANT_OAR_HELPER": "1"},
+				})
+				if createErr != nil {
+					t.Errorf("concurrent CreateSession %d/%d: %v", idx, j, createErr)
+					return
+				}
+				if s.Snapshot().SessionDir == "" {
+					t.Errorf("empty SessionDir for concurrent CreateSession %d/%d", idx, j)
+				}
+				createdMu.Lock()
+				createdSess = append(createdSess, s)
+				createdMu.Unlock()
+			}
+		}(i)
+	}
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, resetErr := oarMgr.Reset(true); resetErr != nil {
+				t.Errorf("concurrent Reset(true): %v", resetErr)
+			}
+		}()
+	}
+	wg.Wait()
+	// After all goroutines settle, every surviving session in the registry MUST still have its
+	// session_dir intact on disk.
+	surviving := 0
+	for _, s := range createdSess {
+		if _, ok := oarMgr.GetSession(s.ID()); ok {
+			surviving++
+			if _, stErr := os.Stat(s.Snapshot().SessionDir); stErr != nil {
+				t.Errorf("surviving session %s missing SessionDir %s: %v", s.ID(), s.Snapshot().SessionDir, stErr)
+			}
+		}
+	}
+	if surviving != oarMgr.ActiveCount() {
+		t.Fatalf("surviving count mismatch: tracked=%d ActiveCount=%d", surviving, oarMgr.ActiveCount())
+	}
+	survivingDirs, rdErr := os.ReadDir(sessionsRoot)
+	if rdErr != nil && !errors.Is(rdErr, os.ErrNotExist) {
+		t.Fatalf("ReadDir sessionsRoot after concurrent race: %v", rdErr)
+	}
+	if len(survivingDirs) != surviving {
+		t.Fatalf("on-disk session_dir count=%d does not match surviving=%d", len(survivingDirs), surviving)
+	}
+	// Final Reset(true) leaves zero active sessions and clean root on disk.
+	if _, err := oarMgr.Reset(true); err != nil {
+		t.Fatalf("final Reset(true): %v", err)
+	}
+	if oarMgr.ActiveCount() != 0 {
+		t.Fatalf("ActiveCount after concurrent race=%d want 0", oarMgr.ActiveCount())
+	}
+	afterResetDirs, rdErr := os.ReadDir(sessionsRoot)
+	if rdErr != nil && !errors.Is(rdErr, os.ErrNotExist) {
+		t.Fatalf("ReadDir sessionsRoot after final Reset(true): %v", rdErr)
+	}
+	if len(afterResetDirs) != 0 {
+		t.Fatalf("expected 0 session_dirs after final Reset(true), found %d", len(afterResetDirs))
+	}
+
+	// Same-thread concurrent CreateSession + DeleteSession(cleanup=true) MUST preserve the
+	// shared session_dir while any sibling session or in-flight creator remains active!
+	const sharedThreadID = "thr_shared_dir_guard"
+	sShared1, err := oarMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: sharedThreadID,
+		TunnelID: tun.ID(),
+		Env:      map[string]string{"GO_WANT_OAR_HELPER": "1"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession sShared1: %v", err)
+	}
+	sharedMarker := filepath.Join(sShared1.Snapshot().SessionDir, "sibling.txt")
+	if err := os.WriteFile(sharedMarker, []byte("keep-sibling"), 0o600); err != nil {
+		t.Fatalf("write sharedMarker: %v", err)
+	}
+	var sharedWG sync.WaitGroup
+	var sShared2 *oar.Session
+	sharedWG.Add(2)
+	go func() {
+		defer sharedWG.Done()
+		s2, cErr := oarMgr.CreateSession(oar.CreateSessionRequest{
+			ThreadID: sharedThreadID,
+			TunnelID: tun.ID(),
+			Env:      map[string]string{"GO_WANT_OAR_HELPER": "1"},
+		})
+		if cErr != nil {
+			t.Errorf("concurrent sibling CreateSession: %v", cErr)
+			return
+		}
+		sShared2 = s2
+	}()
+	go func() {
+		defer sharedWG.Done()
+		time.Sleep(10 * time.Millisecond)
+		if dErr := oarMgr.DeleteSession(sShared1.ID(), true); dErr != nil {
+			t.Errorf("DeleteSession(cleanup=true) on sibling: %v", dErr)
+		}
+	}()
+	sharedWG.Wait()
+	if sShared2 == nil {
+		t.Fatal("expected sibling sShared2 to succeed")
+	}
+	if got, err := os.ReadFile(sharedMarker); err != nil || string(got) != "keep-sibling" {
+		t.Fatalf("DeleteSession(cleanup=true) damaged sibling session_dir: got=%q err=%v", string(got), err)
+	}
+	// Deleting the LAST sibling session with cleanup=true removes the session_dir cleanly!
+	if err := oarMgr.DeleteSession(sShared2.ID(), true); err != nil {
+		t.Fatalf("DeleteSession last sibling: %v", err)
+	}
+	if _, err := os.Stat(sShared2.Snapshot().SessionDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected shared session_dir removed after last sibling deleted, err=%v", err)
+	}
+
+	// Manager remains open and can spawn fresh sessions immediately after Reset, with intact dir on disk.
+	sess2, err := oarMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: "thr_reset_2",
+		TunnelID: tun.ID(),
+		Env:      map[string]string{"GO_WANT_OAR_HELPER": "1"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession after Reset: %v", err)
+	}
+	if _, err := os.Stat(sess2.Snapshot().SessionDir); err != nil {
+		t.Fatalf("post-Reset SessionDir missing on disk: %v", err)
+	}
+	if err := oarMgr.DeleteSession(sess2.ID(), true); err != nil {
+		t.Fatalf("DeleteSession post-Reset: %v", err)
+	}
+
+	// cleanupCreatedDir discrimination: failing cmd.Start() removes newly created empty sessionDir
+	// (created=true) while preserving pre-existing sessionDir & files (created=false)!
+	badExec := filepath.Join(t.TempDir(), "not-a-valid-exec")
+	if err := os.WriteFile(badExec, []byte("not-an-elf-or-shebang"), 0o755); err != nil {
+		t.Fatalf("write badExec: %v", err)
+	}
+	failRoot := filepath.Join(t.TempDir(), "fail-sessions")
+	failMgr, err := oar.NewManager(oar.Config{
+		SessionsRoot:  failRoot,
+		RunnerCmd:     badExec,
+		DefaultCwd:    t.TempDir(),
+		TunnelManager: tunMgr,
+		KillGrace:     200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewManager failMgr: %v", err)
+	}
+	defer failMgr.Close()
+	// (a) created=true: non-existent thread dir must NOT remain on disk after spawn failure.
+	if _, err := failMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: "thr_fail_new",
+		TunnelID: tun.ID(),
+	}); err == nil {
+		t.Fatal("expected spawn failure for badExec")
+	}
+	entriesFailNew, rdErr := os.ReadDir(failRoot)
+	if rdErr != nil && !errors.Is(rdErr, os.ErrNotExist) {
+		t.Fatalf("ReadDir failRoot after spawn failure: %v", rdErr)
+	}
+	if len(entriesFailNew) != 0 {
+		t.Fatalf("expected newly created session_dir cleaned up on spawn failure, found %d entries", len(entriesFailNew))
+	}
+	// (b) created=false with EMPTY pre-existing dir: MUST survive spawn failure (discriminates
+	//     if !createdSessionDir rather than relying on ENOTEMPTY from files inside the dir)!
+	preEmptyDir := filepath.Join(failRoot, "thr_fail_pre_empty")
+	if err := os.MkdirAll(preEmptyDir, 0o700); err != nil {
+		t.Fatalf("mkdir preEmptyDir: %v", err)
+	}
+	if _, err := failMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: "thr_fail_pre_empty",
+		TunnelID: tun.ID(),
+	}); err == nil {
+		t.Fatal("expected spawn failure for empty pre-existing dir")
+	}
+	if fi, err := os.Stat(preEmptyDir); err != nil || !fi.IsDir() {
+		t.Fatalf("empty pre-existing session_dir was wrongly removed on spawn failure: err=%v", err)
+	}
+	// (c) created=false with populated pre-existing dir: marker survives untouched!
+	preDir := filepath.Join(failRoot, "thr_fail_pre")
+	if err := os.MkdirAll(preDir, 0o700); err != nil {
+		t.Fatalf("mkdir preDir: %v", err)
+	}
+	markerPath := filepath.Join(preDir, "keep.txt")
+	if err := os.WriteFile(markerPath, []byte("preserve-me"), 0o600); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
+	if _, err := failMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: "thr_fail_pre",
+		TunnelID: tun.ID(),
+	}); err == nil {
+		t.Fatal("expected spawn failure for pre-existing dir")
+	}
+	if got, err := os.ReadFile(markerPath); err != nil || string(got) != "preserve-me" {
+		t.Fatalf("pre-existing session_dir marker was damaged on spawn failure: got=%q err=%v", string(got), err)
+	}
+	// (d) exec.LookPath failure (runner_not_found) MUST NOT create any directory in sessionsRoot!
+	missingBinRoot := filepath.Join(t.TempDir(), "missing-bin-sessions")
+	missingBinMgr, err := oar.NewManager(oar.Config{
+		SessionsRoot:  missingBinRoot,
+		RunnerCmd:     "definitely-nonexistent-oar-runner-binary-xyz",
+		DefaultCwd:    t.TempDir(),
+		TunnelManager: tunMgr,
+		KillGrace:     200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewManager missingBinMgr: %v", err)
+	}
+	defer missingBinMgr.Close()
+	if _, err := missingBinMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: "thr_no_runner",
+		TunnelID: tun.ID(),
+	}); err == nil {
+		t.Fatal("expected runner_not_found error")
+	} else {
+		var httpErr *httpx.Error
+		if !errors.As(err, &httpErr) || httpErr.Code != "runner_not_found" {
+			t.Fatalf("expected runner_not_found error, got %v", err)
+		}
+	}
+	entriesMissingBin, rdErr := os.ReadDir(missingBinRoot)
+	if rdErr != nil && !errors.Is(rdErr, os.ErrNotExist) {
+		t.Fatalf("ReadDir missingBinRoot: %v", rdErr)
+	}
+	if len(entriesMissingBin) != 0 {
+		t.Fatalf("runner_not_found leaked %d dirs in sessionsRoot", len(entriesMissingBin))
+	}
+
+	// Dual concurrent Close() blocking on a live SIGTERM-ignoring runner: BOTH Close() callers
+	// must wait until the stubborn process group is dead and ActiveCount == 0.
+	stubbornClose, err := oarMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: "thr_dual_close",
+		TunnelID: tun.ID(),
+		Env: map[string]string{
+			"GO_WANT_OAR_HELPER":  "1",
+			"TEST_IGNORE_SIGTERM": "1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession stubbornClose: %v", err)
+	}
+	stubbornCloseSnap := stubbornClose.Snapshot()
+	closeEvResp, err := http.Get(srv.URL + "/v1/oar/sessions/" + stubbornClose.ID() + "/events")
+	if err != nil {
+		t.Fatalf("GET stubbornClose events: %v", err)
+	}
+	closeReady := readSSEUntil(t, closeEvResp.Body, func(ev sseEvent, _ int) bool {
+		return ev.Type == "runner_ready"
+	})
+	_ = closeEvResp.Body.Close()
+	if len(closeReady.Events) == 0 || closeReady.Events[len(closeReady.Events)-1].Type != "runner_ready" {
+		t.Fatalf("expected runner_ready before dual Close(), got %+v", closeReady)
+	}
+	closeDeadCh := make(chan bool, 2)
+	var closeWG sync.WaitGroup
+	closeWG.Add(3)
+	go func() {
+		defer closeWG.Done()
+		s, cErr := oarMgr.CreateSession(oar.CreateSessionRequest{
+			ThreadID: "thr_closing_race",
+			TunnelID: tun.ID(),
+			Env:      map[string]string{"GO_WANT_OAR_HELPER": "1"},
+		})
+		if cErr != nil {
+			var httpErr *httpx.Error
+			if !errors.As(cErr, &httpErr) || httpErr.Code != "manager_closed" {
+				t.Errorf("unexpected error racing Close(): %v", cErr)
+			}
+		} else if s != nil {
+			_ = oarMgr.DeleteSession(s.ID(), true)
+		}
+	}()
+	for i := range 2 {
+		go func(delay time.Duration) {
+			defer closeWG.Done()
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			oarMgr.Close()
+			closeDeadCh <- errors.Is(unix.Kill(-stubbornCloseSnap.PGID, 0), unix.ESRCH)
+		}(time.Duration(i) * 20 * time.Millisecond)
+	}
+	closeWG.Wait()
+	for range 2 {
+		if !<-closeDeadCh {
+			t.Fatalf("concurrent Close() returned before stubborn PGID %d died", stubbornCloseSnap.PGID)
+		}
+	}
+	if oarMgr.ActiveCount() != 0 {
+		t.Fatalf("expected ActiveCount=0 after Close(), got %d", oarMgr.ActiveCount())
+	}
+
+	// Deterministic post-Close() CreateSession rejects with manager_closed without creating any dir!
+	postCloseDir := filepath.Join(sessionsRoot, "thr_post_close_never")
+	if _, err := oarMgr.CreateSession(oar.CreateSessionRequest{
+		ThreadID: "thr_post_close_never",
+		TunnelID: tun.ID(),
+	}); err == nil {
+		t.Fatal("expected manager_closed error after Close()")
+	} else {
+		var httpErr *httpx.Error
+		if !errors.As(err, &httpErr) || httpErr.Code != "manager_closed" {
+			t.Fatalf("expected manager_closed after Close(), got %v", err)
+		}
+	}
+	if _, err := os.Stat(postCloseDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("post-Close CreateSession created directory %s on disk (err=%v)", postCloseDir, err)
 	}
 }

@@ -11,19 +11,26 @@ Reverse-H2) from a single canonical JSON-Schema catalog and policy map
 - Standard tools default to ``"allow"``; policy-gated tools default to
   ``"deny"`` (fail-closed) unless explicitly set to ``"allow"`` or
   ``"require_approval"`` in ``runtime_config["tool_policies"]``.
-- Workspace tools share one 4-handler implementation exposing
-  ``machine_{exec,files_list,files_read,files_write}`` in the built-in loop
-  (when 1+ Machines are mounted) and
-  ``remote_machine_{exec,files_list,files_read,files_write}`` in OAR
-  ``/mcp/runtime`` (only when 2+ Machines are mounted).
-- Enforces mount ``ro`` permissions, same-RG ownership on ``create_machine`` /
-  ``retire_machine``, visibility isolation on Channel reads/search, and honest
-  ``MachineLostError`` reporting without silently recreating empty Machines.
+- Frozen Prompt Cache tool catalog (Overlay §6.2 / Design 04 §3.1):
+  ``build_effective_tool_policies`` resolves one session-stable
+  ``dict[str, ToolPolicyDecision]`` from ``harness_type`` and ``runtime_config``
+  (``enabled_capability_families`` & ``tool_policies``) — never mutating tool
+  definitions when mounts are added/removed or permissions flip.
+  - Built-in loop advertises canonical ``machine_{exec,files_list,files_read,files_write}``
+    and ``machine_keep_awake``.
+  - OAR ``/mcp/runtime`` advertises ``remote_machine_{exec,files_list,files_read,files_write}``.
+  - Layer-3 ``machine_process_*`` / ``machine_terminal_*`` tools and
+    ``machine_fork`` / ``machine_snapshot`` derive declaratively from
+    ``CAPABILITY_TOOL_FAMILIES``.
+- Enforces fail-closed runtime validation (capabilities ∩ mount.permissions ∩
+  same-RG ownership ∩ tool_policies), visibility isolation on Channel reads/search,
+  and honest ``MachineLostError`` reporting without silently recreating empty Machines.
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import hashlib
 import logging
@@ -31,22 +38,27 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import anyio
 import httpx
 from sqlmodel import col, select
 
 from kaly.egress.gate import EgressGate
 from kaly.egress.router import serialize_channel_message
+from kaly.gateway.deps import publish_keep_awake_cancel
 from kaly.gateway.errors import GatewayHTTPError
 from kaly.gateway.machine_dispatch import MachineCommandDispatcher
-from kaly.machine.backend import MachineLostError
-from kaly.spi.plumbing import ManagedAsyncClient
+from kaly.machine.backend import (
+    VALID_OWNERSHIP_MODES,
+    VALID_REQUESTED_FORK_FIDELITIES,
+    MachineCapabilities,
+    MachineLostError,
+)
+from kaly.machine.registry import extract_static_machine_capabilities
+from kaly.spi.plumbing import ManagedAsyncClient, read_artifact_blob, write_artifact_blob
 from kaly.spi.protocols import ArtifactStore, TelemetrySink
-from kaly.spi.standalone import LocalFsArtifactStore
 from kaly.storage import repositories
 from kaly.storage.db import Database
 from kaly.storage.errors import ConflictError, ForbiddenError, NotFoundError
-from kaly.storage.ids import new_artifact_uri, new_id
+from kaly.storage.ids import new_id
 from kaly.storage.models import (
     VALID_CHANNEL_MEMBER_ROLES,
     VALID_MACHINE_ACCESS_MODES,
@@ -56,10 +68,13 @@ from kaly.storage.models import (
     Thread,
     ThreadMachine,
 )
+from kaly.storage.redis import RedisClient
 from kaly.transport.context import ToolPolicyDecision, TunnelContext
 from kaly.transport.runtime_mcp import (
+    BUILTIN_RUNTIME_TOOL_DEFINITIONS,
     POLICY_GATED_RUNTIME_TOOLS,
     STANDARD_RUNTIME_TOOLS,
+    resolve_effective_tool_policy,
 )
 
 from ._stream import report_machine_lost, touch_machine_last_used
@@ -93,6 +108,226 @@ OAR_REMOTE_MACHINE_TOOLS: tuple[str, ...] = (
     "remote_machine_files_read",
     "remote_machine_files_write",
 )
+
+PROCESS_RUNTIME_TOOLS: tuple[str, ...] = (
+    "machine_process_spawn",
+    "machine_process_inspect",
+    "machine_process_wait",
+    "machine_process_list",
+    "machine_process_input",
+    "machine_process_signal",
+    "machine_process_kill",
+    "machine_process_output_read",
+    "machine_terminal_screen",
+    "machine_terminal_tail",
+)
+
+# Declarative OpenSOL capability-facet -> canonical tool family registry (Overlay §6.2).
+CAPABILITY_TOOL_FAMILIES: dict[str, tuple[str, ...]] = {
+    "exec": ("machine_exec",),
+    "files": ("machine_files_list", "machine_files_read", "machine_files_write"),
+    "liveness": ("machine_keep_awake",),
+    "derivation": ("machine_fork", "machine_snapshot"),
+    "processes": PROCESS_RUNTIME_TOOLS,
+    "remote_machines": OAR_REMOTE_MACHINE_TOOLS,
+}
+
+
+def _process_tool_schemas() -> dict[str, dict[str, Any]]:
+    """Declarative Layer-3 OpenSOL ProcessManager & Terminal tool schemas."""
+    return {
+        "machine_process_spawn": {
+            "name": "machine_process_spawn",
+            "description": "Spawn a managed background process via OpenSOL Layer-3 ProcessManager.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cmd": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}},
+                        ]
+                    },
+                    "machine": {"type": "string"},
+                    "cwd": {"type": "string"},
+                    "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "pty": {"type": "boolean", "default": False},
+                    "cols": {"type": "integer", "minimum": 1, "default": 80},
+                    "rows": {"type": "integer", "minimum": 1, "default": 24},
+                    "stdin": {"type": "boolean", "default": False},
+                },
+                "required": ["cmd"],
+            },
+        },
+        "machine_process_inspect": {
+            "name": "machine_process_inspect",
+            "description": "Inspect the current state of a Layer-3 managed process.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "pty": {
+                        "type": "boolean",
+                        "description": (
+                            "Optional PTY mode override; defaults to the spawned process mode."
+                        ),
+                    },
+                    "machine": {"type": "string"},
+                },
+                "required": ["process_id"],
+            },
+        },
+        "machine_process_wait": {
+            "name": "machine_process_wait",
+            "description": "Wait for a Layer-3 managed process to exit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "pty": {
+                        "type": "boolean",
+                        "description": (
+                            "Optional PTY mode override; defaults to the spawned process mode."
+                        ),
+                    },
+                    "machine": {"type": "string"},
+                    "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
+                },
+                "required": ["process_id"],
+            },
+        },
+        "machine_process_list": {
+            "name": "machine_process_list",
+            "description": "List Layer-3 managed processes on a mounted Machine.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"machine": {"type": "string"}},
+            },
+        },
+        "machine_process_input": {
+            "name": "machine_process_input",
+            "description": "Write stdin bytes to a Layer-3 managed process.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "data": {"type": "string"},
+                    "close": {"type": "boolean", "default": False},
+                    "pty": {
+                        "type": "boolean",
+                        "description": (
+                            "Optional PTY mode override; defaults to the spawned process mode."
+                        ),
+                    },
+                    "machine": {"type": "string"},
+                },
+                "required": ["process_id", "data"],
+            },
+        },
+        "machine_process_signal": {
+            "name": "machine_process_signal",
+            "description": "Send a POSIX signal number to a Layer-3 managed process.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "signal": {"type": "integer", "default": 15},
+                    "pty": {
+                        "type": "boolean",
+                        "description": (
+                            "Optional PTY mode override; defaults to the spawned process mode."
+                        ),
+                    },
+                    "machine": {"type": "string"},
+                },
+                "required": ["process_id"],
+            },
+        },
+        "machine_process_kill": {
+            "name": "machine_process_kill",
+            "description": "Forcefully terminate a Layer-3 managed process.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "pty": {
+                        "type": "boolean",
+                        "description": (
+                            "Optional PTY mode override; defaults to the spawned process mode."
+                        ),
+                    },
+                    "machine": {"type": "string"},
+                },
+                "required": ["process_id"],
+            },
+        },
+        "machine_process_output_read": {
+            "name": "machine_process_output_read",
+            "description": "Read captured output from a Layer-3 managed process.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "cursor": {"type": "string"},
+                    "direction": {
+                        "type": "string",
+                        "enum": ["forward", "backward"],
+                        "default": "forward",
+                    },
+                    "max_bytes": {"type": "integer", "minimum": 1, "default": 65536},
+                    "channel": {
+                        "type": "string",
+                        "enum": ["stdout", "stderr", "terminal", "combined"],
+                    },
+                    "pty": {
+                        "type": "boolean",
+                        "description": (
+                            "Optional PTY mode override; defaults to the spawned process mode."
+                        ),
+                    },
+                    "machine": {"type": "string"},
+                },
+                "required": ["process_id"],
+            },
+        },
+        "machine_terminal_screen": {
+            "name": "machine_terminal_screen",
+            "description": "Read the current terminal screen of a Layer-3 PTY process.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "pty": {
+                        "type": "boolean",
+                        "description": (
+                            "Optional PTY mode override; defaults to the spawned process mode."
+                        ),
+                    },
+                    "machine": {"type": "string"},
+                },
+                "required": ["process_id"],
+            },
+        },
+        "machine_terminal_tail": {
+            "name": "machine_terminal_tail",
+            "description": "Read trailing terminal lines from a Layer-3 PTY process.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string"},
+                    "lines": {"type": "integer", "minimum": 1, "default": 50},
+                    "pty": {
+                        "type": "boolean",
+                        "description": (
+                            "Optional PTY mode override; defaults to the spawned process mode."
+                        ),
+                    },
+                    "machine": {"type": "string"},
+                },
+                "required": ["process_id"],
+            },
+        },
+    }
 
 
 def _workspace_tool_schemas(prefix: str, scope_label: str) -> dict[str, dict[str, Any]]:
@@ -172,23 +407,7 @@ def _workspace_tool_schemas(prefix: str, scope_label: str) -> dict[str, dict[str
 
 
 CANONICAL_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
-    "deliver_draft": {
-        "name": "deliver_draft",
-        "description": "Deliver a staged draft message through Kaly EgressGate.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "draft_id": {"type": "string"},
-                "to": {
-                    "type": "string",
-                    "description": (
-                        "Target actor ('channel:<id>', 'thread:<id>', or 'external_actor:<id>')."
-                    ),
-                },
-            },
-            "required": ["draft_id", "to"],
-        },
-    },
+    **BUILTIN_RUNTIME_TOOL_DEFINITIONS,
     "discard_draft": {
         "name": "discard_draft",
         "description": "Discard a previously staged draft without delivering it.",
@@ -214,74 +433,6 @@ CANONICAL_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
                 "attachments": {"type": "array", "items": {"type": "object"}},
             },
             "required": ["to", "content"],
-        },
-    },
-    "list_channel_members": {
-        "name": "list_channel_members",
-        "description": "List members and roles subscribed to the active Thread's owning Channel.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    "read_channel_messages": {
-        "name": "read_channel_messages",
-        "description": "Read visible committed messages from the active Thread's owning Channel.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "after_seq": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
-            },
-        },
-    },
-    "search_channel_messages": {
-        "name": "search_channel_messages",
-        "description": "Full-text search visible messages scoped to the active Thread's Channel.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-            },
-            "required": ["query"],
-        },
-    },
-    "list_attached_machines": {
-        "name": "list_attached_machines",
-        "description": "List logical Machines mounted on the active Thread and their permissions.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    "machine_keep_awake": {
-        "name": "machine_keep_awake",
-        "description": "Request a bounded keep-awake window on a mounted Machine (0 cancels).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "duration_seconds": {"type": "integer", "minimum": 0},
-                "machine": {"type": "string"},
-            },
-            "required": ["duration_seconds"],
-        },
-    },
-    "create_snapshot": {
-        "name": "create_snapshot",
-        "description": "Capture an immutable portable Snapshot of a mounted Machine.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "machine": {"type": "string"},
-                "labels": {"type": "object"},
-            },
-        },
-    },
-    "request_user_approval": {
-        "name": "request_user_approval",
-        "description": "Submit a non-blocking PendingAction approval card to the Channel.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "summary": {"type": "string"},
-                "payload": {"type": "object"},
-            },
-            "required": ["summary"],
         },
     },
     "upload_artifact": {
@@ -310,90 +461,9 @@ CANONICAL_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             "required": ["artifact_uri"],
         },
     },
-    "create_machine": {
-        "name": "create_machine",
-        "description": "Provision a new same-group logical Machine (policy-gated).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "backend_type": {"type": "string", "default": "local"},
-                "snapshot_ref": {"type": "string"},
-                "alias": {"type": "string"},
-                "access_mode": {"type": "string", "enum": ["concurrent", "exclusive_shell"]},
-            },
-        },
-    },
-    "attach_machine": {
-        "name": "attach_machine",
-        "description": "Attach an existing authorized Machine to the active Thread (policy-gated).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "machine_id": {"type": "string"},
-                "alias": {"type": "string"},
-                "permissions": {"type": "string", "enum": ["rw", "ro"], "default": "rw"},
-            },
-            "required": ["machine_id", "alias"],
-        },
-    },
-    "detach_machine": {
-        "name": "detach_machine",
-        "description": "Detach a mounted Machine from the active Thread (policy-gated).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"machine_id": {"type": "string"}},
-            "required": ["machine_id"],
-        },
-    },
-    "retire_machine": {
-        "name": "retire_machine",
-        "description": "Retire and destroy a same-group owned Machine (policy-gated).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"machine_id": {"type": "string"}},
-            "required": ["machine_id"],
-        },
-    },
-    "update_channel_members": {
-        "name": "update_channel_members",
-        "description": (
-            "Update membership roles strictly on the Thread's owning Channel (policy-gated)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["add", "update", "remove"]},
-                "actor_kind": {"type": "string"},
-                "actor_id": {"type": "string"},
-                "role": {
-                    "type": "string",
-                    "enum": sorted(VALID_CHANNEL_MEMBER_ROLES),
-                    "description": (
-                        "Channel member role (required for action 'add'/'update'; "
-                        "omitted for 'remove')."
-                    ),
-                },
-            },
-            "required": ["action", "actor_kind", "actor_id"],
-        },
-    },
-    "send_to_channel": {
-        "name": "send_to_channel",
-        "description": (
-            "Deliver a structured message to an authorized Channel via EgressGate (policy-gated)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "channel_id": {"type": "string"},
-                "content": {"type": "string"},
-                "attachments": {"type": "array", "items": {"type": "object"}},
-            },
-            "required": ["channel_id", "content"],
-        },
-    },
     **_workspace_tool_schemas("machine", "mounted"),
     **_workspace_tool_schemas("remote_machine", "remote mounted peer"),
+    **_process_tool_schemas(),
 }
 
 
@@ -406,24 +476,35 @@ def build_effective_tool_policies(
     runtime_config: Mapping[str, Any] | None,
     *,
     harness_type: HarnessType = "pydantic_ai",
-    mounted_machine_count: int = 0,
     artifact_store_enabled: bool = False,
 ) -> dict[str, ToolPolicyDecision]:
-    """Build one normalized ``tool_name -> ToolPolicyDecision`` map at turn start.
+    """Build one normalized, session-stable ``tool_name -> ToolPolicyDecision`` map.
 
-    Shared by both the built-in ``pydantic_ai`` loop and OAR ``RuntimeMcpApp``:
+    Prompt Cache stability invariant (Overlay §6.2 / Design 04 §3.1):
+    - Tool availability is derived strictly from ``harness_type`` and session
+      ``runtime_config`` (``enabled_capability_families`` & ``tool_policies``) —
+      NEVER mutated dynamically when mounts are added/removed, permissions flip
+      ``rw``/``ro``, or Machines retire/detach/lose.
     - Standard tools default to ``"allow"``.
-    - Policy-gated tools default to ``"deny"`` (fail-closed).
-    - Artifact tools (``upload_artifact``, ``download_artifact``) default to
-      ``"allow"`` when ``artifact_store_enabled=True``, else ``"deny"``.
-    - Built-in loop exposes ``machine_*`` when ``mounted_machine_count >= 1``
-      (keeping ``remote_machine_*`` denied).
-    - OAR exposes ``remote_machine_*`` ONLY when ``mounted_machine_count >= 2``
-      (keeping ``machine_*`` denied).
-    - Explicit overrides in ``runtime_config["tool_policies"]`` win, accepting
-      canonical decisions (``"allow"``, ``"require_approval"``, ``"deny"``) or
-      boolean shorthands (``True -> "allow"``, ``False -> "deny"``).
+    - Policy-gated tools (including ``machine_fork``, ``machine_snapshot``,
+      ``create_machine``, ``retire_machine``) default to ``"deny"`` (fail-closed).
+    - Built-in loop always advertises canonical ``machine_{exec,files_*}`` +
+      ``machine_keep_awake`` (unless explicitly denied by ``tool_policies``).
+    - OAR advertises ``remote_machine_*`` (keeping ``machine_{exec,files_*}`` denied
+      since OAR uses its native local tools on the execution host).
+    - Layer-3 ``machine_process_*`` / ``machine_terminal_*`` tools default to ``"deny"``
+      and enable declaratively when ``"processes"`` is in
+      ``runtime_config["enabled_capability_families"]`` or explicitly allowed in
+      ``runtime_config["tool_policies"]``.
     """
+    cfg = runtime_config if isinstance(runtime_config, Mapping) else {}
+    raw_families = cfg.get("enabled_capability_families")
+    enabled_families: frozenset[str] = (
+        frozenset(f.strip() for f in raw_families if isinstance(f, str) and f.strip())
+        if isinstance(raw_families, Sequence) and not isinstance(raw_families, (str, bytes))
+        else frozenset()
+    )
+
     policies: dict[str, ToolPolicyDecision] = {}
 
     for name in STANDARD_LOOP_TOOLS:
@@ -432,21 +513,33 @@ def build_effective_tool_policies(
         policies[name] = "deny"
     for name in ARTIFACT_RUNTIME_TOOLS:
         policies[name] = "allow" if artifact_store_enabled else "deny"
+    for name in CAPABILITY_TOOL_FAMILIES["processes"]:
+        policies[name] = "deny"
 
     if harness_type == "pydantic_ai":
-        ws_decision: ToolPolicyDecision = "allow" if mounted_machine_count >= 1 else "deny"
-        for name in BUILTIN_MACHINE_TOOLS:
-            policies[name] = ws_decision
-        for name in OAR_REMOTE_MACHINE_TOOLS:
+        for name in (
+            *CAPABILITY_TOOL_FAMILIES["exec"],
+            *CAPABILITY_TOOL_FAMILIES["files"],
+            *CAPABILITY_TOOL_FAMILIES["liveness"],
+        ):
+            policies[name] = "allow"
+        for name in CAPABILITY_TOOL_FAMILIES["remote_machines"]:
             policies[name] = "deny"
     else:
-        for name in BUILTIN_MACHINE_TOOLS:
+        for name in (
+            *CAPABILITY_TOOL_FAMILIES["exec"],
+            *CAPABILITY_TOOL_FAMILIES["files"],
+        ):
             policies[name] = "deny"
-        remote_decision: ToolPolicyDecision = "allow" if mounted_machine_count >= 2 else "deny"
-        for name in OAR_REMOTE_MACHINE_TOOLS:
-            policies[name] = remote_decision
+        for name in CAPABILITY_TOOL_FAMILIES["remote_machines"]:
+            policies[name] = "allow"
 
-    cfg = runtime_config if isinstance(runtime_config, Mapping) else {}
+    for family_name in enabled_families:
+        family_tools = CAPABILITY_TOOL_FAMILIES.get(family_name)
+        if family_tools is not None:
+            for name in family_tools:
+                policies[name] = "allow"
+
     raw_overrides = cfg.get("tool_policies")
     if isinstance(raw_overrides, Mapping):
         for tool_name, raw_decision in raw_overrides.items():
@@ -609,6 +702,7 @@ class KalyRuntimeToolExecutor:
         machine_dispatcher: MachineCommandDispatcher,
         artifact_store: ArtifactStore | None = None,
         telemetry: TelemetrySink | None = None,
+        redis: RedisClient | None = None,
         max_keep_awake_seconds: int = 3600,
         custom_handlers: Mapping[str, ToolImpl] | None = None,
         custom_schemas: Sequence[Mapping[str, Any]] = (),
@@ -620,6 +714,7 @@ class KalyRuntimeToolExecutor:
         self._machine_dispatcher = machine_dispatcher
         self._artifact_store = artifact_store
         self._telemetry = telemetry
+        self._redis = redis
         self._max_keep_awake_seconds = max(1, max_keep_awake_seconds)
         self._custom_handlers: dict[str, ToolImpl] = (
             dict(custom_handlers) if custom_handlers is not None else {}
@@ -638,7 +733,8 @@ class KalyRuntimeToolExecutor:
             "search_channel_messages": self._tool_search_channel_messages,
             "list_attached_machines": self._tool_list_attached_machines,
             "machine_keep_awake": self._tool_machine_keep_awake,
-            "create_snapshot": self._tool_create_snapshot,
+            "machine_fork": self._tool_machine_fork,
+            "machine_snapshot": self._tool_machine_snapshot,
             "request_user_approval": self._tool_request_user_approval,
             "upload_artifact": self._tool_upload_artifact,
             "download_artifact": self._tool_download_artifact,
@@ -656,6 +752,36 @@ class KalyRuntimeToolExecutor:
             "remote_machine_files_list": self._tool_machine_files_list,
             "remote_machine_files_read": self._tool_machine_files_read,
             "remote_machine_files_write": self._tool_machine_files_write,
+            "machine_process_spawn": functools.partial(
+                self._tool_machine_process_op, action="spawn", require_rw=True
+            ),
+            "machine_process_inspect": functools.partial(
+                self._tool_machine_process_op, action="inspect", require_rw=False
+            ),
+            "machine_process_wait": functools.partial(
+                self._tool_machine_process_op, action="wait", require_rw=False
+            ),
+            "machine_process_list": functools.partial(
+                self._tool_machine_process_op, action="list", require_rw=False
+            ),
+            "machine_process_input": functools.partial(
+                self._tool_machine_process_op, action="input", require_rw=True
+            ),
+            "machine_process_signal": functools.partial(
+                self._tool_machine_process_op, action="signal", require_rw=True
+            ),
+            "machine_process_kill": functools.partial(
+                self._tool_machine_process_op, action="kill", require_rw=True
+            ),
+            "machine_process_output_read": functools.partial(
+                self._tool_machine_process_op, action="output_read", require_rw=False
+            ),
+            "machine_terminal_screen": functools.partial(
+                self._tool_machine_process_op, action="terminal_screen", require_rw=False
+            ),
+            "machine_terminal_tail": functools.partial(
+                self._tool_machine_process_op, action="terminal_tail", require_rw=False
+            ),
         }
 
     @property
@@ -674,6 +800,7 @@ class KalyRuntimeToolExecutor:
             "discard_draft",
             *BUILTIN_MACHINE_TOOLS,
             *OAR_REMOTE_MACHINE_TOOLS,
+            *PROCESS_RUNTIME_TOOLS,
             *(ARTIFACT_RUNTIME_TOOLS if self._artifact_store is not None else ()),
         )
         defs = [CANONICAL_TOOL_DEFINITIONS[name] for name in extra_names]
@@ -799,7 +926,7 @@ class KalyRuntimeToolExecutor:
     async def _handle_machine_lost(
         self,
         ctx: TunnelContext,
-        mount: ThreadMachine,
+        mount: ThreadMachine | None,
         machine: Machine,
         exc: Exception,
     ) -> dict[str, Any]:
@@ -809,6 +936,7 @@ class KalyRuntimeToolExecutor:
             channel_id: str | None = thread.channel_id
         except Exception:
             channel_id = None
+        alias = mount.alias if mount is not None else None
         await report_machine_lost(
             database=self._database,
             egress_gate=self._egress_gate,
@@ -820,14 +948,14 @@ class KalyRuntimeToolExecutor:
             fencing_token=ctx.fencing_token,
             turn_id=ctx.turn_id or new_id("turn"),
             machine=machine,
-            alias=mount.alias,
+            alias=alias,
             exc=exc,
         )
 
         return {
             "error": "machine_lost",
             "machine_id": machine.machine_id,
-            "alias": mount.alias,
+            "alias": alias,
             "message": str(exc),
         }
 
@@ -1007,6 +1135,7 @@ class KalyRuntimeToolExecutor:
         items: list[dict[str, Any]] = []
         for mount in mounts:
             m = machines_by_id.get(mount.machine_id)
+            caps_dict = extract_static_machine_capabilities(m) if m is not None else None
             items.append(
                 {
                     "machine_id": mount.machine_id,
@@ -1015,25 +1144,43 @@ class KalyRuntimeToolExecutor:
                     "is_execution_host": mount.is_execution_host,
                     "permissions": mount.permissions,
                     "backend_type": m.backend_type if m is not None else None,
+                    "ownership_mode": m.ownership_mode if m is not None else None,
                     "status": m.status if m is not None else None,
+                    "parent_machine_id": m.parent_machine_id if m is not None else None,
                     "base_snapshot_id": m.base_snapshot_id if m is not None else None,
                     "awake_until": (
                         m.awake_until.isoformat() if m is not None and m.awake_until else None
                     ),
+                    "capabilities": caps_dict,
                 }
             )
         return {"thread_id": ctx.thread_id, "machines": items}
+
+    @staticmethod
+    def _machine_capabilities(machine: Machine) -> MachineCapabilities:
+        return MachineCapabilities.from_dict(extract_static_machine_capabilities(machine))
+
+    @staticmethod
+    def _capability_unsupported_error(
+        mount: ThreadMachine, machine: Machine, detail: str
+    ) -> dict[str, Any]:
+        return {
+            "error": "capability_unsupported",
+            "machine_id": machine.machine_id,
+            "alias": mount.alias,
+            "message": f"capability_unsupported: {detail}",
+        }
 
     async def _run_mounted_machine_op(
         self,
         ctx: TunnelContext,
         alias: str | None,
-        op: Callable[[ThreadMachine, Machine], Awaitable[Mapping[str, Any]]],
+        op: Callable[[ThreadMachine, Machine, MachineCapabilities], Awaitable[Mapping[str, Any]]],
         *,
         require_rw: bool = False,
         touch_last_used: bool = True,
     ) -> dict[str, Any]:
-        """Resolve mount, enforce ``rw`` when required, execute ``op``, and handle loss."""
+        """Resolve mount, enforce ``rw`` & capabilities fail-closed, execute ``op``, handle loss."""
         mount, machine = await self._resolve_mounted_machine(ctx.thread_id, alias)
         if require_rw and mount.permissions != "rw":
             return {
@@ -1042,18 +1189,63 @@ class KalyRuntimeToolExecutor:
                 "machine_id": machine.machine_id,
                 "alias": mount.alias,
             }
+        caps = self._machine_capabilities(machine)
         try:
-            res = await op(mount, machine)
+            res = await op(mount, machine, caps)
+        except GatewayHTTPError as exc:
+            if _is_machine_lost_error(exc):
+                return await self._handle_machine_lost(ctx, mount, machine, exc)
+            if exc.status_code == 400 and exc.code == "unsupported":
+                return self._capability_unsupported_error(mount, machine, exc.message)
+            if exc.status_code == 409 and exc.code == "machine_busy":
+                return {
+                    "error": "machine_busy",
+                    "machine_id": machine.machine_id,
+                    "alias": mount.alias,
+                    "message": exc.message,
+                }
+            raise
         except Exception as exc:
             if _is_machine_lost_error(exc):
                 return await self._handle_machine_lost(ctx, mount, machine, exc)
             raise
-        if touch_last_used:
+        if touch_last_used and "error" not in res:
             await touch_machine_last_used(self._database, machine.machine_id)
         out = dict(res)
         out.setdefault("machine_id", machine.machine_id)
-        out["alias"] = mount.alias
+        if "alias" not in out:
+            out["alias"] = mount.alias
         return out
+
+    async def _resolve_machine_arg_or_reject_foreign(
+        self,
+        ctx: TunnelContext,
+        arguments: Mapping[str, Any],
+        *,
+        action_name: str,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """Resolve ``machine`` alias or fail closed on an unmounted/foreign ``machine_id``."""
+        raw_alias = str(arguments["machine"]).strip() if arguments.get("machine") else None
+        raw_mid = str(arguments["machine_id"]).strip() if arguments.get("machine_id") else None
+        if raw_alias or not raw_mid:
+            return raw_alias, None
+        async with self._database.session() as session:
+            mounts = await repositories.list_thread_machines(session, ctx.thread_id)
+            for m in mounts:
+                if m.machine_id == raw_mid:
+                    return m.alias, None
+            machine = await repositories.get_machine(session, raw_mid)
+        if machine is not None and machine.resource_group_id != ctx.resource_group_id:
+            return None, {
+                "error": "permission_denied",
+                "reason": f"cross_group_{action_name}_forbidden",
+                "machine_id": raw_mid,
+            }
+        return None, {
+            "error": "permission_denied",
+            "reason": "machine_not_mounted",
+            "machine_id": raw_mid,
+        }
 
     async def _tool_machine_keep_awake(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
@@ -1062,13 +1254,37 @@ class KalyRuntimeToolExecutor:
         if raw_duration is None:
             raise ValueError("machine_keep_awake requires 'duration_seconds'")
         clamped = min(max(0, int(raw_duration)), self._max_keep_awake_seconds)
-        alias = str(arguments["machine"]) if arguments.get("machine") else None
+        alias, err = await self._resolve_machine_arg_or_reject_foreign(
+            ctx, arguments, action_name="keep_awake"
+        )
+        if err is not None:
+            return err
 
-        async def _op(mount: ThreadMachine, machine: Machine) -> dict[str, Any]:
+        async def _op(
+            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
+        ) -> dict[str, Any]:
+            if machine.resource_group_id != ctx.resource_group_id:
+                return {
+                    "error": "permission_denied",
+                    "reason": "cross_group_keep_awake_forbidden",
+                    "machine_id": machine.machine_id,
+                    "alias": mount.alias,
+                }
+            if machine.ownership_mode == "attached" or not caps.supports_keep_awake:
+                await touch_machine_last_used(self._database, machine.machine_id)
+                return {
+                    "machine_id": machine.machine_id,
+                    "alias": mount.alias,
+                    "supported": False,
+                    "duration_seconds": 0,
+                    "awake_until": None,
+                }
+            before_dispatch_ts = datetime.now(UTC)
             res = await self._machine_dispatcher.keep_awake(
                 machine_id=machine.machine_id,
                 machine_ref=machine.machine_ref,
                 backend_type=machine.backend_type,
+                ownership_mode=machine.ownership_mode,
                 duration_seconds=clamped,
             )
             supported = bool(res.get("supported", True))
@@ -1077,8 +1293,10 @@ class KalyRuntimeToolExecutor:
             if supported:
                 if clamped > 0:
                     raw_until = res.get("awake_until")
-                    if isinstance(raw_until, str) and raw_until:
-                        awake_until_dt = datetime.fromisoformat(raw_until)
+                    if isinstance(raw_until, str) and raw_until.strip():
+                        awake_until_dt = datetime.fromisoformat(raw_until.strip())
+                        if awake_until_dt.tzinfo is None:
+                            awake_until_dt = awake_until_dt.replace(tzinfo=UTC)
                     else:
                         awake_until_dt = now + timedelta(seconds=clamped)
                 async with self._database.session() as session:
@@ -1089,6 +1307,15 @@ class KalyRuntimeToolExecutor:
                         now=now,
                     )
                     await session.commit()
+                if self._redis is not None:
+                    if clamped == 0:
+                        await publish_keep_awake_cancel(self._redis, (machine.machine_id,))
+                    else:
+                        await publish_keep_awake_cancel(
+                            self._redis,
+                            (machine.machine_id,),
+                            replace_before=before_dispatch_ts,
+                        )
                 return {
                     "machine_id": machine.machine_id,
                     "alias": mount.alias,
@@ -1109,24 +1336,253 @@ class KalyRuntimeToolExecutor:
                 "awake_until": machine.awake_until.isoformat() if machine.awake_until else None,
             }
 
-        return await self._run_mounted_machine_op(ctx, alias, _op, touch_last_used=False)
+        return await self._run_mounted_machine_op(
+            ctx, alias, _op, require_rw=True, touch_last_used=False
+        )
 
-    async def _tool_create_snapshot(
+    async def _execute_fork_record(
+        self,
+        ctx: TunnelContext,
+        *,
+        source_machine: Machine,
+        caps: MachineCapabilities,
+        fidelity: str,
+        new_alias: str | None,
+        access_mode: str,
+        clamped_ka: int | None,
+        source_alias: str | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch live fork, persist same-RG child Machine, and optionally mount."""
+        if source_machine.ownership_mode == "attached":
+            return {
+                "error": "capability_unsupported",
+                "machine_id": source_machine.machine_id,
+                "alias": source_alias,
+                "message": "capability_unsupported: attached machines cannot be forked",
+            }
+        if caps.fork_fidelity == "none" or (
+            fidelity == "memory_and_fs" and caps.fork_fidelity != "memory_and_fs"
+        ):
+            target_desc = (
+                f'alias="{source_alias}"'
+                if source_alias
+                else f"machine='{source_machine.machine_id}'"
+            )
+            return {
+                "error": "capability_unsupported",
+                "machine_id": source_machine.machine_id,
+                "alias": source_alias,
+                "message": (
+                    f"capability_unsupported: fork({fidelity}) is not supported on "
+                    f"{target_desc} (fork_fidelity={caps.fork_fidelity})"
+                ),
+            }
+        child_id = new_id("m")
+        # Agent forks are strictly locked to caller's own ResourceGroup (Design 05 §4.1).
+        dispatched = await self._machine_dispatcher.fork_machine(
+            source_machine_id=source_machine.machine_id,
+            source_machine_ref=source_machine.machine_ref,
+            source_backend_type=source_machine.backend_type,
+            source_ownership_mode=source_machine.ownership_mode,
+            target_resource_group_id=ctx.resource_group_id,
+            target_namespace=ctx.namespace,
+            fidelity=fidelity,
+            keep_awake_seconds=clamped_ka,
+            target_machine_id=child_id,
+        )
+        machine_ref = str(dispatched.get("machine_ref") or "")
+        if not machine_ref:
+            raise RuntimeError("fork_machine dispatcher did not return machine_ref")
+        resolved_child_id = str(dispatched.get("machine_id") or child_id)
+        awake_until_dt: datetime | None = None
+        raw_awake = dispatched.get("awake_until")
+        if isinstance(raw_awake, str) and raw_awake.strip():
+            awake_until_dt = datetime.fromisoformat(raw_awake.strip())
+            if awake_until_dt.tzinfo is None:
+                awake_until_dt = awake_until_dt.replace(tzinfo=UTC)
+        elif (
+            clamped_ka is not None
+            and clamped_ka > 0
+            and source_machine.ownership_mode == "managed"
+            and caps.supports_keep_awake
+        ):
+            awake_until_dt = datetime.now(UTC) + timedelta(seconds=clamped_ka)
+        try:
+            async with self._database.session() as session:
+                child = await repositories.create_machine(
+                    session,
+                    resource_group_id=ctx.resource_group_id,
+                    backend_type=source_machine.backend_type,
+                    ownership_mode=source_machine.ownership_mode,  # type: ignore[arg-type]
+                    machine_ref=machine_ref,
+                    machine_id=resolved_child_id,
+                    parent_machine_id=source_machine.machine_id,
+                    access_mode=access_mode,  # type: ignore[arg-type]
+                    allow_cross_group_mount=False,
+                    awake_until=awake_until_dt,
+                )
+                mounted = False
+                if new_alias:
+                    await repositories.mount_machine(
+                        session,
+                        thread_id=ctx.thread_id,
+                        machine_id=child.machine_id,
+                        alias=new_alias,
+                        permissions="rw",
+                    )
+                    mounted = True
+                await session.commit()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await self._machine_dispatcher.retire_machine(
+                    machine_id=resolved_child_id,
+                    machine_ref=machine_ref,
+                    backend_type=source_machine.backend_type,
+                )
+            raise
+        out: dict[str, Any] = {
+            "machine_id": child.machine_id,
+            "parent_machine_id": source_machine.machine_id,
+            "resource_group_id": child.resource_group_id,
+            "backend_type": child.backend_type,
+            "ownership_mode": child.ownership_mode,
+            "access_mode": child.access_mode,
+            "actual_fidelity": dispatched.get("actual_fidelity") or caps.fork_fidelity,
+            "awake_until": (
+                child.awake_until.isoformat() if child.awake_until is not None else None
+            ),
+            "mounted": mounted,
+            "alias": new_alias if mounted else None,
+            "mounted_alias": new_alias if mounted else None,
+        }
+        if source_alias is not None:
+            out["source_alias"] = source_alias
+        return out
+
+    def _parse_optional_keep_awake_seconds(self, raw_ka: Any) -> int | None:
+        if raw_ka is None:
+            return None
+        if isinstance(raw_ka, bool) or not isinstance(raw_ka, int):
+            raise ValueError("keep_awake_seconds must be a non-negative integer")
+        if raw_ka < 0:
+            raise ValueError("keep_awake_seconds must be >= 0")
+        return min(raw_ka, self._max_keep_awake_seconds)
+
+    async def _tool_machine_fork(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
-        alias = str(arguments["machine"]) if arguments.get("machine") else None
-        raw_labels = arguments.get("labels")
-        labels = dict(raw_labels) if isinstance(raw_labels, Mapping) else None
-        return await self._run_mounted_machine_op(
-            ctx,
-            alias,
-            lambda _mount, machine: self._machine_dispatcher.create_snapshot(
+        alias, err = await self._resolve_machine_arg_or_reject_foreign(
+            ctx, arguments, action_name="fork"
+        )
+        if err is not None:
+            return err
+        fidelity = str(arguments.get("fidelity") or "auto")
+        if fidelity not in VALID_REQUESTED_FORK_FIDELITIES:
+            raise ValueError(f"Invalid fork fidelity '{fidelity}'")
+        new_alias = str(arguments["alias"]).strip() if arguments.get("alias") else None
+        clamped_ka = self._parse_optional_keep_awake_seconds(arguments.get("keep_awake_seconds"))
+
+        async def _op(
+            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
+        ) -> dict[str, Any]:
+            if machine.resource_group_id != ctx.resource_group_id:
+                return {
+                    "error": "permission_denied",
+                    "reason": "cross_group_fork_forbidden",
+                    "machine_id": machine.machine_id,
+                    "alias": mount.alias,
+                }
+            return await self._execute_fork_record(
+                ctx,
+                source_machine=machine,
+                caps=caps,
+                fidelity=fidelity,
+                new_alias=new_alias,
+                access_mode=machine.access_mode,
+                clamped_ka=clamped_ka,
+                source_alias=mount.alias,
+            )
+
+        return await self._run_mounted_machine_op(ctx, alias, _op)
+
+    async def _tool_machine_snapshot(
+        self, ctx: TunnelContext, arguments: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        alias, err = await self._resolve_machine_arg_or_reject_foreign(
+            ctx, arguments, action_name="snapshot"
+        )
+        if err is not None:
+            return err
+        fidelity = str(arguments.get("fidelity") or "auto")
+        if fidelity not in VALID_REQUESTED_FORK_FIDELITIES:
+            raise ValueError(f"Invalid snapshot fidelity '{fidelity}'")
+        label = str(arguments["label"]) if arguments.get("label") else None
+        raw_meta = arguments.get("metadata") or arguments.get("labels")
+        meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else None
+
+        async def _op(
+            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
+        ) -> dict[str, Any]:
+            if machine.resource_group_id != ctx.resource_group_id:
+                return {
+                    "error": "permission_denied",
+                    "reason": "cross_group_snapshot_forbidden",
+                    "machine_id": machine.machine_id,
+                    "alias": mount.alias,
+                }
+            if caps.snapshot_fidelity == "none" or (
+                fidelity == "memory_and_fs" and caps.snapshot_fidelity != "memory_and_fs"
+            ):
+                return self._capability_unsupported_error(
+                    mount,
+                    machine,
+                    f"snapshot({fidelity}) is not supported on alias=\"{mount.alias}\" "
+                    f"(snapshot_fidelity={caps.snapshot_fidelity})",
+                )
+            dispatched = await self._machine_dispatcher.create_snapshot(
                 machine_id=machine.machine_id,
                 machine_ref=machine.machine_ref,
                 backend_type=machine.backend_type,
-                metadata=labels,
-            ),
-        )
+                ownership_mode=machine.ownership_mode,
+                fidelity=fidelity,
+                label=label,
+                metadata=meta,
+            )
+            snap_ref = str(dispatched.get("snapshot_ref") or dispatched.get("snapshot_id") or "")
+            actual_fid = str(dispatched.get("actual_fidelity") or caps.snapshot_fidelity)
+            try:
+                async with self._database.session() as session:
+                    record = await repositories.create_snapshot_record(
+                        session,
+                        namespace=ctx.namespace,
+                        resource_group_id=ctx.resource_group_id,
+                        source_machine_id=machine.machine_id,
+                        backend_type=machine.backend_type,
+                        snapshot_ref=snap_ref,
+                        actual_fidelity=actual_fid,  # type: ignore[arg-type]
+                        label=label,
+                        metadata=meta,
+                    )
+                    await session.commit()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await self._machine_dispatcher.delete_snapshot(
+                        snapshot_id=snap_ref,
+                        snapshot_ref=snap_ref,
+                        backend_type=machine.backend_type,
+                        namespace=ctx.namespace,
+                        resource_group_id=ctx.resource_group_id,
+                    )
+                raise
+            return {
+                "snapshot_id": record.snapshot_id,
+                "machine_id": machine.machine_id,
+                "actual_fidelity": record.actual_fidelity,
+                "label": record.label,
+                "created_at": record.created_at.isoformat(),
+            }
+
+        return await self._run_mounted_machine_op(ctx, alias, _op)
 
     async def _tool_request_user_approval(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
@@ -1159,35 +1615,15 @@ class KalyRuntimeToolExecutor:
         )
         digest = hashlib.sha256(data).hexdigest()
 
-        if isinstance(self._artifact_store, LocalFsArtifactStore):
-            artifact_uri = new_artifact_uri()
-            artifact_id = artifact_uri.removeprefix("artifact://")
-            await anyio.to_thread.run_sync(
-                functools.partial(
-                    self._artifact_store.write_blob,
-                    namespace=ctx.namespace,
-                    resource_group_id=ctx.resource_group_id,
-                    artifact_id=artifact_id,
-                    data=data,
-                    filename=filename,
-                    mime=mime,
-                )
-            )
-        else:
-            desc = await self._artifact_store.issue_upload_url(
-                namespace=ctx.namespace,
-                resource_group_id=ctx.resource_group_id,
-                filename=filename,
-                mime=mime,
-            )
-            artifact_uri = desc["artifact_uri"]
-            resp = await self._http.get().request(
-                desc.get("method", "PUT").upper(),
-                desc["upload_url"],
-                content=data,
-                headers={"Content-Type": mime},
-            )
-            resp.raise_for_status()
+        artifact_uri = await write_artifact_blob(
+            self._artifact_store,
+            namespace=ctx.namespace,
+            resource_group_id=ctx.resource_group_id,
+            filename=filename,
+            mime=mime,
+            data=data,
+            http_client=self._http.get(),
+        )
         return {
             "artifact_uri": artifact_uri,
             "filename": filename,
@@ -1205,23 +1641,12 @@ class KalyRuntimeToolExecutor:
         if not artifact_uri:
             raise ValueError("download_artifact requires 'artifact_uri'")
         encoding = str(arguments.get("encoding") or "utf-8").lower()
-        if isinstance(self._artifact_store, LocalFsArtifactStore):
-            data, meta = await anyio.to_thread.run_sync(
-                functools.partial(
-                    self._artifact_store.read_blob,
-                    namespace=ctx.namespace,
-                    artifact_uri=artifact_uri,
-                )
-            )
-        else:
-            url = await self._artifact_store.issue_download_url(
-                namespace=ctx.namespace,
-                artifact_uri=artifact_uri,
-            )
-            resp = await self._http.get().get(url)
-            resp.raise_for_status()
-            data = resp.content
-            meta = {"mime": resp.headers.get("content-type", "application/octet-stream")}
+        data, meta = await read_artifact_blob(
+            self._artifact_store,
+            namespace=ctx.namespace,
+            artifact_uri=artifact_uri,
+            http_client=self._http.get(),
+        )
         content_out = (
             base64.b64encode(data).decode("ascii")
             if encoding == "base64"
@@ -1242,28 +1667,193 @@ class KalyRuntimeToolExecutor:
     async def _tool_create_machine(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
+        if "snapshot_ref" in arguments:
+            raise ValueError(
+                "Legacy 'snapshot_ref' is removed; pass source={'kind': 'snapshot', "
+                "'snapshot_id': ...}"
+            )
         backend_type = str(arguments.get("backend_type") or "local").strip()
-        snapshot_ref = str(arguments["snapshot_ref"]) if arguments.get("snapshot_ref") else None
+        ownership_mode = str(arguments.get("ownership_mode") or "managed").strip()
+        if ownership_mode not in VALID_OWNERSHIP_MODES:
+            raise ValueError(f"Invalid ownership_mode '{ownership_mode}'")
+        raw_source = arguments.get("source")
+        if raw_source is not None and not isinstance(raw_source, Mapping):
+            raise ValueError("create_machine 'source' must be an object or null")
+        source = dict(raw_source) if isinstance(raw_source, Mapping) else None
+        if source is not None:
+            if "snapshot_ref" in source:
+                raise ValueError(
+                    "Legacy 'snapshot_ref' is removed; use source.snapshot_id"
+                )
+            if ownership_mode == "attached":
+                raise ValueError(
+                    "Attached machines cannot be derived from a machine or snapshot source"
+                )
+            source_kind = source.get("kind")
+            if source_kind not in ("snapshot", "machine"):
+                raise ValueError(
+                    f"Invalid source.kind '{source_kind}'; expected 'machine' or 'snapshot'"
+                )
         alias = str(arguments["alias"]).strip() if arguments.get("alias") else None
         access_mode = str(arguments.get("access_mode") or "concurrent")
         if access_mode not in VALID_MACHINE_ACCESS_MODES:
             raise ValueError(f"Invalid access_mode '{access_mode}'")
+        clamped_ka = self._parse_optional_keep_awake_seconds(arguments.get("keep_awake_seconds"))
+        effective_keep_awake = None if ownership_mode == "attached" else clamped_ka
 
-        # Pre-generate machine_id so backend, keep-awake leases, DB row, and compensating
-        # retire all reference the identical Machine identifier.
+        resolved_source: dict[str, Any] | None = None
+        base_snapshot_id: str | None = None
+        if source is not None and source.get("kind") == "snapshot":
+            snap_id = str(source.get("snapshot_id") or "").strip()
+            if not snap_id:
+                raise ValueError("source.snapshot_id is required when source.kind == 'snapshot'")
+            async with self._database.session() as session:
+                snap = await repositories.get_snapshot_record(session, snap_id)
+                if snap is None or snap.namespace != ctx.namespace:
+                    raise NotFoundError(
+                        f"Snapshot '{snap_id}' not found", details={"snapshot_id": snap_id}
+                    )
+                if snap.resource_group_id != ctx.resource_group_id:
+                    raise ForbiddenError(
+                        f"Thread '{ctx.thread_id}' cannot derive from Snapshot '{snap_id}' "
+                        f"owned by another ResourceGroup '{snap.resource_group_id}'",
+                        code="cross_group_snapshot_forbidden",
+                        details={
+                            "snapshot_id": snap_id,
+                            "owner_rg": snap.resource_group_id,
+                            "caller_rg": ctx.resource_group_id,
+                        },
+                    )
+                base_snapshot_id = snap.snapshot_id
+                resolved_source = {
+                    "kind": "snapshot",
+                    "snapshot_id": snap.snapshot_id,
+                    "snapshot_ref": snap.snapshot_ref,
+                    "actual_fidelity": snap.actual_fidelity,
+                    "backend_type": snap.backend_type,
+                }
+        elif source is not None and source.get("kind") == "machine":
+            src_mid = str(source.get("machine_id") or "").strip()
+            if not src_mid:
+                raise ValueError("source.machine_id is required when source.kind == 'machine'")
+            # Fail closed (including empty ctx.tool_policies): live-forking via create_machine
+            # requires effective policy (stricter of create_machine and machine_fork) == "allow".
+            eff_policy = resolve_effective_tool_policy(
+                ctx.tool_policies, "create_machine", arguments
+            )
+            if eff_policy != "allow":
+                raise ForbiddenError(
+                    "create_machine(source.kind='machine') requires 'create_machine' and "
+                    "'machine_fork' tool policies to be 'allow'",
+                    code="policy_denied",
+                    details={
+                        "tool_name": "machine_fork",
+                        "policy": eff_policy,
+                    },
+                )
+            fidelity = str(source.get("fidelity") or "auto")
+            if fidelity not in VALID_REQUESTED_FORK_FIDELITIES:
+                raise ValueError(f"Invalid fork fidelity '{fidelity}'")
+            async with self._database.session() as session:
+                src_machine = await repositories.get_machine(session, src_mid)
+                if src_machine is None or src_machine.namespace != ctx.namespace:
+                    raise NotFoundError(
+                        f"Machine '{src_mid}' not found", details={"machine_id": src_mid}
+                    )
+                if src_machine.resource_group_id != ctx.resource_group_id:
+                    raise ForbiddenError(
+                        f"Thread '{ctx.thread_id}' cannot fork Machine '{src_mid}' owned by "
+                        f"another ResourceGroup '{src_machine.resource_group_id}'",
+                        code="cross_group_fork_forbidden",
+                        details={
+                            "machine_id": src_mid,
+                            "owner_rg": src_machine.resource_group_id,
+                            "caller_rg": ctx.resource_group_id,
+                        },
+                    )
+                if src_machine.status != "active":
+                    raise ConflictError(
+                        f"Machine '{src_mid}' is '{src_machine.status}'",
+                        code="invalid_state",
+                        details={"machine_id": src_mid, "status": src_machine.status},
+                    )
+                if src_machine.ownership_mode == "attached":
+                    raise ValueError(
+                        "Attached machines cannot be forked via "
+                        "create_machine(source.kind='machine')"
+                    )
+                if (
+                    "backend_type" in arguments
+                    and arguments["backend_type"] is not None
+                    and backend_type != src_machine.backend_type
+                ):
+                    raise ValueError(
+                        f"Cannot live-fork backend '{src_machine.backend_type}' "
+                        f"into '{backend_type}'"
+                    )
+                mounts = await repositories.list_thread_machines(session, ctx.thread_id)
+                src_mount = next((m for m in mounts if m.machine_id == src_mid), None)
+            caps = self._machine_capabilities(src_machine)
+            try:
+                fork_out = await self._execute_fork_record(
+                    ctx,
+                    source_machine=src_machine,
+                    caps=caps,
+                    fidelity=fidelity,
+                    new_alias=alias,
+                    access_mode=access_mode,
+                    clamped_ka=clamped_ka,
+                    source_alias=src_mount.alias if src_mount is not None else None,
+                )
+            except GatewayHTTPError as exc:
+                if _is_machine_lost_error(exc):
+                    return await self._handle_machine_lost(ctx, src_mount, src_machine, exc)
+                if exc.status_code == 400 and exc.code == "unsupported":
+                    return {
+                        "error": "capability_unsupported",
+                        "machine_id": src_machine.machine_id,
+                        "alias": src_mount.alias if src_mount is not None else None,
+                        "message": f"capability_unsupported: {exc.message}",
+                    }
+                if exc.status_code == 409 and exc.code == "machine_busy":
+                    return {
+                        "error": "machine_busy",
+                        "machine_id": src_machine.machine_id,
+                        "alias": src_mount.alias if src_mount is not None else None,
+                        "message": exc.message,
+                    }
+                raise
+            except Exception as exc:
+                if _is_machine_lost_error(exc):
+                    return await self._handle_machine_lost(ctx, src_mount, src_machine, exc)
+                raise
+            if "error" not in fork_out:
+                await touch_machine_last_used(self._database, src_machine.machine_id)
+            return fork_out
+
         allocated_machine_id = new_id("m")
         dispatched = await self._machine_dispatcher.create_machine(
             resource_group_id=ctx.resource_group_id,
             namespace=ctx.namespace,
             backend_type=backend_type,
-            snapshot_ref=snapshot_ref,
+            ownership_mode=ownership_mode,
+            source=source,
+            resolved_source=resolved_source,
             access_mode=access_mode,
+            keep_awake_seconds=effective_keep_awake,
             options={"machine_id": allocated_machine_id},
         )
         machine_ref = str(dispatched.get("machine_ref") or "")
         if not machine_ref:
             raise RuntimeError("create_machine dispatcher did not return machine_ref")
         resolved_machine_id = str(dispatched.get("machine_id") or allocated_machine_id)
+        awake_until_dt: datetime | None = None
+        if ownership_mode != "attached":
+            raw_awake = dispatched.get("awake_until")
+            if isinstance(raw_awake, str) and raw_awake.strip():
+                awake_until_dt = datetime.fromisoformat(raw_awake.strip())
+                if awake_until_dt.tzinfo is None:
+                    awake_until_dt = awake_until_dt.replace(tzinfo=UTC)
 
         try:
             async with self._database.session() as session:
@@ -1271,12 +1861,13 @@ class KalyRuntimeToolExecutor:
                     session,
                     resource_group_id=ctx.resource_group_id,
                     backend_type=backend_type,
+                    ownership_mode=ownership_mode,  # type: ignore[arg-type]
                     machine_ref=machine_ref,
                     machine_id=resolved_machine_id,
-                    base_snapshot_id=dispatched.get("base_snapshot_id") or snapshot_ref,
+                    base_snapshot_id=base_snapshot_id or dispatched.get("base_snapshot_id"),
                     access_mode=access_mode,  # type: ignore[arg-type]
-                    # Enforce same-RG non-shareable machines from agent tools (Design 05 §4.1).
                     allow_cross_group_mount=False,
+                    awake_until=awake_until_dt,
                 )
                 mounted = False
                 if alias:
@@ -1290,21 +1881,26 @@ class KalyRuntimeToolExecutor:
                     mounted = True
                 await session.commit()
         except BaseException:
-            try:
-                await self._machine_dispatcher.retire_machine(
-                    machine_id=resolved_machine_id,
-                    machine_ref=machine_ref,
-                    backend_type=backend_type,
-                )
-            except Exception:
-                logger.warning("Compensating destroy after create_machine DB failure failed")
+            if ownership_mode == "managed":
+                try:
+                    await self._machine_dispatcher.retire_machine(
+                        machine_id=resolved_machine_id,
+                        machine_ref=machine_ref,
+                        backend_type=backend_type,
+                    )
+                except Exception:
+                    logger.warning("Compensating destroy after create_machine DB failure failed")
             raise
 
         return {
             "machine_id": machine.machine_id,
             "resource_group_id": machine.resource_group_id,
             "backend_type": machine.backend_type,
+            "ownership_mode": machine.ownership_mode,
             "base_snapshot_id": machine.base_snapshot_id,
+            "awake_until": (
+                machine.awake_until.isoformat() if machine.awake_until is not None else None
+            ),
             "mounted": mounted,
             "alias": alias if mounted else None,
         }
@@ -1320,6 +1916,22 @@ class KalyRuntimeToolExecutor:
         if permissions not in VALID_MOUNT_PERMISSIONS:
             raise ValueError(f"Invalid mount permissions '{permissions}'")
         async with self._database.session() as session:
+            machine = await repositories.get_machine(session, machine_id)
+            if machine is None:
+                raise NotFoundError(
+                    f"Machine '{machine_id}' not found", details={"machine_id": machine_id}
+                )
+            if machine.resource_group_id != ctx.resource_group_id:
+                raise ForbiddenError(
+                    f"Thread '{ctx.thread_id}' cannot attach Machine '{machine_id}' owned by "
+                    f"another ResourceGroup '{machine.resource_group_id}'",
+                    code="cross_group_attach_forbidden",
+                    details={
+                        "machine_id": machine_id,
+                        "owner_rg": machine.resource_group_id,
+                        "caller_rg": ctx.resource_group_id,
+                    },
+                )
             mount = await repositories.mount_machine(
                 session,
                 thread_id=ctx.thread_id,
@@ -1375,20 +1987,37 @@ class KalyRuntimeToolExecutor:
             res = await repositories.retire_machine(session, machine_id)
             machine_ref = res.machine.machine_ref
             backend_type = res.machine.backend_type
+            ownership_mode = res.machine.ownership_mode
             status = res.machine.status
             await session.commit()
 
-        # Best-effort physical destroy; Worker GC handles retries if unavailable.
-        try:
-            await self._machine_dispatcher.retire_machine(
-                machine_id=machine_id,
-                machine_ref=machine_ref,
-                backend_type=backend_type,
-            )
-        except Exception:
-            logger.info("Best-effort retire_machine for '%s' deferred to Worker GC", machine_id)
+        if self._redis is not None:
+            await publish_keep_awake_cancel(self._redis, (machine_id,))
 
-        return {"machine_id": machine_id, "status": status, "retired": True}
+        try:
+            if ownership_mode == "attached":
+                await self._machine_dispatcher.detach_machine(
+                    machine_id=machine_id,
+                    machine_ref=machine_ref,
+                    backend_type=backend_type,
+                )
+            else:
+                await self._machine_dispatcher.retire_machine(
+                    machine_id=machine_id,
+                    machine_ref=machine_ref,
+                    backend_type=backend_type,
+                    ownership_mode=ownership_mode,
+                )
+        except Exception:
+            logger.info("Best-effort retire/detach for '%s' deferred", machine_id)
+
+        return {
+            "machine_id": machine_id,
+            "ownership_mode": ownership_mode,
+            "status": status,
+            "retired": status == "retired",
+            "detached": status == "detached",
+        }
 
     async def _tool_update_channel_members(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
@@ -1450,7 +2079,7 @@ class KalyRuntimeToolExecutor:
         return await self._tool_reply_to(ctx, delegated)
 
     # ------------------------------------------------------------------
-    # Shared Workspace Tools (machine_* and remote_machine_*)
+    # Shared Workspace & Layer-3 Process Tools (Fail-Closed Capability Checks)
     # ------------------------------------------------------------------
 
     async def _tool_machine_exec(
@@ -1470,10 +2099,11 @@ class KalyRuntimeToolExecutor:
         return await self._run_mounted_machine_op(
             ctx,
             alias,
-            lambda _mount, machine: self._machine_dispatcher.exec_machine(
+            lambda _mount, machine, _caps: self._machine_dispatcher.exec_machine(
                 machine_id=machine.machine_id,
                 machine_ref=machine.machine_ref,
                 backend_type=machine.backend_type,
+                ownership_mode=machine.ownership_mode,
                 cmd=cmd,
                 cwd=cwd,
                 env=env,
@@ -1487,16 +2117,26 @@ class KalyRuntimeToolExecutor:
     ) -> dict[str, Any]:
         path = str(arguments.get("path") or ".")
         alias = str(arguments["machine"]) if arguments.get("machine") else None
-        return await self._run_mounted_machine_op(
-            ctx,
-            alias,
-            lambda _mount, machine: self._machine_dispatcher.list_files(
+
+        async def _op(
+            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
+        ) -> Mapping[str, Any]:
+            if not caps.files.enabled or not caps.files.supports_list:
+                return self._capability_unsupported_error(
+                    mount,
+                    machine,
+                    f"files.list is not supported on alias=\"{mount.alias}\" "
+                    f"(via={caps.files.via}, supports_list={caps.files.supports_list})",
+                )
+            return await self._machine_dispatcher.list_files(
                 machine_id=machine.machine_id,
                 machine_ref=machine.machine_ref,
                 backend_type=machine.backend_type,
+                ownership_mode=machine.ownership_mode,
                 path=path,
-            ),
-        )
+            )
+
+        return await self._run_mounted_machine_op(ctx, alias, _op)
 
     async def _tool_machine_files_read(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
@@ -1507,18 +2147,27 @@ class KalyRuntimeToolExecutor:
         alias = str(arguments["machine"]) if arguments.get("machine") else None
         offset = int(arguments["offset"]) if arguments.get("offset") is not None else None
         limit = int(arguments["limit"]) if arguments.get("limit") is not None else None
-        return await self._run_mounted_machine_op(
-            ctx,
-            alias,
-            lambda _mount, machine: self._machine_dispatcher.read_file(
+
+        async def _op(
+            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
+        ) -> Mapping[str, Any]:
+            if not caps.files.enabled:
+                return self._capability_unsupported_error(
+                    mount,
+                    machine,
+                    f"files.read is not supported on alias=\"{mount.alias}\" (files=disabled)",
+                )
+            return await self._machine_dispatcher.read_file(
                 machine_id=machine.machine_id,
                 machine_ref=machine.machine_ref,
                 backend_type=machine.backend_type,
+                ownership_mode=machine.ownership_mode,
                 path=path,
                 offset=offset,
                 limit=limit,
-            ),
-        )
+            )
+
+        return await self._run_mounted_machine_op(ctx, alias, _op)
 
     async def _tool_machine_files_write(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
@@ -1529,26 +2178,92 @@ class KalyRuntimeToolExecutor:
             raise ValueError("machine_files_write requires non-empty 'path' and string 'content'")
         alias = str(arguments["machine"]) if arguments.get("machine") else None
         create_dirs = bool(arguments.get("create_dirs", True))
-        return await self._run_mounted_machine_op(
-            ctx,
-            alias,
-            lambda _mount, machine: self._machine_dispatcher.write_file(
+
+        async def _op(
+            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
+        ) -> Mapping[str, Any]:
+            if not caps.files.enabled or caps.files.mode == "ro":
+                return self._capability_unsupported_error(
+                    mount,
+                    machine,
+                    f"files.write is not supported on alias=\"{mount.alias}\" "
+                    f"(files.enabled={caps.files.enabled}, mode={caps.files.mode})",
+                )
+            return await self._machine_dispatcher.write_file(
                 machine_id=machine.machine_id,
                 machine_ref=machine.machine_ref,
                 backend_type=machine.backend_type,
+                ownership_mode=machine.ownership_mode,
                 path=path,
                 content=content,
                 create_dirs=create_dirs,
-            ),
-            require_rw=True,
-        )
+            )
+
+        return await self._run_mounted_machine_op(ctx, alias, _op, require_rw=True)
+
+    async def _tool_machine_process_op(
+        self,
+        ctx: TunnelContext,
+        arguments: Mapping[str, Any],
+        *,
+        action: str,
+        require_rw: bool,
+    ) -> dict[str, Any]:
+        alias = str(arguments["machine"]) if arguments.get("machine") else None
+
+        async def _op(
+            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
+        ) -> Mapping[str, Any]:
+            procs = caps.processes
+            if not bool(procs.get("enabled", False)):
+                return self._capability_unsupported_error(
+                    mount,
+                    machine,
+                    f"process.{action} is not supported on alias=\"{mount.alias}\" "
+                    "(processes=disabled)",
+                )
+            raw_term = procs.get("terminal")
+            terminal_caps: Mapping[str, Any] = raw_term if isinstance(raw_term, Mapping) else {}
+            raw_out = procs.get("output")
+            output_caps: Mapping[str, Any] = raw_out if isinstance(raw_out, Mapping) else {}
+            if action == "terminal_screen" and not bool(terminal_caps.get("screen", False)):
+                return self._capability_unsupported_error(
+                    mount,
+                    machine,
+                    f"terminal.screen is not supported on alias=\"{mount.alias}\"",
+                )
+            if action == "terminal_tail" and not bool(terminal_caps.get("tail", False)):
+                return self._capability_unsupported_error(
+                    mount,
+                    machine,
+                    f"terminal.tail is not supported on alias=\"{mount.alias}\"",
+                )
+            if action == "output_read" and not bool(output_caps.get("read", False)):
+                return self._capability_unsupported_error(
+                    mount,
+                    machine,
+                    f"process.output.read is not supported on alias=\"{mount.alias}\"",
+                )
+            params = {k: v for k, v in arguments.items() if k != "machine"}
+            return await self._machine_dispatcher.process_operation(
+                machine_id=machine.machine_id,
+                machine_ref=machine.machine_ref,
+                backend_type=machine.backend_type,
+                ownership_mode=machine.ownership_mode,
+                action=action,
+                params=params,
+            )
+
+        return await self._run_mounted_machine_op(ctx, alias, _op, require_rw=require_rw)
 
 
 __all__ = [
     "ARTIFACT_RUNTIME_TOOLS",
     "BUILTIN_MACHINE_TOOLS",
     "CANONICAL_TOOL_DEFINITIONS",
+    "CAPABILITY_TOOL_FAMILIES",
     "OAR_REMOTE_MACHINE_TOOLS",
+    "PROCESS_RUNTIME_TOOLS",
     "STANDARD_LOOP_TOOLS",
     "KalyRuntimeToolExecutor",
     "build_effective_tool_policies",

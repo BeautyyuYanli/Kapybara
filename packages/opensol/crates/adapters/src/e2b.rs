@@ -10,8 +10,9 @@ use std::{
 
 use async_trait::async_trait;
 use opensol_core::{
-    CreateOptions, Error, ErrorKind, Result, SandboxInfo, SandboxManager,
-    SandboxManagerCapabilities, SandboxRef, SandboxSpec, SandboxState, raw::SandboxManagerAccess,
+    CreateOptions, Error, ErrorKind, ExposedEndpoint, ForkCapabilities, Result, SandboxInfo,
+    SandboxManager, SandboxManagerCapabilities, SandboxRef, SandboxSpec, SandboxState,
+    raw::SandboxManagerAccess,
 };
 use reqwest::{Client, Method, Url, header::HeaderValue};
 use serde::Deserialize;
@@ -110,7 +111,122 @@ struct Sandbox {
     #[serde(default)]
     envd_access_token: Option<String>,
     #[serde(default)]
+    traffic_access_token: Option<String>,
+    #[serde(default)]
+    end_at: Option<String>,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default)]
     metadata: BTreeMap<String, String>,
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn validate_sandbox_domain<'a>(domain: &'a str, operation: &str) -> Result<&'a str> {
+    if domain.is_empty()
+        || domain.len() > 253
+        || domain != domain.trim()
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, ':' | '@' | '?' | '#' | '\\' | '/' | '\0')
+        })
+        || !domain.split('.').all(is_valid_dns_label)
+    {
+        return Err(Error::invalid(
+            "e2b",
+            operation,
+            "sandbox_domain must be a valid hostname",
+        ));
+    }
+    let expected_host = domain.to_ascii_lowercase();
+    let probe = format!("https://{expected_host}");
+    let parsed = http::endpoint(&probe, "e2b")
+        .map_err(|_| Error::invalid("e2b", operation, "sandbox_domain must be a valid hostname"))?;
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.path() != "/"
+        || parsed.host_str() != Some(expected_host.as_str())
+    {
+        return Err(Error::invalid(
+            "e2b",
+            operation,
+            "sandbox_domain must be a valid hostname",
+        ));
+    }
+    Ok(domain)
+}
+
+fn validate_sandbox_id_label<'a>(sandbox_id: &'a str, operation: &str) -> Result<&'a str> {
+    if sandbox_id.is_empty()
+        || sandbox_id.len() > 63
+        || sandbox_id.starts_with('-')
+        || sandbox_id.ends_with('-')
+        || !sandbox_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(Error::invalid(
+            "e2b",
+            operation,
+            "sandbox_id must be a single valid hostname label",
+        ));
+    }
+    Ok(sandbox_id)
+}
+
+fn build_sandbox_service_url(
+    port: u16,
+    sandbox_id: &str,
+    raw_domain: &str,
+    operation: &str,
+) -> Result<String> {
+    let id = validate_sandbox_id_label(sandbox_id, operation)?;
+    let domain = validate_sandbox_domain(raw_domain, operation)?;
+    let first_label = format!("{port}-{id}");
+    if first_label.len() > 63 {
+        return Err(Error::invalid(
+            "e2b",
+            operation,
+            "sandbox service hostname label exceeds 63 bytes",
+        ));
+    }
+    let expected_host = format!("{first_label}.{domain}").to_ascii_lowercase();
+    if expected_host.len() > 253 {
+        return Err(Error::invalid(
+            "e2b",
+            operation,
+            "sandbox service hostname exceeds 253 bytes",
+        ));
+    }
+    let url = format!("https://{first_label}.{domain}");
+    let parsed = http::endpoint(&url, "e2b")?;
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.path() != "/"
+        || parsed.host_str() != Some(expected_host.as_str())
+    {
+        return Err(response_error(operation));
+    }
+    Ok(url)
 }
 
 impl E2bSandboxManager {
@@ -126,6 +242,7 @@ impl E2bSandboxManager {
                 "positive request timeout is required",
             ));
         }
+        validate_sandbox_domain(&config.sandbox_domain, "configure")?;
         if let Some(endpoint) = &config.envd_endpoint {
             http::endpoint(endpoint, "e2b")?;
         }
@@ -203,18 +320,24 @@ impl E2bSandboxManager {
         if sandbox.sandbox_id != resource.id {
             return Err(response_error("envd"));
         }
-        let domain = sandbox
-            .domain
-            .as_deref()
-            .unwrap_or(&self.config.sandbox_domain);
-        let endpoint = self
-            .config
-            .envd_endpoint
-            .clone()
-            .unwrap_or_else(|| format!("https://49983-{}.{}", sandbox.sandbox_id, domain));
+        let endpoint = match &self.config.envd_endpoint {
+            Some(configured) => configured.clone(),
+            None => {
+                let raw_domain = sandbox
+                    .domain
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(&self.config.sandbox_domain);
+                build_sandbox_service_url(49983, &sandbox.sandbox_id, raw_domain, "envd")
+                    .map_err(|_| response_error("envd"))?
+            }
+        };
         let mut config = EnvdConfig::new(endpoint);
         config.sandbox_id = Some(sandbox.sandbox_id);
-        config.access_token = sandbox.envd_access_token.map(Secret::new);
+        config.access_token = sandbox
+            .envd_access_token
+            .filter(|value| !value.is_empty())
+            .map(Secret::new);
         config.request_timeout = self.config.request_timeout;
         Envd::with_client(config, self.client.clone())
     }
@@ -242,6 +365,26 @@ fn sandbox_info(sandbox: Sandbox) -> SandboxInfo {
         labels: sandbox.metadata,
         state,
         native_state,
+        expires_at: sandbox.end_at.filter(|value| !value.is_empty()),
+        idle_timeout_seconds: sandbox.timeout,
+    }
+}
+
+pub(crate) fn e2b_sandbox_manager_capabilities() -> SandboxManagerCapabilities {
+    SandboxManagerCapabilities {
+        sandbox: opensol_core::SandboxCapabilities {
+            fork: Some(ForkCapabilities {
+                preserves_memory: true,
+                supports_immutable_point: false,
+            }),
+            stop: Some(opensol_core::StopCapabilities {
+                preserves_memory: true,
+            }),
+            set_timeout: true,
+            port_exposure: true,
+            ..SandboxManagerCapabilities::BASIC.sandbox
+        },
+        ..SandboxManagerCapabilities::BASIC
     }
 }
 
@@ -251,16 +394,7 @@ impl SandboxManagerAccess for E2bSandboxManager {
         "e2b"
     }
     fn capabilities(&self) -> SandboxManagerCapabilities {
-        SandboxManagerCapabilities {
-            sandbox: opensol_core::SandboxCapabilities {
-                fork: true,
-                stop: Some(opensol_core::StopCapabilities {
-                    preserves_memory: true,
-                }),
-                ..SandboxManagerCapabilities::BASIC.sandbox
-            },
-            ..SandboxManagerCapabilities::BASIC
-        }
+        e2b_sandbox_manager_capabilities()
     }
 
     async fn list(&self) -> Result<Vec<SandboxInfo>> {
@@ -420,5 +554,61 @@ impl SandboxManagerAccess for E2bSandboxManager {
         }
         let sandbox = self.sandbox(result.get("sandbox").cloned(), "fork")?;
         Ok(SandboxRef::new("e2b", sandbox.sandbox_id))
+    }
+
+    async fn set_timeout(&self, resource: &SandboxRef, timeout: Duration) -> Result<()> {
+        let secs = timeout
+            .as_secs()
+            .saturating_add(u64::from(timeout.subsec_nanos() > 0));
+        if secs == 0 || secs > i32::MAX as u64 {
+            return Err(Error::invalid(
+                "e2b",
+                "set_timeout",
+                "timeout seconds must be positive and fit in 32-bit integer",
+            ));
+        }
+        self.request(
+            Method::POST,
+            &["sandboxes", &resource.id, "timeout"],
+            Some(json!({ "timeout": secs as u32 })),
+            "set_timeout",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn expose_port(&self, resource: &SandboxRef, port: u16) -> Result<ExposedEndpoint> {
+        let sandbox = self.sandbox(
+            self.request(
+                Method::GET,
+                &["sandboxes", &resource.id],
+                None,
+                "expose_port",
+            )
+            .await?,
+            "expose_port",
+        )?;
+        if sandbox.sandbox_id != resource.id {
+            return Err(response_error("expose_port"));
+        }
+        let raw_domain = sandbox
+            .domain
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&self.config.sandbox_domain);
+        let url = build_sandbox_service_url(port, &sandbox.sandbox_id, raw_domain, "expose_port")
+            .map_err(|_| response_error("expose_port"))?;
+        let mut headers = BTreeMap::new();
+        if let Some(token) = sandbox
+            .traffic_access_token
+            .filter(|value| !value.is_empty())
+        {
+            headers.insert("e2b-traffic-access-token".into(), token);
+        }
+        Ok(ExposedEndpoint {
+            url,
+            headers,
+            tls_ca: None,
+        })
     }
 }

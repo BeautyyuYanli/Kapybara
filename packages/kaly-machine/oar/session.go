@@ -72,7 +72,6 @@ type Session struct {
 	sessionDir string
 	pid        int
 	pgid       int
-	landlock   LandlockStatus
 	log        *log.Logger
 
 	stdin       *os.File
@@ -94,7 +93,6 @@ func newSession(
 	id, threadID, tunnelID, sessionDir string,
 	cmd *exec.Cmd,
 	stdinW, stdoutR, stderrR *os.File,
-	landlock LandlockStatus,
 	maxEvents, maxLineBytes int,
 	logger *log.Logger,
 ) *Session {
@@ -116,7 +114,6 @@ func newSession(
 		sessionDir: sessionDir,
 		pid:        pid,
 		pgid:       pid, // spawned with Setpgid: true -> pgid == pid
-		landlock:   landlock,
 		log:        logger,
 		stdin:      stdinW,
 		events:     make([]Event, 0, min(maxEvents, 64)),
@@ -172,9 +169,6 @@ func waitOrForceClose(ctx context.Context, done <-chan struct{}, r *os.File) {
 // ID returns the session's 32-char lowercase hex identifier.
 func (s *Session) ID() string { return s.id }
 
-// Landlock returns the Landlock probe/application result recorded at spawn.
-func (s *Session) Landlock() LandlockStatus { return s.landlock }
-
 // IsClosed reports whether the runner has exited and closed its event log.
 func (s *Session) IsClosed() bool {
 	s.mu.Lock()
@@ -196,7 +190,6 @@ func (s *Session) Snapshot() CreateSessionResponse {
 		PID:        s.pid,
 		PGID:       s.pgid,
 		Status:     status,
-		Landlock:   s.landlock,
 	}
 }
 

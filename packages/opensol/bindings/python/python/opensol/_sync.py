@@ -6,7 +6,7 @@ no I/O. Blocking calls drive the same Rust core without running a Python loop.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from . import _native
 from ._async import AsyncBackend, AsyncConnection, AsyncProcessManager, AsyncSandboxManager
@@ -33,7 +33,7 @@ class Backend(_RuntimeBackend):
 
 
 class Connection(_RuntimeConnection):
-    """Completed commands on a fixed target; no physical long-lived connection is promised."""
+    """Completed commands and capability-gated byte/archive transfers on a fixed target."""
 
     def __init__(self, source: BackendConfig | AsyncBackend | Backend, *, target: _native.SandboxRef | None = None) -> None:
         self._async = AsyncConnection(source, target=target)
@@ -58,13 +58,58 @@ class Connection(_RuntimeConnection):
 
     def exec(self, argv: Sequence[str], *, cwd: str | None = None,
              env: dict[str, str] | None = None, stdin: bytes = b"",
-             timeout: float | None = None) -> _native.ExecResult:
-        return self._native.exec(argv, cwd=cwd, env=env, stdin=stdin, timeout=timeout)
+             timeout: float | None = None,
+             max_output_bytes: int | None = None) -> _native.ExecResult:
+        return self._native.exec(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=stdin,
+            timeout=timeout,
+            max_output_bytes=max_output_bytes,
+        )
 
     def shell(self, script: str, *, cwd: str | None = None,
               env: dict[str, str] | None = None, stdin: bytes = b"",
-              timeout: float | None = None) -> _native.ExecResult:
-        return self._native.shell(script, cwd=cwd, env=env, stdin=stdin, timeout=timeout)
+              timeout: float | None = None,
+              max_output_bytes: int | None = None) -> _native.ExecResult:
+        return self._native.shell(
+            script,
+            cwd=cwd,
+            env=env,
+            stdin=stdin,
+            timeout=timeout,
+            max_output_bytes=max_output_bytes,
+        )
+
+    def download_file(self, path: str) -> bytes:
+        return self._native.download_file(path)
+
+    def upload_file(self, path: str, data: bytes) -> None:
+        self._native.upload_file(path, data)
+
+    def export_archive(self, path: str) -> _native.ByteStream:
+        return self._native.export_archive(path)
+
+    def import_archive(
+        self,
+        path: str,
+        archive: bytes | bytearray | memoryview | Iterable[bytes],
+    ) -> None:
+        if isinstance(archive, str) or not isinstance(
+            archive, (bytes, bytearray, memoryview, Iterable)
+        ):
+            raise TypeError("archive must be bytes or an iterable of bytes, not str")
+        self._native._validate_import_archive(path)
+        if isinstance(archive, (bytes, bytearray, memoryview)):
+            chunks = [bytes(archive)]
+        else:
+            chunks = []
+            for chunk in archive:
+                if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                    raise TypeError("archive chunks must be bytes-like objects")
+                chunks.append(bytes(chunk))
+        self._native.import_archive(path, chunks)
 
 
 class SandboxManager:

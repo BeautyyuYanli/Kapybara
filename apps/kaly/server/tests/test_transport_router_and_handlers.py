@@ -572,7 +572,7 @@ async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_execu
         handlers={
             "list_attached_machines": handle_list_machines,
             "create_machine": handle_create_machine,
-            "create_snapshot": handle_broken,
+            "machine_keep_awake": handle_broken,
         },
         approval_handler=handle_approval,
     )
@@ -646,9 +646,9 @@ async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_execu
     )
     assert st_notif == 202
 
-    # 3. tools/list reflects exact 8 standard + 6 policy-gated catalog + overrides.
-    assert len(STANDARD_RUNTIME_TOOLS) == 8
-    assert len(POLICY_GATED_RUNTIME_TOOLS) == 6
+    # 3. tools/list reflects exact 7 standard + 8 policy-gated catalog + overrides.
+    assert len(STANDARD_RUNTIME_TOOLS) == 7
+    assert len(POLICY_GATED_RUNTIME_TOOLS) == 8
     assert STANDARD_RUNTIME_TOOLS.isdisjoint(POLICY_GATED_RUNTIME_TOOLS)
     st_list, _, body_list = await _call_asgi(
         mcp_app,
@@ -695,7 +695,7 @@ async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_execu
                 "jsonrpc": "2.0",
                 "id": 30,
                 "method": "tools/call",
-                "params": {"name": "create_snapshot", "arguments": {}},
+                "params": {"name": "machine_keep_awake", "arguments": {"duration_seconds": 30}},
             }
         ).encode(),
         tunnel_ctx=ctx_a,

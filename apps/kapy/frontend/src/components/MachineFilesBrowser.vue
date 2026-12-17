@@ -8,12 +8,19 @@
  */
 import { computed, ref } from "vue";
 import { formatApiError, kapyApi } from "../api/http";
-import type { MachineFileEntry } from "../api/types";
+import type { MachineFileEntry, MachineFilesCapabilities } from "../api/types";
 
 const props = defineProps<{
   machineId: string;
   readOnly: boolean;
+  filesCapabilities?: MachineFilesCapabilities;
 }>();
+
+const filesEnabled = computed(() => props.filesCapabilities?.enabled ?? false);
+const supportsList = computed(() => props.filesCapabilities?.supports_list ?? false);
+const filesReadOnly = computed(
+  () => props.readOnly || !filesEnabled.value || props.filesCapabilities?.mode === "ro",
+);
 
 const emit = defineEmits<{
   notice: [message: string];
@@ -84,6 +91,9 @@ const fileRows = computed<NormalizedFileRow[]>(() => {
 });
 
 async function handleListFiles(dirPath?: string): Promise<void> {
+  if (props.readOnly || !filesEnabled.value || !supportsList.value) {
+    return;
+  }
   const targetDir = (dirPath ?? currentDir.value).trim() || ".";
   currentDir.value = targetDir;
   loadingFiles.value = true;
@@ -99,10 +109,16 @@ async function handleListFiles(dirPath?: string): Promise<void> {
 }
 
 function navigateParentDir(): void {
+  if (props.readOnly || !filesEnabled.value || !supportsList.value) {
+    return;
+  }
   void handleListFiles(parentMachineDir(currentDir.value));
 }
 
 async function handleClickRow(row: NormalizedFileRow): Promise<void> {
+  if (props.readOnly || !filesEnabled.value) {
+    return;
+  }
   if (row.isDir) {
     await handleListFiles(row.fullPath);
     return;
@@ -111,6 +127,9 @@ async function handleClickRow(row: NormalizedFileRow): Promise<void> {
 }
 
 async function handleReadFile(path: string): Promise<void> {
+  if (props.readOnly || !filesEnabled.value) {
+    return;
+  }
   filesError.value = null;
   try {
     const resp = await kapyApi.readMachineFile(props.machineId, path);
@@ -122,7 +141,7 @@ async function handleReadFile(path: string): Promise<void> {
 }
 
 async function handleWriteFile(): Promise<void> {
-  if (!activeFilePath.value.trim()) {
+  if (filesReadOnly.value || !activeFilePath.value.trim()) {
     return;
   }
   savingFile.value = true;
@@ -141,6 +160,9 @@ async function handleWriteFile(): Promise<void> {
 }
 
 function handleFileInputChange(event: Event): void {
+  if (filesReadOnly.value) {
+    return;
+  }
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0] ?? null;
   uploadFileObj.value = file;
@@ -150,7 +172,7 @@ function handleFileInputChange(event: Event): void {
 }
 
 async function handleUploadFile(): Promise<void> {
-  if (!uploadFileObj.value || !uploadTargetPath.value.trim()) {
+  if (filesReadOnly.value || !uploadFileObj.value || !uploadTargetPath.value.trim()) {
     return;
   }
   uploading.value = true;
@@ -160,7 +182,9 @@ async function handleUploadFile(): Promise<void> {
       path: uploadTargetPath.value.trim(),
     });
     emit("notice", `Uploaded ${uploadTargetPath.value.trim()}.`);
-    await handleListFiles(currentDir.value);
+    if (supportsList.value) {
+      await handleListFiles(currentDir.value);
+    }
   } catch (err) {
     filesError.value = formatApiError(err, "Failed to upload file");
   } finally {
@@ -169,7 +193,7 @@ async function handleUploadFile(): Promise<void> {
 }
 
 async function handleDownloadFile(path: string): Promise<void> {
-  if (!path.trim()) {
+  if (props.readOnly || !filesEnabled.value || !path.trim()) {
     return;
   }
   filesError.value = null;
@@ -193,9 +217,34 @@ async function handleDownloadFile(path: string): Promise<void> {
   <div class="panel" data-testid="direct-files-panel">
     <div class="panel-header">
       <strong>Direct Files Browser</strong>
+      <span v-if="filesCapabilities" class="muted mono" data-testid="files-capabilities-summary">
+        via={{ filesCapabilities.via }} · mode={{ filesCapabilities.mode ?? "none" }} · list={{
+          String(filesCapabilities.supports_list)
+        }}
+      </span>
     </div>
-    <div class="panel-body col">
-      <form class="row-wrap" data-testid="files-list-form" @submit.prevent="handleListFiles()">
+    <div v-if="!filesEnabled" class="panel-body">
+      <div class="muted" data-testid="files-disabled-notice">
+        Workspace file transfer is disabled on this Machine (<code>files.enabled=false</code>).
+      </div>
+    </div>
+    <div v-else class="panel-body col">
+      <div
+        v-if="!supportsList"
+        class="banner banner-info"
+        data-testid="files-no-list-notice"
+      >
+        <span>
+          Directory listing is unsupported on daemonless OpenSOL transfer
+          (<code>supports_list=false</code>). Use direct file paths below for read/write/upload/download.
+        </span>
+      </div>
+      <form
+        v-if="supportsList"
+        class="row-wrap"
+        data-testid="files-list-form"
+        @submit.prevent="handleListFiles()"
+      >
         <input
           v-model="currentDir"
           type="text"
@@ -245,6 +294,7 @@ async function handleDownloadFile(path: string): Promise<void> {
               v-if="!row.isDir"
               type="button"
               class="btn btn-sm"
+              :disabled="readOnly"
               data-testid="file-download-btn"
               @click="handleDownloadFile(row.fullPath)"
             >
@@ -271,14 +321,24 @@ async function handleDownloadFile(path: string): Promise<void> {
               type="button"
               class="btn btn-sm"
               :disabled="readOnly || !activeFilePath.trim()"
+              data-testid="file-read-btn"
               @click="handleReadFile(activeFilePath)"
             >
               Read
             </button>
             <button
               type="button"
+              class="btn btn-sm"
+              :disabled="readOnly || !activeFilePath.trim()"
+              data-testid="file-direct-download-btn"
+              @click="handleDownloadFile(activeFilePath)"
+            >
+              Download
+            </button>
+            <button
+              type="button"
               class="btn btn-sm btn-primary"
-              :disabled="readOnly || savingFile || !activeFilePath.trim()"
+              :disabled="filesReadOnly || savingFile || !activeFilePath.trim()"
               data-testid="file-write-btn"
               @click="handleWriteFile"
             >
@@ -291,7 +351,7 @@ async function handleDownloadFile(path: string): Promise<void> {
           class="textarea code-editor"
           rows="5"
           placeholder="Select a file to inspect/edit or enter a path to write..."
-          :disabled="readOnly"
+          :readonly="filesReadOnly"
           data-testid="file-content-textarea"
         />
       </div>
@@ -301,7 +361,7 @@ async function handleDownloadFile(path: string): Promise<void> {
         <input
           type="file"
           style="max-width: 100%"
-          :disabled="readOnly || uploading"
+          :disabled="filesReadOnly || uploading"
           data-testid="file-upload-input"
           @change="handleFileInputChange"
         />
@@ -311,13 +371,13 @@ async function handleDownloadFile(path: string): Promise<void> {
           class="input mono"
           style="flex: 1 1 160px; max-width: 240px"
           placeholder="upload.bin"
-          :disabled="readOnly || uploading"
+          :disabled="filesReadOnly || uploading"
           data-testid="file-upload-path-input"
         />
         <button
           type="button"
           class="btn btn-sm"
-          :disabled="readOnly || uploading || !uploadFileObj"
+          :disabled="filesReadOnly || uploading || !uploadFileObj"
           data-testid="file-upload-btn"
           @click="handleUploadFile"
         >

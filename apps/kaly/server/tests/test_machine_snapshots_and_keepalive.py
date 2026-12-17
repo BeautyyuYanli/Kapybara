@@ -22,7 +22,7 @@ from kaly.machine import (
     ControlEndpoint,
     ExecResult,
     KeepAwakeManager,
-    MachineBackendCapabilities,
+    MachineCapabilities,
     MachineCreateSpec,
     MachineDaemonClient,
     MachineDaemonError,
@@ -31,6 +31,11 @@ from kaly.machine import (
     MachineLostError,
     PortableSnapshotBackend,
     SnapshotError,
+)
+from kaly.machine.snapshots import (
+    copy_directory_sanitized_sync,
+    filter_and_compress_tar_bytes,
+    sanitize_tar_bytes,
 )
 from kaly.spi.protocols import ArtifactStore, TombstoneScopeType
 from kaly.spi.standalone import LocalFsArtifactStore
@@ -245,7 +250,7 @@ class _FakeKeepAwakeBackend:
         self,
         *,
         backend_type: str,
-        caps: MachineBackendCapabilities,
+        caps: MachineCapabilities,
         call_behavior: Callable[[int, str, int | None], Exception | None] | None = None,
         block_on_call: asyncio.Event | None = None,
         entered_event: asyncio.Event | None = None,
@@ -271,7 +276,13 @@ class _FakeKeepAwakeBackend:
     def backend_type(self) -> str:
         return self._backend_type
 
-    def capabilities(self) -> MachineBackendCapabilities:
+    def capabilities(
+        self,
+        *,
+        profile: Any = None,
+        ownership_mode: Any = None,
+    ) -> MachineCapabilities:
+        del profile, ownership_mode
         return self._caps
 
     async def create(self, spec: MachineCreateSpec) -> MachineHandle:
@@ -640,10 +651,9 @@ async def test_keep_awake_manager_caps_clock_expiry_replacement_and_sync_lost() 
     # Non-sleeping backend -> supported=False, zero keep_alive calls.
     local_backend = _FakeKeepAwakeBackend(
         backend_type="local",
-        caps=MachineBackendCapabilities(
-            backend_type="local",
+        caps=MachineCapabilities(
+            ownership_mode="managed",
             sleep_behavior="never",
-            supported_dial_modes=("none", "local_uds"),
             supports_keep_awake=False,
         ),
     )
@@ -656,12 +666,10 @@ async def test_keep_awake_manager_caps_clock_expiry_replacement_and_sync_lost() 
     # Ephemeral non-native-TTL backend (docker): capped by min(manager=1800, backend=900).
     docker_backend = _FakeKeepAwakeBackend(
         backend_type="docker",
-        caps=MachineBackendCapabilities(
-            backend_type="docker",
+        caps=MachineCapabilities(
+            ownership_mode="managed",
             sleep_behavior="ephemeral",
-            supported_dial_modes=("none", "docker_net"),
             supports_keep_awake=True,
-            native_idle_ttl=False,
             max_keep_awake_seconds=900,
         ),
     )
@@ -705,13 +713,12 @@ async def test_keep_awake_manager_caps_clock_expiry_replacement_and_sync_lost() 
 @pytest.mark.asyncio
 async def test_keep_awake_heartbeats_transient_recovery_replacement_and_concurrent_aclose() -> None:
     now_box = [datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)]
-    e2b_caps = MachineBackendCapabilities(
-        backend_type="e2b",
+    e2b_caps = MachineCapabilities(
+        ownership_mode="managed",
         sleep_behavior="hibernate_on_idle",
-        supported_dial_modes=("none", "e2b_port"),
         supports_keep_awake=True,
-        native_idle_ttl=True,
         max_keep_awake_seconds=3600,
+        opensol_raw={"sandbox_manager": {"sandbox": {"set_timeout": True}}},
     )
     h_e2b = MachineHandle("m_e2b", "e2b", "ns", "rg", sandbox_id="sbx_e2b")
 
@@ -917,7 +924,6 @@ async def test_machine_daemon_client_strict_payloads_headers_multipart_and_sse_e
                     "pid": 1001,
                     "pgid": 1001,
                     "status": "running",
-                    "landlock": {"applied": True},
                 },
             )
         if path == "/v1/oar/sessions/sess_1/prompt" and request.method == "POST":
@@ -960,7 +966,7 @@ async def test_machine_daemon_client_strict_payloads_headers_multipart_and_sse_e
     ep = ControlEndpoint(
         control_url="http://127.0.0.1:8780",
         control_token="ctrl-secret",
-        dial_mode="e2b_port",
+        dial_mode="opensol_expose",
         host_override="sandbox-host.internal",
         extra_headers={"e2b-traffic-access-token": "e2b-tok"},
     )
@@ -1017,3 +1023,186 @@ async def test_machine_daemon_client_strict_payloads_headers_multipart_and_sse_e
             assert await td.oar_abort("sess_1") is True
             assert await td.delete_oar_session("sess_1", cleanup=True) is True
             assert await td.delete_tunnel("tun_1") is True
+
+
+# ---------------------------------------------------------------------------
+# P0-2: Direct Tar Sanitization & Local Fork Containment Tests
+# ---------------------------------------------------------------------------
+
+
+def _build_raw_tar(
+    entries: Sequence[tuple[tarfile.TarInfo, bytes | None]],
+    *,
+    tar_format: int = tarfile.PAX_FORMAT,
+) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:", format=tar_format) as tf:
+        for info, data in entries:
+            if data is not None:
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            else:
+                tf.addfile(info)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "case_name,entries_factory,expected_match",
+    [
+        (
+            "forward_ref_chained_symlink_escape",
+            lambda: [
+                _sym("a/b/escape", "../c/../../etc/passwd"),
+                _sym("a/c", ".."),
+            ],
+            "escapes destination root",
+        ),
+        (
+            "relative_symlink_escape",
+            lambda: [_sym("sub/out", "../../etc/passwd")],
+            "escapes destination root",
+        ),
+        (
+            "symlink_mutual_loop",
+            lambda: [_sym("a", "b"), _sym("b", "a")],
+            "loop",
+        ),
+        (
+            "escaping_hardlink",
+            lambda: [_lnk("hl", "../etc/passwd")],
+            "traversal",
+        ),
+        (
+            "hardlink_to_symlink",
+            lambda: [
+                _reg("real.txt", b"ok"),
+                _sym("sym.txt", "real.txt"),
+                _lnk("hl.txt", "sym.txt"),
+            ],
+            "may not target symlink",
+        ),
+        (
+            "hardlink_to_excluded_file",
+            lambda: [
+                _reg("harness-sessions/th1/secret.json", b"top-secret"),
+                _lnk("leak.json", "harness-sessions/th1/secret.json"),
+            ],
+            "not an existing file",
+        ),
+        (
+            "excluded_intermediate_symlink_escape",
+            lambda: [
+                _sym("x", "var/lib/kaly/harness-sessions"),
+                _sym("escape", "x/../../../etc/passwd"),
+            ],
+            "escapes destination root",
+        ),
+        (
+            "multi_hop_excluded_intermediate_symlink_escape",
+            lambda: [
+                _sym("x", "var/lib/kaly/harness-sessions"),
+                _sym("y", "x"),
+                _sym("escape", "y/../../../etc/passwd"),
+            ],
+            "escapes destination root",
+        ),
+    ],
+)
+def test_sanitize_and_filter_compress_tar_reject_attacks(
+    case_name: str,
+    entries_factory: Callable[[], list[tuple[tarfile.TarInfo, bytes | None]]],
+    expected_match: str,
+) -> None:
+    raw = _build_raw_tar(entries_factory())
+    with pytest.raises(SnapshotError, match=expected_match):
+        sanitize_tar_bytes(raw)
+    with pytest.raises(SnapshotError, match=expected_match):
+        filter_and_compress_tar_bytes(raw)
+
+
+def test_sanitize_and_filter_compress_strip_symlink_alias_to_excluded_dirs() -> None:
+    """Symlink alias pointing to harness-sessions must NOT leak files written through it."""
+    raw = _build_raw_tar(
+        [
+            _sym("alias", "harness-sessions"),
+            _reg("alias/thread_1/secret.json", b"oar-secret"),
+            _sym("tun_alias", "runtime/tunnels"),
+            _reg("tun_alias/tun_1/token", b"tunnel-tok"),
+            _reg("src/ok.py", b"print(1)\n"),
+            _sym("src/link.py", "ok.py"),
+        ]
+    )
+    clean_tar, kept, excluded = sanitize_tar_bytes(raw)
+    assert kept == 2
+    assert excluded == 4
+    with tarfile.open(fileobj=io.BytesIO(clean_tar), mode="r:") as tf:
+        names = tf.getnames()
+    assert names == ["src/ok.py", "src/link.py"]
+
+    zst_bytes, z_kept, z_excluded = filter_and_compress_tar_bytes(raw)
+    assert z_kept == 2
+    assert z_excluded == 4
+    z_members = _list_tar_zst_members(zst_bytes)
+    assert [m[0] for m in z_members] == ["src/ok.py", "src/link.py"]
+
+
+def test_copy_directory_sanitized_sync_containment_and_hygiene(tmp_path: Path) -> None:
+    # 1. Valid workspace with contained symlinks, excluded dirs & symlink alias to excluded.
+    src = tmp_path / "src_ok"
+    (src / "app").mkdir(parents=True)
+    (src / "app" / "main.py").write_text("ok", encoding="utf-8")
+    os.symlink("main.py", src / "app" / "entry.py")
+    (src / "harness-sessions" / "th1").mkdir(parents=True)
+    (src / "harness-sessions" / "th1" / "secret.json").write_text("secret", encoding="utf-8")
+    (src / "runtime" / "tunnels" / "t1").mkdir(parents=True)
+    (src / "runtime" / "tunnels" / "t1" / "token").write_text("tok", encoding="utf-8")
+    os.symlink("harness-sessions", src / "oar_alias")
+    os.symlink("runtime/tunnels", src / "tun_alias")
+
+    dst = tmp_path / "dst_ok"
+    copied, excluded = copy_directory_sanitized_sync(src, dst)
+    assert copied == 2  # app/main.py + app/entry.py
+    assert excluded >= 4  # harness-sessions, runtime/tunnels, oar_alias, tun_alias
+    assert (dst / "app" / "main.py").read_text(encoding="utf-8") == "ok"
+    assert (dst / "app" / "entry.py").is_symlink()
+    assert not (dst / "harness-sessions").exists()
+    assert not (dst / "runtime" / "tunnels").exists()
+    assert not (dst / "oar_alias").exists()
+    assert not (dst / "tun_alias").exists()
+
+    # 2. Forward-referenced chained symlink escape rejected BEFORE writing anything to dst!
+    src_chain = tmp_path / "src_chain"
+    (src_chain / "a" / "b").mkdir(parents=True)
+    os.symlink("../c/../../etc/passwd", src_chain / "a" / "b" / "escape")
+    os.symlink("..", src_chain / "a" / "c")
+    dst_chain = tmp_path / "dst_chain"
+    with pytest.raises(SnapshotError, match="escapes destination root"):
+        copy_directory_sanitized_sync(src_chain, dst_chain)
+    assert not dst_chain.exists()
+
+    # 3. Direct relative escape rejected.
+    src_rel = tmp_path / "src_rel"
+    (src_rel / "sub").mkdir(parents=True)
+    os.symlink("../../outside", src_rel / "sub" / "esc")
+    with pytest.raises(SnapshotError, match="escapes destination root"):
+        copy_directory_sanitized_sync(src_rel, tmp_path / "dst_rel")
+
+    # 4. Symlink loop rejected.
+    src_loop = tmp_path / "src_loop"
+    src_loop.mkdir()
+    os.symlink("b", src_loop / "a")
+    os.symlink("a", src_loop / "b")
+    with pytest.raises(SnapshotError, match="loop"):
+        copy_directory_sanitized_sync(src_loop, tmp_path / "dst_loop")
+
+    # 5. P0-2: Excluded intermediate symlink chain turning into root escape when dropped
+    #    MUST raise SnapshotError BEFORE materializing any files into dst!
+    src_excl_esc = tmp_path / "src_excl_esc"
+    src_excl_esc.mkdir()
+    (src_excl_esc / "innocent.txt").write_text("must-not-be-written", encoding="utf-8")
+    os.symlink("var/lib/kaly/harness-sessions", src_excl_esc / "x")
+    os.symlink("x/../../../etc/passwd", src_excl_esc / "escape")
+    dst_excl_esc = tmp_path / "dst_excl_esc"
+    with pytest.raises(SnapshotError, match="escapes destination root"):
+        copy_directory_sanitized_sync(src_excl_esc, dst_excl_esc)
+    assert not dst_excl_esc.exists()

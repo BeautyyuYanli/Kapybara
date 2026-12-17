@@ -123,6 +123,29 @@ pub enum SandboxState {
     Unknown,
 }
 
+/// Stream of raw byte chunks for archive transfer primitives.
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>>> + Send>>;
+
+/// Resolved endpoint metadata for accessing a port exposed by a sandbox.
+/// Debug redacts header values so access tokens do not leak into logs.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExposedEndpoint {
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub tls_ca: Option<String>,
+}
+
+impl fmt::Debug for ExposedEndpoint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExposedEndpoint")
+            .field("url", &self.url)
+            .field("header_count", &self.headers.len())
+            .field("has_tls_ca", &self.tls_ca.is_some())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SandboxInfo {
     pub sandbox: SandboxRef,
@@ -131,6 +154,12 @@ pub struct SandboxInfo {
     pub labels: BTreeMap<String, String>,
     pub state: SandboxState,
     pub native_state: String,
+    /// Provider-reported expiration timestamp in RFC 3339 UTC format, when known.
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    /// Provider-reported idle timeout in seconds, when known.
+    #[serde(default)]
+    pub idle_timeout_seconds: Option<u64>,
 }
 
 /// Common creation metadata. Provider images, templates and policies belong to per-call specs.
@@ -223,11 +252,29 @@ impl SandboxManager {
     }
     async fn fork(&self, resource: &SandboxRef) -> Result<Sandbox> {
         resource.validate(self.backend(), "fork")?;
-        self.require(self.capabilities().sandbox.fork, "fork")?;
+        self.require(self.capabilities().sandbox.fork.is_some(), "fork")?;
         self.access
             .fork(resource)
             .await
             .map(|reference| self.get(reference))
+    }
+    async fn set_timeout(&self, resource: &SandboxRef, timeout: Duration) -> Result<()> {
+        resource.validate(self.backend(), "set_timeout")?;
+        validate_timeout(Some(timeout), self.backend(), "set_timeout")?;
+        self.require(self.capabilities().sandbox.set_timeout, "set_timeout")?;
+        self.access.set_timeout(resource, timeout).await
+    }
+    async fn expose_port(&self, resource: &SandboxRef, port: u16) -> Result<ExposedEndpoint> {
+        resource.validate(self.backend(), "expose_port")?;
+        if port == 0 {
+            return Err(Error::invalid(
+                self.backend(),
+                "expose_port",
+                "port must be nonzero",
+            ));
+        }
+        self.require(self.capabilities().sandbox.port_exposure, "expose_port")?;
+        self.access.expose_port(resource, port).await
     }
     fn require(&self, supported: bool, operation: &str) -> Result<()> {
         require(supported, self.backend(), operation)
@@ -280,6 +327,14 @@ impl Sandbox {
     /// Confirms a native fork and binds the child, without a common readiness guarantee.
     pub async fn fork(&self) -> Result<Sandbox> {
         self.manager.fork(&self.reference).await
+    }
+    /// Extends or updates the sandbox's native inactivity/lifetime timeout (Layer 1).
+    pub async fn set_timeout(&self, timeout: Duration) -> Result<()> {
+        self.manager.set_timeout(&self.reference, timeout).await
+    }
+    /// Exposes or resolves an endpoint for a TCP port inside the sandbox (Layer 1).
+    pub async fn expose_port(&self, port: u16) -> Result<ExposedEndpoint> {
+        self.manager.expose_port(&self.reference, port).await
     }
 }
 
@@ -365,6 +420,8 @@ pub struct ExecRequest {
     pub command: Command,
     pub stdin: Vec<u8>,
     pub timeout: Option<Duration>,
+    /// Optional cap on total captured stdout + stderr bytes; `None` means unbounded.
+    pub max_output_bytes: Option<usize>,
 }
 
 impl ExecRequest {
@@ -373,11 +430,19 @@ impl ExecRequest {
             command,
             stdin: Vec::new(),
             timeout: None,
+            max_output_bytes: None,
         }
     }
 
     pub fn validate(&self, backend: &str) -> Result<()> {
         self.command.validate(backend, "exec")?;
+        if self.max_output_bytes == Some(0) {
+            return Err(Error::invalid(
+                backend,
+                "exec",
+                "max_output_bytes must be positive or absent",
+            ));
+        }
         validate_timeout(self.timeout, backend, "exec")
     }
 }
@@ -389,6 +454,7 @@ impl fmt::Debug for ExecRequest {
             .field("command", &self.command)
             .field("stdin_bytes", &self.stdin.len())
             .field("timeout", &self.timeout)
+            .field("max_output_bytes", &self.max_output_bytes)
             .finish()
     }
 }
@@ -418,9 +484,110 @@ pub struct ExecResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit: ExitStatus,
+    pub truncated: bool,
 }
 
-/// Completed-command client bound to one execution target. Calls are never retried implicitly.
+/// Shared bounded stdout/stderr accumulator enforcing `ExecRequest.max_output_bytes` without OOM.
+#[derive(Clone, Debug)]
+pub struct BoundedOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+    limit: Option<usize>,
+}
+
+impl BoundedOutput {
+    pub fn new(limit: Option<usize>) -> Self {
+        Self {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            truncated: false,
+            limit,
+        }
+    }
+
+    pub fn push_stdout(&mut self, chunk: &[u8]) {
+        Self::push(
+            &mut self.stdout,
+            self.stderr.len(),
+            self.limit,
+            &mut self.truncated,
+            chunk,
+        );
+    }
+
+    pub fn push_stderr(&mut self, chunk: &[u8]) {
+        Self::push(
+            &mut self.stderr,
+            self.stdout.len(),
+            self.limit,
+            &mut self.truncated,
+            chunk,
+        );
+    }
+
+    fn push(
+        target: &mut Vec<u8>,
+        other_len: usize,
+        limit: Option<usize>,
+        truncated: &mut bool,
+        chunk: &[u8],
+    ) {
+        let Some(limit) = limit else {
+            target.extend_from_slice(chunk);
+            return;
+        };
+        let used = target.len().saturating_add(other_len);
+        let remaining = limit.saturating_sub(used);
+        if chunk.len() <= remaining {
+            target.extend_from_slice(chunk);
+        } else {
+            if remaining > 0 {
+                target.extend_from_slice(&chunk[..remaining]);
+            }
+            *truncated = true;
+        }
+    }
+
+    pub fn into_result(self, exit: ExitStatus) -> ExecResult {
+        ExecResult {
+            stdout: self.stdout,
+            stderr: self.stderr,
+            exit,
+            truncated: self.truncated,
+        }
+    }
+}
+
+fn enforce_output_limit(mut result: ExecResult, limit: Option<usize>) -> ExecResult {
+    let Some(limit) = limit else {
+        return result;
+    };
+    let total = result.stdout.len().saturating_add(result.stderr.len());
+    if total <= limit {
+        return result;
+    }
+    let keep_stdout = result.stdout.len().min(limit);
+    let keep_stderr = result.stderr.len().min(limit.saturating_sub(keep_stdout));
+    result.stdout.truncate(keep_stdout);
+    result.stderr.truncate(keep_stderr);
+    result.truncated = true;
+    result
+}
+
+fn validate_transfer_path(path: &str, backend: &str, operation: &str) -> Result<()> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(Error::invalid(
+            backend,
+            operation,
+            "path must be nonempty and contain no NUL bytes",
+        ));
+    }
+    Ok(())
+}
+
+/// Completed-command and optional capability-gated transfer client bound to one execution target.
+/// Calls are never retried implicitly.
 #[derive(Clone)]
 pub struct Connection {
     access: Arc<dyn raw::ConnectionAccess>,
@@ -450,7 +617,7 @@ impl Connection {
         self.access.backend()
     }
     pub fn capabilities(&self) -> ConnectionCapabilities {
-        self.access.capabilities()
+        self.access.capabilities().normalized()
     }
     pub async fn exec(&self, request: ExecRequest) -> Result<ExecResult> {
         request.validate(self.backend())?;
@@ -466,7 +633,49 @@ impl Connection {
             self.backend(),
             "exec",
         )?;
-        self.access.exec(request).await
+        let limit = request.max_output_bytes;
+        let result = self.access.exec(request).await?;
+        Ok(enforce_output_limit(result, limit))
+    }
+    /// Downloads one file's raw bytes when `capabilities().transfer.file` is true.
+    pub async fn download_file(&self, path: &str) -> Result<Vec<u8>> {
+        validate_transfer_path(path, self.backend(), "download_file")?;
+        require(
+            self.capabilities().transfer.is_some_and(|t| t.file),
+            self.backend(),
+            "download_file",
+        )?;
+        self.access.download_file(path).await
+    }
+    /// Uploads one file's raw bytes when `capabilities().transfer.file` is true.
+    pub async fn upload_file(&self, path: &str, data: Vec<u8>) -> Result<()> {
+        validate_transfer_path(path, self.backend(), "upload_file")?;
+        require(
+            self.capabilities().transfer.is_some_and(|t| t.file),
+            self.backend(),
+            "upload_file",
+        )?;
+        self.access.upload_file(path, data).await
+    }
+    /// Exports a tar byte stream from `path` when `capabilities().transfer.archive` is true.
+    pub async fn export_archive(&self, path: &str) -> Result<ByteStream> {
+        validate_transfer_path(path, self.backend(), "export_archive")?;
+        require(
+            self.capabilities().transfer.is_some_and(|t| t.archive),
+            self.backend(),
+            "export_archive",
+        )?;
+        self.access.export_archive(path).await
+    }
+    /// Imports a tar byte stream into directory `path` when `capabilities().transfer.archive` is true.
+    pub async fn import_archive(&self, path: &str, archive: ByteStream) -> Result<()> {
+        validate_transfer_path(path, self.backend(), "import_archive")?;
+        require(
+            self.capabilities().transfer.is_some_and(|t| t.archive),
+            self.backend(),
+            "import_archive",
+        )?;
+        self.access.import_archive(path, archive).await
     }
 }
 

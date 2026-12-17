@@ -31,7 +31,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 FROM debian:trixie-slim AS runtime
 
 # Place Kapy runtime state (/run/kapy, /var/lib/kapy/harness-sessions) strictly
-# outside $HOME (/home/kapy) and outside /tmp to satisfy Linux Landlock scoping.
+# outside $HOME (/home/kapy) to satisfy Go `kapy daemon` 0700 session dir checks.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash \
         ca-certificates \

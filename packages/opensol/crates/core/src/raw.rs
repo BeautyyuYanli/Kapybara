@@ -8,11 +8,12 @@ use async_trait::async_trait;
 use std::{sync::Arc, time::Duration};
 
 use crate::{
-    ConnectionCapabilities, Error, ExecRequest, ExecResult, ManagerInfo, OutputCapabilities,
-    OutputCursor, OutputPage, OutputSubscription, ProcessCapabilities, ProcessInfo,
-    ProcessManagerCapabilities, ProcessOutcome, ProcessRef, PtySize, ReadDirection, Result,
-    SandboxInfo, SandboxManagerCapabilities, SandboxRef, SandboxSpec, Signal, SpawnRequest,
-    TerminalCapabilities, TerminalCursor, TerminalPage, TerminalScreen,
+    ByteStream, ConnectionCapabilities, Error, ExecRequest, ExecResult, ExposedEndpoint,
+    ManagerInfo, OutputCapabilities, OutputCursor, OutputPage, OutputSubscription,
+    ProcessCapabilities, ProcessInfo, ProcessManagerCapabilities, ProcessOutcome, ProcessRef,
+    PtySize, ReadDirection, Result, SandboxInfo, SandboxManagerCapabilities, SandboxRef,
+    SandboxSpec, Signal, SpawnRequest, TerminalCapabilities, TerminalCursor, TerminalPage,
+    TerminalScreen,
 };
 
 /// Native lifecycle; provider-specific connection discovery stays on the backend object.
@@ -32,14 +33,33 @@ pub trait SandboxManagerAccess: Send + Sync {
     async fn fork(&self, _resource: &SandboxRef) -> Result<SandboxRef> {
         Err(Error::unsupported(self.backend(), "fork"))
     }
+    async fn set_timeout(&self, _resource: &SandboxRef, _timeout: Duration) -> Result<()> {
+        Err(Error::unsupported(self.backend(), "set_timeout"))
+    }
+    async fn expose_port(&self, _resource: &SandboxRef, _port: u16) -> Result<ExposedEndpoint> {
+        Err(Error::unsupported(self.backend(), "expose_port"))
+    }
 }
 
-/// Completed commands on a fixed target. A nonzero exit is a result, not an SDK error.
+/// Completed commands and optional capability-gated byte/archive transfers on a fixed target.
+/// A nonzero exit is a result, not an SDK error.
 #[async_trait]
 pub trait ConnectionAccess: Send + Sync {
     fn backend(&self) -> &'static str;
     fn capabilities(&self) -> ConnectionCapabilities;
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult>;
+    async fn download_file(&self, _path: &str) -> Result<Vec<u8>> {
+        Err(Error::unsupported(self.backend(), "download_file"))
+    }
+    async fn upload_file(&self, _path: &str, _data: Vec<u8>) -> Result<()> {
+        Err(Error::unsupported(self.backend(), "upload_file"))
+    }
+    async fn export_archive(&self, _path: &str) -> Result<ByteStream> {
+        Err(Error::unsupported(self.backend(), "export_archive"))
+    }
+    async fn import_archive(&self, _path: &str, _archive: ByteStream) -> Result<()> {
+        Err(Error::unsupported(self.backend(), "import_archive"))
+    }
 }
 
 /// Raw bytes and native subscriptions. Optional operations never synthesize retained output.

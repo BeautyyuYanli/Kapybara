@@ -48,22 +48,24 @@ from kaly.loop.runner import ThreadLoopRunner
 from kaly.loop.tools import KalyRuntimeToolExecutor
 from kaly.machine.backend import (
     ControlEndpoint,
+    DaemonDialConfig,
+    DaemonDialMode,
     ExecResult,
-    MachineBackendCapabilities,
     MachineBackendProfile,
+    MachineCapabilities,
     MachineCreateSpec,
     MachineHandle,
     MachineInspectResult,
     MachineLostError,
-    TransportDialMode,
 )
 from kaly.machine.daemon_client import (
+    DaemonCapabilities,
     MachineDaemonClient,
     OarEvent,
     OarSessionDescriptor,
     TunnelDescriptor,
 )
-from kaly.machine.opensol_backend import OpenSolMachineBackend
+from kaly.machine.opensol_runtime import OpenSolMachineRuntime
 from kaly.machine.registry import MachineBackendRegistry
 from kaly.spi.plumbing import AdmissionGuard
 from kaly.spi.protocols import AdmissionDeniedError, AdmissionRequest, AdmissionResult
@@ -105,12 +107,17 @@ class FakeOarBackend:
     def __init__(self, *, lost_ids: set[str] | None = None) -> None:
         self.lost_ids: set[str] = set(lost_ids or ())
 
-    def capabilities(self) -> MachineBackendCapabilities:
-        return MachineBackendCapabilities(
-            backend_type=self.backend_type,
+    def capabilities(
+        self,
+        *,
+        profile: MachineBackendProfile | None = None,
+        ownership_mode: Any = None,
+    ) -> MachineCapabilities:
+        del profile, ownership_mode
+        return MachineCapabilities(
+            ownership_mode="managed",
             sleep_behavior="never",
-            supported_dial_modes=("local_uds",),
-            native_idle_ttl=False,
+            supports_keep_awake=False,
         )
 
     async def create(self, spec: MachineCreateSpec) -> MachineHandle:
@@ -145,7 +152,7 @@ class FakeOarBackend:
         )
 
     async def get_control_endpoint(
-        self, handle: MachineHandle, *, dial_mode: TransportDialMode | None = None
+        self, handle: MachineHandle, *, dial_mode: DaemonDialMode | None = None
     ) -> ControlEndpoint:
         if handle.machine_id in self.lost_ids:
             raise MachineLostError(
@@ -208,6 +215,7 @@ class FakeControlClient:
         hold_events_by_thread: Mapping[str, tuple[asyncio.Event, asyncio.Event]] | None = None,
         follow_up_events: Sequence[OarEvent] = (),
         shared_state: dict[str, Any],
+        oar_enabled: bool = True,
     ) -> None:
         self._events_by_thread = dict(events_by_thread or {})
         self._default_events = list(default_events)
@@ -216,10 +224,23 @@ class FakeControlClient:
         self._hold_events_by_thread = dict(hold_events_by_thread or {})
         self._follow_up_events = list(follow_up_events)
         self._state = shared_state
+        self._oar_enabled = oar_enabled
         self._session_to_thread: dict[str, str] = {}
         self._abort_events: dict[str, asyncio.Event] = {}
         self._prompt_count: dict[str, int] = {}
         self._prompt_received: dict[str, asyncio.Event] = {}
+
+    async def get_capabilities(self) -> DaemonCapabilities:
+        self._state.setdefault("capabilities_checks", 0)
+        self._state["capabilities_checks"] += 1
+        return DaemonCapabilities(
+            app_name="kapy-daemon",
+            tunnel_enabled=True,
+            proxy_uds_enabled=True,
+            files_enabled=True,
+            files_mode="rw",
+            oar_enabled=self._oar_enabled,
+        )
 
     async def create_tunnel(self, *, thread_id: str, machine_id: str) -> TunnelDescriptor:
         idx = self._state.setdefault("tunnel_seq", 0) + 1
@@ -1952,19 +1973,21 @@ for raw_line in sys.stdin:
         profile = MachineBackendProfile(
             profile_id="local-oar-real",
             backend="local",
-            transport_dial_mode="local_uds",
-            control_port=0,
+            ownership_mode="managed",
+            daemon_dial=DaemonDialConfig(
+                mode="local_uds",
+                port=0,
+                daemon_binary=str(built_daemon_binary),
+                daemon_args=("daemon",),
+                oar_sessions_root=str(root / "harness-sessions"),
+                oar_runner_cmd=str(runner_script),
+            ),
             local_root=str(root / "machines"),
-            oar_sessions_root=str(root / "harness-sessions"),
-            daemon_binary=str(built_daemon_binary),
-            daemon_args=("daemon",),
-            oar_runner_cmd=str(runner_script),
-            oar_landlock=False,
             readiness_timeout_seconds=15.0,
         )
-        backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
-        registry = MachineBackendRegistry()
-        registry.register(backend)
+        runtime = OpenSolMachineRuntime(profiles={"local": profile})
+        backend = runtime.backend_view("local")
+        registry = MachineBackendRegistry(opensol_runtime=runtime)
         artifact_store = LocalFsArtifactStore(data_dir=root / "artifacts")
 
         handle: MachineHandle | None = None
@@ -2114,4 +2137,970 @@ for raw_line in sys.stdin:
                 await tool_executor.aclose()
             if handle is not None:
                 await backend.destroy(handle)
-            await backend.aclose()
+            await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_host_switch_isolation(
+    pg_database: Database,
+    redis_client: RedisClient,
+    tmp_path: Path,
+) -> None:
+    """Verify P1-7 (oar_disabled), P1-8 (ToolEffect), P1-13 (compact), P2-7 (host switch/fork)."""
+    shared_state: dict[str, Any] = {}
+    h2_log: list[tuple[str, str]] = []
+    oar_enabled_flag = {"value": False}
+
+    fake_backend = FakeOarBackend()
+    registry = MachineBackendRegistry()
+    registry.register(fake_backend)
+    artifact_store = LocalFsArtifactStore(data_dir=tmp_path / "oar_edge_art")
+
+    router = MessageRouter(redis_client)
+    egress = EgressGate(router=router, redis=redis_client)
+    pending_gate = PendingActionGate(database=pg_database, router=router)
+    tool_executor = KalyRuntimeToolExecutor(
+        database=pg_database,
+        egress_gate=egress,
+        pending_action_gate=pending_gate,
+        machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
+        artifact_store=artifact_store,
+    )
+
+    on_turn_mcp_call = {"triggered": False}
+
+    mcp_entered = asyncio.Event()
+    mcp_done = asyncio.Event()
+    hold_thread_ids: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
+
+    def _on_tunnel_start(client_obj: FakeTunnelClient) -> None:
+        if not on_turn_mcp_call["triggered"]:
+            return
+        on_turn_mcp_call["triggered"] = False
+
+        async def _mcp_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            scope = dict(scope)
+            scope[TUNNEL_SCOPE_KEY] = client_obj.tunnel_context
+            await client_obj.asgi_app(scope, receive, send)
+
+        async def _call_fail_closed_mcp() -> None:
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=_mcp_asgi),  # type: ignore[arg-type]
+                    base_url="http://tunnel.local",
+                ) as http:
+                    r_init = await http.post(
+                        "/mcp/runtime",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {"protocolVersion": "2025-03-26"},
+                        },
+                        headers={"Accept": "application/json"},
+                    )
+                    sid = r_init.headers["mcp-session-id"]
+                    r_call = await http.post(
+                        "/mcp/runtime",
+                        headers={"Mcp-Session-Id": sid, "Accept": "application/json"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "machine_files_write",
+                                "arguments": {
+                                    "machine": "ro_aux",
+                                    "path": "x.txt",
+                                    "content": "deny",
+                                },
+                            },
+                        },
+                    )
+                    shared_state["mcp_error_resp"] = r_call.json()
+            finally:
+                mcp_done.set()
+
+        asyncio.get_running_loop().create_task(_call_fail_closed_mcp())
+
+    default_events = [
+        OarEvent(
+            seq=1,
+            event_type="session_started",
+            data={"harness_session_id": "hs_edge_1"},
+            raw_data=json.dumps({"harness_session_id": "hs_edge_1"}),
+        ),
+        OarEvent(
+            seq=2,
+            event_type="agent_message",
+            data={"text": "oar-edge-done"},
+            raw_data=json.dumps({"text": "oar-edge-done"}),
+        ),
+        OarEvent(
+            seq=3,
+            event_type="turn_completed",
+            data={"harness_session_id": "hs_edge_1"},
+            raw_data=json.dumps({"harness_session_id": "hs_edge_1"}),
+        ),
+    ]
+
+    def _control_factory(_ep: ControlEndpoint) -> FakeControlClient:
+        return FakeControlClient(
+            default_events=default_events,
+            hold_events_by_thread=dict(hold_thread_ids),
+            shared_state=shared_state,
+            oar_enabled=oar_enabled_flag["value"],
+        )
+
+    def _tunnel_factory(
+        dial_cfg: TunnelDialConfig, asgi_app: ASGIApp, tunnel_ctx: TunnelContext
+    ) -> FakeTunnelClient:
+        return FakeTunnelClient(
+            dial_cfg, asgi_app, tunnel_ctx, h2_log, on_start=_on_tunnel_start
+        )
+
+    oar_driver = OarTurnDriver(
+        database=pg_database,
+        registry=registry,
+        tool_executor=tool_executor,
+        artifact_store=artifact_store,
+        redis=redis_client,
+        control_client_factory=_control_factory,  # type: ignore[arg-type]
+        tunnel_client_factory=_tunnel_factory,  # type: ignore[arg-type]
+    )
+    runner = ThreadLoopRunner(
+        database=pg_database,
+        redis=redis_client,
+        admission_guard=AdmissionGuard(
+            _SimpleAdmission(
+                {
+                    "harness_type": "oar",
+                    "tool_policies": {"machine_files_write": "allow"},
+                }
+            )
+        ),
+        model_gateway=_DummyModelGateway(),
+        egress_gate=egress,
+        tool_executor=tool_executor,
+        pending_action_gate=pending_gate,
+        oar_driver=oar_driver,
+    )
+
+    try:
+        async with pg_database.session() as s:
+            rg = await repositories.create_resource_group(s, namespace="ns_oar_edge")
+            ch = await repositories.create_channel(s, resource_group_id=rg.resource_group_id)
+            h1 = await fake_backend.create(
+                MachineCreateSpec(
+                    machine_id="mc_oar_h1",
+                    namespace="ns_oar_edge",
+                    resource_group_id=rg.resource_group_id,
+                    backend_type="fake_oar",
+                )
+            )
+            h2 = await fake_backend.create(
+                MachineCreateSpec(
+                    machine_id="mc_oar_h2",
+                    namespace="ns_oar_edge",
+                    resource_group_id=rg.resource_group_id,
+                    backend_type="fake_oar",
+                )
+            )
+            h_ro = await fake_backend.create(
+                MachineCreateSpec(
+                    machine_id="mc_oar_ro",
+                    namespace="ns_oar_edge",
+                    resource_group_id=rg.resource_group_id,
+                    backend_type="fake_oar",
+                )
+            )
+            for h in (h1, h2, h_ro):
+                await repositories.create_machine(
+                    s,
+                    resource_group_id=rg.resource_group_id,
+                    backend_type="fake_oar",
+                    machine_ref=h.to_machine_ref(),
+                    machine_id=h.machine_id,
+                )
+            th_a = await repositories.create_thread(
+                s,
+                resource_group_id=rg.resource_group_id,
+                channel_id=ch.channel_id,
+                addressing_mode="implicit_default_recipient",
+                harness_config={"type": "oar", "oar_runtime": "fake"},
+            )
+            await repositories.mount_machine(
+                s,
+                thread_id=th_a.thread_id,
+                machine_id="mc_oar_h1",
+                alias="host",
+                permissions="rw",
+                is_execution_host=True,
+            )
+            await repositories.mount_machine(
+                s,
+                thread_id=th_a.thread_id,
+                machine_id="mc_oar_ro",
+                alias="ro_aux",
+                permissions="ro",
+            )
+            await s.commit()
+
+        # 1. P1-7: oar.enabled=False -> clean turn_failed(reason="oar_disabled") & lease released!
+        async with pg_database.session() as s:
+            await router.deliver(
+                s,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="external_actor", id="u1"),
+                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    content=MessageContent(text="try with disabled oar"),
+                ),
+            )
+            await s.commit()
+        async with pg_database.session() as s:
+            c_dis = await repositories.claim_pending_threads(
+                s, worker_id="wk_dis", batch_size=1, lease_ttl_seconds=30
+            )
+            await s.commit()
+        out_dis = await runner.run_turn(th_a.thread_id, c_dis[0].fencing_token)
+        assert out_dis.status == "failed"
+        assert out_dis.reason == "oar_disabled"
+        assert shared_state.get("created_sessions", []) == []
+        async with pg_database.session() as s:
+            th_row = await repositories.get_thread(s, th_a.thread_id)
+            assert th_row is not None and th_row.lease_owner is None
+
+        # 2. P1-8: Enable OAR + fail-closed /mcp/runtime -> isError=True & ToolEffect(failed)!
+        oar_enabled_flag["value"] = True
+        on_turn_mcp_call["triggered"] = True
+        hold_thread_ids[th_a.thread_id] = (mcp_entered, mcp_done)
+        async with pg_database.session() as s:
+            await router.deliver(
+                s,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="external_actor", id="u1"),
+                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    content=MessageContent(text="run with enabled oar"),
+                ),
+            )
+            await s.commit()
+        async with pg_database.session() as s:
+            c_ok = await repositories.claim_pending_threads(
+                s, worker_id="wk_ok", batch_size=1, lease_ttl_seconds=30
+            )
+            await s.commit()
+        out_ok = await runner.run_turn(th_a.thread_id, c_ok[0].fencing_token)
+        hold_thread_ids.clear()
+        assert out_ok.status == "completed"
+        await asyncio.wait_for(mcp_done.wait(), timeout=5.0)
+        assert shared_state["mcp_error_resp"]["result"]["isError"] is True
+        async with pg_database.session() as s:
+            effects = await repositories.list_tool_effects(s, th_a.thread_id)
+            assert any(
+                e.tool_name == "machine_files_write" and e.status == "failed" for e in effects
+            )
+
+        # 3. P1-13: Unmount ro_aux + run standalone OAR compact -> digest MUST NOT advance so next
+        #    normal prompt still receives Removed since last turn for ro_aux!
+        async with pg_database.session() as s:
+            await repositories.unmount_machine(s, thread_id=th_a.thread_id, machine_id="mc_oar_ro")
+            await repositories.create_control_signal(
+                s, thread_id=th_a.thread_id, kind="compact", wake_thread=True
+            )
+            await s.commit()
+        async with pg_database.session() as s:
+            c_cmp = await repositories.claim_pending_threads(
+                s, worker_id="wk_cmp", batch_size=1, lease_ttl_seconds=30
+            )
+            await s.commit()
+        out_cmp = await runner.run_turn(th_a.thread_id, c_cmp[0].fencing_token)
+        assert out_cmp.status == "completed"
+
+        async with pg_database.session() as s:
+            await router.deliver(
+                s,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="external_actor", id="u1"),
+                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    content=MessageContent(text="post-compact turn"),
+                ),
+            )
+            await s.commit()
+        async with pg_database.session() as s:
+            c_after = await repositories.claim_pending_threads(
+                s, worker_id="wk_after", batch_size=1, lease_ttl_seconds=30
+            )
+            await s.commit()
+        out_after = await runner.run_turn(th_a.thread_id, c_after[0].fencing_token)
+        assert out_after.status == "completed"
+        prompt_after_compact = shared_state["prompts"][-1][1]["text"]
+        assert "Removed since last turn:" in prompt_after_compact
+        assert 'alias="ro_aux"' in prompt_after_compact
+
+        # 4. P2-7: Switch execution host mc_oar_h1 -> mc_oar_h2 -> host_machine_changed rebuild!
+        async with pg_database.session() as s:
+            await repositories.unmount_machine(s, thread_id=th_a.thread_id, machine_id="mc_oar_h1")
+            await repositories.mount_machine(
+                s,
+                thread_id=th_a.thread_id,
+                machine_id="mc_oar_h2",
+                alias="host",
+                permissions="rw",
+                is_execution_host=True,
+            )
+            await router.deliver(
+                s,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="external_actor", id="u1"),
+                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    content=MessageContent(text="switched execution host"),
+                ),
+            )
+            await s.commit()
+        async with pg_database.session() as s:
+            c_sw = await repositories.claim_pending_threads(
+                s, worker_id="wk_sw", batch_size=1, lease_ttl_seconds=30
+            )
+            await s.commit()
+        out_sw = await runner.run_turn(th_a.thread_id, c_sw[0].fencing_token)
+        assert out_sw.status == "completed"
+        assert shared_state["created_sessions"][-1]["harness_session_id"] == ""
+        async with pg_database.session() as s:
+            evs_sw = await repositories.list_thread_events(
+                s, th_a.thread_id, after_seq=0, limit=200
+            )
+            assert any(e.event_type == "harness_session_rebuilt" for e in evs_sw)
+
+        # 5. P2-7: Forked child mounted on Thread B starts fresh OAR session (never inherits A)!
+        async with pg_database.session() as s:
+            h_fork = await fake_backend.create(
+                MachineCreateSpec(
+                    machine_id="mc_oar_fork_child",
+                    namespace="ns_oar_edge",
+                    resource_group_id=rg.resource_group_id,
+                    backend_type="fake_oar",
+                )
+            )
+            await repositories.create_machine(
+                s,
+                resource_group_id=rg.resource_group_id,
+                backend_type="fake_oar",
+                machine_ref=h_fork.to_machine_ref(),
+                machine_id=h_fork.machine_id,
+                parent_machine_id="mc_oar_h2",
+            )
+            th_b = await repositories.create_thread(
+                s,
+                resource_group_id=rg.resource_group_id,
+                channel_id=ch.channel_id,
+                addressing_mode="implicit_default_recipient",
+                harness_config={"type": "oar", "oar_runtime": "fake"},
+            )
+            await repositories.mount_machine(
+                s,
+                thread_id=th_b.thread_id,
+                machine_id=h_fork.machine_id,
+                alias="host",
+                permissions="rw",
+                is_execution_host=True,
+            )
+            await router.deliver(
+                s,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="external_actor", id="u1"),
+                    to_actor=ActorRef(kind="thread", id=th_b.thread_id),
+                    content=MessageContent(text="hello forked child"),
+                ),
+            )
+            await s.commit()
+        async with pg_database.session() as s:
+            c_b = await repositories.claim_pending_threads(
+                s, worker_id="wk_b", batch_size=1, lease_ttl_seconds=30
+            )
+            await s.commit()
+        out_b = await runner.run_turn(th_b.thread_id, c_b[0].fencing_token)
+        assert out_b.status == "completed"
+        assert shared_state["created_sessions"][-1]["thread_id"] == th_b.thread_id
+        assert shared_state["created_sessions"][-1]["harness_session_id"] == ""
+    finally:
+        await oar_driver.aclose()
+        await tool_executor.aclose()
+
+
+@pytest.mark.asyncio
+async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_delta(
+    pg_database: Database,
+    redis_client: RedisClient,
+    tmp_path: Path,
+) -> None:
+    """P1-9: Real OpenSolMachineRuntime acquire/release, tls_ca ssl_context, errors & zero-delta."""
+    import ssl
+    from datetime import UTC, datetime, timedelta
+
+    import websockets.exceptions as ws_exceptions
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    from kaly.machine.backend import MachineUnavailableError
+
+    # Generate a valid self-signed PEM CA cert to verify ControlEndpoint.tls_ca -> SSLContext.
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "kaly-test-ca")])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.now(UTC) - timedelta(days=1))
+        .not_valid_after(datetime.now(UTC) + timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    ca_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+
+    # Lightweight OpenSOL runtime backed by real local profile (daemon_dial=none, overridden ep).
+    local_root = tmp_path / "oar_p19_local"
+    local_prof = MachineBackendProfile(
+        profile_id="prof_oar_p19",
+        backend="local",
+        ownership_mode="managed",
+        opensol_config={},
+        local_root=str(local_root),
+        daemon_dial=DaemonDialConfig(mode="none"),
+    )
+    runtime = OpenSolMachineRuntime(
+        profiles={"local": local_prof},
+        default_local_root=str(local_root),
+    )
+
+    endpoint_behavior: dict[str, Any] = {
+        "mode": "ok",
+        "tls_ca": ca_pem,
+    }
+    observed_dial_cfgs: list[TunnelDialConfig] = []
+    lease_active_during_turn: list[bool] = []
+    aborted_turns: list[tuple[str, str]] = []
+
+    async def _custom_get_control_endpoint(
+        handle: MachineHandle, *, dial_mode: DaemonDialMode | None = None
+    ) -> ControlEndpoint:
+        del dial_mode
+        mode = endpoint_behavior["mode"]
+        if mode == "lost":
+            raise MachineLostError(f"lost {handle.machine_id}")
+        if mode == "unavailable":
+            raise MachineUnavailableError(f"unavail {handle.machine_id}")
+        if mode == "cancel":
+            raise asyncio.CancelledError()
+        if mode == "boom":
+            raise RuntimeError("unexpected get_control_endpoint failure")
+        return ControlEndpoint(
+            control_url=str(endpoint_behavior.get("control_url") or "https://127.0.0.1:8780"),
+            control_token="tok_p19",
+            dial_mode="direct_http",
+            tls_ca=endpoint_behavior.get("tls_ca"),
+        )
+
+    runtime.get_control_endpoint = _custom_get_control_endpoint  # type: ignore[method-assign]
+    registry = MachineBackendRegistry(opensol_runtime=runtime)
+
+    router = MessageRouter(redis_client)
+    egress = EgressGate(router=router, redis=redis_client)
+    orig_abort_turn = egress.abort_turn
+
+    turn_failed_seen_before_abort: list[tuple[str, str, bool]] = []
+
+    async def _spy_abort_turn(
+        channel_id: str, thread_id: str, turn_id: str, *, reason: str = "aborted"
+    ) -> Any:
+        # P2-7: Verify turn_failed ThreadEvent is ALREADY committed in PG BEFORE abort_turn runs!
+        async with pg_database.session() as spy_s:
+            spy_events = await repositories.list_thread_events(spy_s, thread_id, limit=200)
+        has_committed_failed = any(
+            ev.event_type == "turn_failed"
+            and ev.turn_id == turn_id
+            and ev.payload_json.get("reason") == reason
+            for ev in spy_events
+        )
+        turn_failed_seen_before_abort.append((turn_id, reason, has_committed_failed))
+        aborted_turns.append((turn_id, reason))
+        return await orig_abort_turn(channel_id, thread_id, turn_id, reason=reason)
+
+    egress.abort_turn = _spy_abort_turn  # type: ignore[method-assign]
+    pending_gate = PendingActionGate(database=pg_database, router=router)
+    art_store = LocalFsArtifactStore(data_dir=tmp_path / "art_p19")
+    tool_executor = KalyRuntimeToolExecutor(
+        database=pg_database,
+        egress_gate=egress,
+        pending_action_gate=pending_gate,
+        machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
+        artifact_store=art_store,
+    )
+
+    shared_state: dict[str, Any] = {}
+    client_mode: dict[str, Any] = {"oar_enabled": True, "stream_error": None, "h2_error": None}
+
+    class _P19ControlClient:
+        def __init__(self, _ep: ControlEndpoint) -> None:
+            self._sid = "oar_p19_sess"
+
+        async def aclose(self) -> None:
+            return None
+
+        async def get_capabilities(self) -> DaemonCapabilities:
+            return DaemonCapabilities(
+                app_name="kaly-machine",
+                tunnel_enabled=True,
+                proxy_uds_enabled=False,
+                files_enabled=True,
+                files_mode="rw",
+                oar_enabled=bool(client_mode["oar_enabled"]),
+            )
+
+        async def create_tunnel(self, *, thread_id: str, machine_id: str) -> TunnelDescriptor:
+            return TunnelDescriptor(
+                tunnel_id=f"tun_{thread_id}",
+                token_file="/tmp/tok",
+                proxy_url="http://127.0.0.1:9999",
+                proxy_uds="",
+                created_at="2026-12-17T00:00:00Z",
+            )
+
+        async def delete_tunnel(self, tunnel_id: str) -> None:
+            del tunnel_id
+
+        async def create_oar_session(
+            self,
+            *,
+            thread_id: str,
+            tunnel_id: str,
+            oar_runtime: str,
+            harness_session_id: str = "",
+            cwd: str = "",
+            env: Mapping[str, str] | None = None,
+        ) -> OarSessionDescriptor:
+            del oar_runtime, harness_session_id, cwd, env
+            return OarSessionDescriptor(
+                session_id=self._sid,
+                thread_id=thread_id,
+                tunnel_id=tunnel_id,
+                session_dir="/tmp/oar_p19",
+                pid=101,
+                pgid=101,
+                status="running",
+            )
+
+        async def delete_oar_session(self, session_id: str, *, cleanup: bool = False) -> None:
+            del session_id, cleanup
+
+        async def oar_prompt(self, session_id: str, payload: Mapping[str, Any]) -> None:
+            shared_state.setdefault("prompts", []).append((session_id, dict(payload)))
+
+        async def oar_abort(self, session_id: str) -> None:
+            del session_id
+
+        async def stream_oar_events(self, session_id: str) -> AsyncIterator[OarEvent]:
+            del session_id
+            # Record whether OpenSolMachineRuntime holds an active lease during the OAR turn!
+            lease_active_during_turn.append(runtime.has_active_lease(host_handle.machine_id))
+            err = client_mode.get("stream_error")
+            if err is not None:
+                if err == "cancel":
+                    raise asyncio.CancelledError()
+                raise err
+            yield OarEvent(
+                seq=1,
+                event_type="text_delta",
+                data={"text": "ok-p19", "harness_session_id": "hs_p19"},
+                raw_data="{}",
+            )
+            yield OarEvent(
+                seq=2,
+                event_type="turn_ended",
+                data={"harness_session_id": "hs_p19"},
+                raw_data="{}",
+            )
+
+    class _P19TunnelClient:
+        def __init__(
+            self, dial_cfg: TunnelDialConfig, _app: ASGIApp, _ctx: TunnelContext
+        ) -> None:
+            observed_dial_cfgs.append(dial_cfg)
+
+        async def start(self) -> None:
+            err = client_mode.get("h2_error")
+            if err is not None:
+                raise err
+
+        async def aclose(self) -> None:
+            return None
+
+    oar_driver = OarTurnDriver(
+        database=pg_database,
+        registry=registry,
+        tool_executor=tool_executor,
+        artifact_store=art_store,
+        redis=redis_client,
+        control_client_factory=_P19ControlClient,  # type: ignore[arg-type]
+        tunnel_client_factory=_P19TunnelClient,  # type: ignore[arg-type]
+    )
+    runner = ThreadLoopRunner(
+        database=pg_database,
+        redis=redis_client,
+        admission_guard=AdmissionGuard(_SimpleAdmission({"harness_type": "oar"})),
+        model_gateway=None,  # type: ignore[arg-type]
+        egress_gate=egress,
+        tool_executor=tool_executor,
+        pending_action_gate=pending_gate,
+        oar_driver=oar_driver,
+    )
+
+    host_handle = await runtime.create(
+        MachineCreateSpec(
+            machine_id="mc_oar_p19",
+            namespace="ns_p19",
+            resource_group_id="rg_p19",
+            backend_type="local",
+        )
+    )
+
+    try:
+        async with pg_database.session() as s:
+            rg = await repositories.create_resource_group(
+                s, namespace="ns_p19", resource_group_id="rg_p19"
+            )
+            ch = await repositories.create_channel(
+                s,
+                resource_group_id=rg.resource_group_id,
+                initial_members=[("user", "u1", "chat_user")],
+            )
+            th = await repositories.create_thread(
+                s,
+                resource_group_id=rg.resource_group_id,
+                channel_id=ch.channel_id,
+                addressing_mode="implicit_default_recipient",
+                harness_config={"type": "oar", "oar_runtime": "fake"},
+            )
+            await repositories.create_machine(
+                s,
+                resource_group_id=rg.resource_group_id,
+                backend_type="local",
+                machine_ref=host_handle.to_machine_ref(),
+                machine_id=host_handle.machine_id,
+            )
+            await repositories.mount_machine(
+                s,
+                thread_id=th.thread_id,
+                machine_id=host_handle.machine_id,
+                alias="host",
+                permissions="rw",
+                is_execution_host=True,
+            )
+            await s.commit()
+
+        async def _deliver_and_run(text: str) -> Any:
+            async with pg_database.session() as s:
+                await router.deliver(
+                    s,
+                    DeliverInput(
+                        channel_id=ch.channel_id,
+                        from_actor=ActorRef(kind="external_actor", id="u1"),
+                        to_actor=ActorRef(kind="thread", id=th.thread_id),
+                        content=MessageContent(text=text),
+                    ),
+                )
+                await s.commit()
+            async with pg_database.session() as s:
+                claimed = await repositories.claim_pending_threads(
+                    s, worker_id="wk_p19", batch_size=1, lease_ttl_seconds=30
+                )
+                await s.commit()
+            return await runner.run_turn(th.thread_id, claimed[0].fencing_token)
+
+        # 1. Normal completion: lease active during turn, released after, tls_ca -> SSLContext!
+        out1 = await _deliver_and_run("turn-1")
+        assert out1.status == "completed"
+        assert lease_active_during_turn[-1] is True
+        assert runtime.has_active_lease(host_handle.machine_id) is False
+        assert observed_dial_cfgs[-1].ssl_context is not None
+        assert isinstance(observed_dial_cfgs[-1].ssl_context, ssl.SSLContext)
+        prompt_t1 = shared_state["prompts"][-1][1]["text"]
+        assert '<machine_state_update reason="initial_mounts">' in prompt_t1
+
+        # 2. Zero-delta unchanged turn on OAR: NO <machine_state_update> re-injected!
+        out2 = await _deliver_and_run("turn-2-unchanged")
+        assert out2.status == "completed"
+        assert "<machine_state_update" not in shared_state["prompts"][-1][1]["text"]
+        assert runtime.has_active_lease(host_handle.machine_id) is False
+
+        # 3. oar_disabled -> failed & lease released cleanly!
+        client_mode["oar_enabled"] = False
+        out_dis = await _deliver_and_run("turn-oar-disabled")
+        assert out_dis.status == "failed" and out_dis.reason == "oar_disabled"
+        assert runtime.has_active_lease(host_handle.machine_id) is False
+        client_mode["oar_enabled"] = True
+
+        # 4. Transient httpx/Timeout/WS/MachineDaemonError/SSL errors -> failed, abort_turn,
+        #    turn_failed committed BEFORE abort_turn, and last_consumed_channel_seq preserved!
+        from kaly.machine.backend import MachineDaemonError
+
+        async with pg_database.session() as s:
+            th_before_errs = await repositories.get_thread(s, th.thread_id)
+            assert th_before_errs is not None
+            seq_before_errs = th_before_errs.last_consumed_channel_seq
+
+        for err_kind, exc_obj, expected_reason in (
+            ("stream_error", httpx.ConnectError("conn refused"), "oar_transport_error"),
+            ("stream_error", TimeoutError("sse timeout"), "oar_transport_timeout"),
+            (
+                "stream_error",
+                MachineDaemonError("daemon overloaded", status_code=503, code="daemon_busy"),
+                "daemon_busy",
+            ),
+            (
+                "h2_error",
+                ws_exceptions.InvalidStatus(httpx.Response(502)),  # type: ignore[arg-type]
+                "oar_tunnel_error",
+            ),
+            (
+                "h2_error",
+                ssl.SSLError("[SSL: WRONG_VERSION_NUMBER] wrong version number"),
+                "oar_tls_error",
+            ),
+        ):
+            client_mode["stream_error"] = None
+            client_mode["h2_error"] = None
+            client_mode[err_kind] = exc_obj
+            aborts_before = len(aborted_turns)
+            out_err = await _deliver_and_run(f"turn-{expected_reason}")
+            assert out_err.status == "failed"
+            assert out_err.reason == expected_reason
+            assert len(aborted_turns) == aborts_before + 1
+            assert turn_failed_seen_before_abort[-1][1] == expected_reason
+            assert turn_failed_seen_before_abort[-1][2] is True
+            assert runtime.has_active_lease(host_handle.machine_id) is False
+        client_mode["stream_error"] = None
+        client_mode["h2_error"] = None
+
+        # Verify persisted turn_failed ThreadEvents & preserved last_consumed_channel_seq!
+        async with pg_database.session() as s:
+            events = await repositories.list_thread_events(s, th.thread_id, limit=200)
+            th_after_errs = await repositories.get_thread(s, th.thread_id)
+            assert th_after_errs is not None
+            assert th_after_errs.last_consumed_channel_seq >= seq_before_errs + 5
+        failed_reasons = [
+            e.payload_json.get("reason") for e in events if e.event_type == "turn_failed"
+        ]
+        assert "daemon_busy" in failed_reasons
+        assert "oar_transport_error" in failed_reasons
+        assert "oar_tls_error" in failed_reasons
+
+        # 4b. P2-4 & P3-1: ws:// endpoint with tls_ca MUST NOT attach ssl_context (avoids
+        #     ValueError); invalid & non-ASCII tls_ca on wss:// fail cleanly with oar_tls_error!
+        endpoint_behavior["control_url"] = "http://127.0.0.1:8780"
+        out_ws = await _deliver_and_run("turn-ws-no-ssl")
+        assert out_ws.status == "completed"
+        assert observed_dial_cfgs[-1].ws_url.startswith("ws://")
+        assert observed_dial_cfgs[-1].ssl_context is None
+
+        endpoint_behavior["control_url"] = "https://127.0.0.1:8780"
+        prev_ca = endpoint_behavior["tls_ca"]
+        for bad_ca in ("NOT-A-VALID-PEM", "非ASCII证书内容"):
+            endpoint_behavior["tls_ca"] = bad_ca
+            aborts_before_tls = len(aborted_turns)
+            out_bad_tls = await _deliver_and_run(f"turn-bad-tls-{len(bad_ca)}")
+            assert out_bad_tls.status == "failed"
+            assert out_bad_tls.reason == "oar_tls_error"
+            assert len(aborted_turns) == aborts_before_tls + 1
+            assert turn_failed_seen_before_abort[-1][1] == "oar_tls_error"
+            assert turn_failed_seen_before_abort[-1][2] is True
+            assert runtime.has_active_lease(host_handle.machine_id) is False
+        endpoint_behavior["tls_ca"] = prev_ca
+
+        # 5. CancelledError mid-stream releases lease cleanly!
+        client_mode["stream_error"] = "cancel"
+        async with pg_database.session() as s:
+            th_row = await repositories.get_thread(s, th.thread_id)
+            assert th_row is not None
+        with pytest.raises(asyncio.CancelledError):
+            await oar_driver.execute_turn(
+                thread=th_row,
+                fencing_token=99,
+                turn_id="turn_cancel_mid",
+                admission=AdmissionResult(config_hash="cfg", runtime_config={}),
+                tool_policies={},
+                inbound_prompt="cancel mid stream",
+                checkpoint=None,
+                rebuilt_context_text=None,
+                egress_gate=egress,
+                authorized_targets=[],
+                default_target=None,
+                implicit_default_eligible=False,
+                control_queue=asyncio.Queue(),
+                last_channel_seq=7,
+            )
+        assert runtime.has_active_lease(host_handle.machine_id) is False
+        client_mode["stream_error"] = None
+
+        # 6. get_control_endpoint failures (MachineError, MachineLostError, CancelledError, boom)
+        #    NEVER leak an acquired lease!
+        for mode, expected_exc in (
+            ("unavailable", None),
+            ("lost", None),
+            ("cancel", asyncio.CancelledError),
+            ("boom", RuntimeError),
+        ):
+            endpoint_behavior["mode"] = mode
+            if expected_exc is not None:
+                with pytest.raises(expected_exc):
+                    await oar_driver.execute_turn(
+                        thread=th_row,
+                        fencing_token=99,
+                        turn_id=f"turn_ep_{mode}",
+                        admission=AdmissionResult(config_hash="cfg", runtime_config={}),
+                        tool_policies={},
+                        inbound_prompt="test ep err",
+                        checkpoint=None,
+                        rebuilt_context_text=None,
+                        egress_gate=egress,
+                        authorized_targets=[],
+                        default_target=None,
+                        implicit_default_eligible=False,
+                        control_queue=asyncio.Queue(),
+                    )
+            else:
+                res_ep = await oar_driver.execute_turn(
+                    thread=th_row,
+                    fencing_token=99,
+                    turn_id=f"turn_ep_{mode}",
+                    admission=AdmissionResult(config_hash="cfg", runtime_config={}),
+                    tool_policies={},
+                    inbound_prompt="test ep err",
+                    checkpoint=None,
+                    rebuilt_context_text=None,
+                    egress_gate=egress,
+                    authorized_targets=[],
+                    default_target=None,
+                    implicit_default_eligible=False,
+                    control_queue=asyncio.Queue(),
+                )
+                assert res_ep.status == "failed"
+            assert runtime.has_active_lease(host_handle.machine_id) is False
+    finally:
+        await oar_driver.aclose()
+        await tool_executor.aclose()
+        await runtime.destroy(host_handle)
+        await registry.aclose()
+
+
+@pytest.mark.asyncio
+async def test_reverse_h2_tunnel_client_real_self_signed_wss_tls_ca(tmp_path: Path) -> None:
+    """P2-10: ReverseH2TunnelClient dials real self-signed wss:// with tls_ca and rejects none."""
+    import contextlib
+    import ipaddress
+    import ssl
+    from datetime import UTC, datetime, timedelta
+
+    import websockets
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    from kaly.transport.reverse_h2 import ReverseH2TunnelClient, TunnelDialConfig
+
+    # Generate an ephemeral self-signed certificate for 127.0.0.1.
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.now(UTC)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+    key_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption(),
+    )
+    cert_file = tmp_path / "server.crt"
+    key_file = tmp_path / "server.key"
+    cert_file.write_bytes(cert_pem)
+    key_file.write_bytes(key_pem)
+
+    server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ssl.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+    connected_ev = asyncio.Event()
+
+    async def _ws_handler(websocket: Any) -> None:
+        connected_ev.set()
+        with contextlib.suppress(Exception):
+            await websocket.wait_closed()
+
+    async def _noop_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope, receive, send
+
+    dummy_ctx = TunnelContext(
+        tunnel_id="tun_wss",
+        namespace="ns_wss",
+        resource_group_id="rg_wss",
+        thread_id="th_wss",
+        machine_id="mc_wss",
+        fencing_token=1,
+    )
+
+    async with websockets.serve(_ws_handler, "127.0.0.1", 0, ssl=server_ssl) as ws_srv:
+        port = ws_srv.sockets[0].getsockname()[1]
+        wss_url = f"wss://127.0.0.1:{port}/v1/tunnels/tun_wss/stream"
+
+        # 1. Without tls_ca: self-signed cert MUST fail TLS verification!
+        bad_client = ReverseH2TunnelClient(
+            TunnelDialConfig(
+                ws_url=wss_url,
+                control_token="tok_wss",
+                ssl_context=None,
+            ),
+            asgi_app=_noop_asgi,
+            tunnel_context=dummy_ctx,
+        )
+        try:
+            with pytest.raises(ssl.SSLCertVerificationError):
+                await bad_client.start(connect_timeout=3.0)
+            assert not connected_ev.is_set()
+        finally:
+            await bad_client.aclose()
+
+        # 2. With tls_ca -> ssl.create_default_context(cadata=...): handshake succeeds cleanly!
+        client_ssl = ssl.create_default_context(cadata=cert_pem.decode("ascii"))
+        good_client = ReverseH2TunnelClient(
+            TunnelDialConfig(
+                ws_url=wss_url,
+                control_token="tok_wss",
+                ssl_context=client_ssl,
+            ),
+            asgi_app=_noop_asgi,
+            tunnel_context=dummy_ctx,
+        )
+        await good_client.start(connect_timeout=3.0)
+        try:
+            await asyncio.wait_for(connected_ev.wait(), timeout=3.0)
+        finally:
+            await good_client.aclose()

@@ -12,26 +12,26 @@ use std::{
 
 use async_trait::async_trait;
 use bollard::{
-    Docker,
+    Docker, body_full,
     container::LogOutput,
     exec::StartExecResults,
-    models::{ContainerCreateBody, ExecConfig, HostConfig},
+    models::{ContainerCreateBody, ContainerStateStatusEnum, ExecConfig, HostConfig},
     query_parameters::{
-        CreateContainerOptions, CreateContainerOptionsBuilder, InspectContainerOptions,
-        ListContainersOptionsBuilder, RemoveContainerOptionsBuilder, StartContainerOptions,
-        StopContainerOptions,
+        CreateContainerOptions, CreateContainerOptionsBuilder, DownloadFromContainerOptionsBuilder,
+        InspectContainerOptions, ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
+        StartContainerOptions, StopContainerOptions, UploadToContainerOptionsBuilder,
     },
 };
 use futures::StreamExt;
 use opensol_core::{
-    Connection, ConnectionCapabilities, CreateOptions, Error, ErrorKind, ExecRequest, ExecResult,
-    ExitStatus, Result, SandboxInfo, SandboxManager, SandboxManagerCapabilities, SandboxRef,
-    SandboxSpec, SandboxState,
+    BoundedOutput, ByteStream, Connection, ConnectionCapabilities, CreateOptions, Error, ErrorKind,
+    ExecRequest, ExecResult, ExitStatus, ExposedEndpoint, Result, SandboxInfo, SandboxManager,
+    SandboxManagerCapabilities, SandboxRef, SandboxSpec, SandboxState, TransferCapabilities,
     raw::{ConnectionAccess, SandboxManagerAccess},
 };
 use tokio::io::AsyncWriteExt;
 
-use crate::util::deadline;
+use crate::{tar_util, util::deadline};
 
 /// Engine access only. None uses Bollard's environment/default socket selection.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -73,23 +73,78 @@ impl std::fmt::Debug for DockerSandboxSpec {
 #[derive(Clone)]
 pub struct DockerSandboxManager {
     client: Arc<Docker>,
+    daemon_host: String,
+}
+
+fn format_url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+fn parse_daemon_host(endpoint: Option<&str>) -> String {
+    let Some(endpoint) = endpoint else {
+        return "127.0.0.1".to_string();
+    };
+    let rest = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))
+        .or_else(|| endpoint.strip_prefix("tcp://"));
+    let Some(rest) = rest else {
+        return "127.0.0.1".to_string();
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    match host {
+        "" | "0.0.0.0" | "::" => "127.0.0.1".to_string(),
+        other => other.to_string(),
+    }
 }
 
 impl DockerSandboxManager {
     pub fn new(client: Docker) -> Result<Self> {
         Ok(Self {
             client: Arc::new(client),
+            daemon_host: "127.0.0.1".to_string(),
+        })
+    }
+
+    pub fn new_with_host(client: Docker, daemon_host: impl Into<String>) -> Result<Self> {
+        let raw = daemon_host.into();
+        let trimmed = raw.trim();
+        let host = if trimmed.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        Ok(Self {
+            client: Arc::new(client),
+            daemon_host: host,
         })
     }
 
     pub fn connect_defaults(config: DockerConfig) -> Result<Self> {
+        let env_docker_host = if config.endpoint.is_none() {
+            std::env::var("DOCKER_HOST").ok()
+        } else {
+            None
+        };
+        let daemon_host =
+            parse_daemon_host(config.endpoint.as_deref().or(env_docker_host.as_deref()));
         let client = match config.endpoint {
             Some(endpoint) if endpoint.starts_with("unix://") => Docker::connect_with_socket(&endpoint, 120, bollard::API_DEFAULT_VERSION),
             Some(endpoint) if endpoint.starts_with("http://") => Docker::connect_with_http(&endpoint, 120, bollard::API_DEFAULT_VERSION),
             Some(_) => return Err(Error::invalid("docker", "configure", "endpoint must use unix:// or http://; use a native client for other transports")),
             None => Docker::connect_with_defaults(),
         }.map_err(|error| docker_error(error, "connect"))?;
-        Self::new(client)
+        Self::new_with_host(client, daemon_host)
     }
 
     pub fn sandboxes(&self) -> SandboxManager {
@@ -143,6 +198,31 @@ fn sandbox_info(
         labels: labels.unwrap_or_default().into_iter().collect(),
         state,
         native_state,
+        expires_at: None,
+        idle_timeout_seconds: None,
+    }
+}
+
+pub(crate) fn docker_sandbox_manager_capabilities() -> SandboxManagerCapabilities {
+    SandboxManagerCapabilities {
+        sandbox: opensol_core::SandboxCapabilities {
+            port_exposure: true,
+            ..SandboxManagerCapabilities::BASIC.sandbox
+        },
+        ..SandboxManagerCapabilities::BASIC
+    }
+}
+
+pub(crate) fn docker_connection_capabilities() -> ConnectionCapabilities {
+    ConnectionCapabilities {
+        stdin: Some(opensol_core::InputConstraints::BYTES),
+        timeout: true,
+        separate_stderr: true,
+        cancellation: opensol_core::ExecCancellation::NoTargetTerminationGuarantee,
+        transfer: Some(TransferCapabilities {
+            file: true,
+            archive: true,
+        }),
     }
 }
 
@@ -152,7 +232,7 @@ impl SandboxManagerAccess for DockerSandboxManager {
         "docker"
     }
     fn capabilities(&self) -> SandboxManagerCapabilities {
-        SandboxManagerCapabilities::BASIC
+        docker_sandbox_manager_capabilities()
     }
 
     async fn list(&self) -> Result<Vec<SandboxInfo>> {
@@ -278,6 +358,103 @@ impl SandboxManagerAccess for DockerSandboxManager {
             .await
             .map_err(|error| docker_error(error, "delete"))
     }
+
+    async fn expose_port(&self, resource: &SandboxRef, port: u16) -> Result<ExposedEndpoint> {
+        let info = self
+            .client
+            .inspect_container(&resource.id, None::<InspectContainerOptions>)
+            .await
+            .map_err(|error| docker_error(error, "expose_port"))?;
+        let is_running = info.state.as_ref().is_some_and(|s| {
+            s.running == Some(true)
+                && s.paused != Some(true)
+                && s.restarting != Some(true)
+                && s.dead != Some(true)
+                && s.status == Some(ContainerStateStatusEnum::RUNNING)
+        });
+        if !is_running {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                "docker",
+                "expose_port",
+                "container is not running",
+            ));
+        }
+        let daemon_host = format_url_host(&self.daemon_host);
+        if info
+            .host_config
+            .as_ref()
+            .and_then(|hc| hc.network_mode.as_deref())
+            == Some("host")
+        {
+            return Ok(ExposedEndpoint {
+                url: format!("http://{daemon_host}:{port}"),
+                headers: BTreeMap::new(),
+                tls_ca: None,
+            });
+        }
+        let Some(network_settings) = info.network_settings else {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                "docker",
+                "expose_port",
+                "container has no network settings",
+            ));
+        };
+        let port_key = format!("{port}/tcp");
+        if let Some(Some(bindings)) = network_settings
+            .ports
+            .as_ref()
+            .and_then(|ports| ports.get(&port_key))
+        {
+            for binding in bindings {
+                let Some(host_port) = binding.host_port.as_deref().filter(|p| !p.is_empty()) else {
+                    continue;
+                };
+                let raw_host = binding.host_ip.as_deref().unwrap_or("");
+                let host = match raw_host {
+                    "" | "0.0.0.0" | "::" => daemon_host.clone(),
+                    value => format_url_host(value),
+                };
+                return Ok(ExposedEndpoint {
+                    url: format!("http://{host}:{host_port}"),
+                    headers: BTreeMap::new(),
+                    tls_ca: None,
+                });
+            }
+        }
+        let container_ip = network_settings.networks.as_ref().and_then(|networks| {
+            let mut entries: Vec<(&String, _)> = networks.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            entries.into_iter().find_map(|(_, endpoint)| {
+                endpoint
+                    .ip_address
+                    .as_deref()
+                    .filter(|ip| !ip.is_empty())
+                    .or_else(|| {
+                        endpoint
+                            .global_ipv6_address
+                            .as_deref()
+                            .filter(|ip| !ip.is_empty())
+                    })
+                    .map(str::to_owned)
+            })
+        });
+        let Some(ip) = container_ip else {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                "docker",
+                "expose_port",
+                "container has no reachable address or port mapping",
+            ));
+        };
+        let host = format_url_host(&ip);
+        Ok(ExposedEndpoint {
+            url: format!("http://{host}:{port}"),
+            headers: BTreeMap::new(),
+            tls_ca: None,
+        })
+    }
 }
 
 /// Completed commands in an existing container. No lifecycle object is required.
@@ -311,12 +488,7 @@ impl ConnectionAccess for DockerConnection {
         "docker"
     }
     fn capabilities(&self) -> ConnectionCapabilities {
-        ConnectionCapabilities {
-            stdin: Some(opensol_core::InputConstraints::BYTES),
-            timeout: true,
-            separate_stderr: true,
-            cancellation: opensol_core::ExecCancellation::NoTargetTerminationGuarantee,
-        }
+        docker_connection_capabilities()
     }
 
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult> {
@@ -382,19 +554,19 @@ impl ConnectionAccess for DockerConnection {
                 }
                 Ok::<_, Error>(())
             };
+            let max_output_bytes = request.max_output_bytes;
             let read = async {
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
+                let mut capture = BoundedOutput::new(max_output_bytes);
                 while let Some(chunk) = output.next().await {
                     match chunk.map_err(|error| docker_error(error, "exec"))? {
                         LogOutput::StdOut { message } | LogOutput::Console { message } => {
-                            stdout.extend(message)
+                            capture.push_stdout(&message)
                         }
-                        LogOutput::StdErr { message } => stderr.extend(message),
+                        LogOutput::StdErr { message } => capture.push_stderr(&message),
                         LogOutput::StdIn { .. } => {}
                     }
                 }
-                Ok::<_, Error>((stdout, stderr))
+                Ok::<_, Error>(capture)
             };
             let completion = async {
                 loop {
@@ -436,13 +608,170 @@ impl ConnectionAccess for DockerConnection {
                     }
                 }
             };
-            let (exit, (stdout, stderr)) = tokio::try_join!(wait, read)?;
-            Ok(ExecResult {
-                stdout,
-                stderr,
-                exit,
-            })
+            let (exit, capture) = tokio::try_join!(wait, read)?;
+            Ok(capture.into_result(exit))
         })
         .await
+    }
+
+    async fn download_file(&self, path: &str) -> Result<Vec<u8>> {
+        let mut stream = self.client.download_from_container(
+            &self.container,
+            Some(
+                DownloadFromContainerOptionsBuilder::default()
+                    .path(path)
+                    .build(),
+            ),
+        );
+        let mut tar_bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|error| docker_error(error, "download_file"))?;
+            tar_bytes.extend_from_slice(&bytes);
+        }
+        tar_util::unpack_single_file(&tar_bytes, "docker", "download_file")
+    }
+
+    async fn upload_file(&self, path: &str, data: Vec<u8>) -> Result<()> {
+        if path.ends_with('/') {
+            return Err(Error::invalid(
+                "docker",
+                "upload_file",
+                "target path must name a file, not a directory",
+            ));
+        }
+        let is_absolute = path.starts_with('/');
+        let segments: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
+        if segments.is_empty() || segments.iter().any(|seg| *seg == "." || *seg == "..") {
+            return Err(Error::invalid(
+                "docker",
+                "upload_file",
+                "target path must name a file",
+            ));
+        }
+        // Start from the file's direct parent directory so --read-only rootfs containers
+        // with writable mounts succeed without touching "/", walking upward only when
+        // intermediate parent directories do not exist yet (HTTP 404 archive path miss).
+        for prefix_len in (0..segments.len()).rev() {
+            let target_dir = if is_absolute {
+                if prefix_len == 0 {
+                    "/".to_string()
+                } else {
+                    format!("/{}", segments[..prefix_len].join("/"))
+                }
+            } else if prefix_len == 0 {
+                ".".to_string()
+            } else {
+                segments[..prefix_len].join("/")
+            };
+            let tar_path = segments[prefix_len..].join("/");
+            let tar_bytes = tar_util::pack_single_file(&tar_path, &data);
+            let res = self
+                .client
+                .upload_to_container(
+                    &self.container,
+                    Some(
+                        UploadToContainerOptionsBuilder::default()
+                            .path(&target_dir)
+                            .no_overwrite_dir_non_dir("true")
+                            .build(),
+                    ),
+                    body_full(bytes::Bytes::from(tar_bytes)),
+                )
+                .await;
+            match res {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let missing_archive_path = matches!(
+                        &error,
+                        bollard::errors::Error::DockerResponseServerError {
+                            status_code: 404,
+                            message,
+                        } if !message
+                            .trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("no such container")
+                    );
+                    if prefix_len > 0 && missing_archive_path {
+                        continue;
+                    }
+                    return Err(docker_error(error, "upload_file"));
+                }
+            }
+        }
+        Err(Error::invalid(
+            "docker",
+            "upload_file",
+            "target path must name a file",
+        ))
+    }
+
+    async fn export_archive(&self, path: &str) -> Result<ByteStream> {
+        let mut stream = self.client.download_from_container(
+            &self.container,
+            Some(
+                DownloadFromContainerOptionsBuilder::default()
+                    .path(path)
+                    .build(),
+            ),
+        );
+        let mut tar_bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|error| docker_error(error, "export_archive"))?;
+            tar_bytes.extend_from_slice(&bytes);
+        }
+        let normalized =
+            tar_util::normalize_docker_archive(&tar_bytes, path, "docker", "export_archive")?;
+        let chunks: Vec<Result<Vec<u8>>> = normalized
+            .chunks(64 * 1024)
+            .map(|chunk| Ok(chunk.to_vec()))
+            .collect();
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
+
+    async fn import_archive(&self, path: &str, mut archive: ByteStream) -> Result<()> {
+        let mut tar_bytes = Vec::new();
+        while let Some(chunk) = archive.next().await {
+            tar_bytes.extend_from_slice(&chunk?);
+        }
+        self.client
+            .upload_to_container(
+                &self.container,
+                Some(
+                    UploadToContainerOptionsBuilder::default()
+                        .path(path)
+                        .build(),
+                ),
+                body_full(bytes::Bytes::from(tar_bytes)),
+            )
+            .await
+            .map_err(|error| docker_error(error, "import_archive"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_url_host, parse_daemon_host};
+
+    #[test]
+    fn parse_daemon_host_covers_schemes_ipv6_wildcards_and_userinfo() {
+        assert_eq!(parse_daemon_host(None), "127.0.0.1");
+        assert_eq!(
+            parse_daemon_host(Some("unix:///var/run/docker.sock")),
+            "127.0.0.1"
+        );
+        assert_eq!(parse_daemon_host(Some("tcp://10.0.0.5:2375")), "10.0.0.5");
+        assert_eq!(
+            parse_daemon_host(Some("https://docker.internal:2376/v1")),
+            "docker.internal"
+        );
+        assert_eq!(
+            parse_daemon_host(Some("http://user:pass@192.168.1.9:2375")),
+            "192.168.1.9"
+        );
+        assert_eq!(parse_daemon_host(Some("http://[::1]:2375")), "::1");
+        assert_eq!(parse_daemon_host(Some("tcp://0.0.0.0:2375")), "127.0.0.1");
+        assert_eq!(parse_daemon_host(Some("tcp://[::]:2375")), "127.0.0.1");
+        assert_eq!(format_url_host("::1"), "[::1]");
+        assert_eq!(format_url_host("127.0.0.1"), "127.0.0.1");
     }
 }

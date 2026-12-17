@@ -1,24 +1,32 @@
 <script setup lang="ts">
 /**
- * Settings tab for managing OpenSOL Machine Profiles (`/api/machine-profiles`).
+ * Settings tab for managing three-part orthogonal OpenSOL Machine Profiles (`/api/machine-profiles`).
  *
- * Covers all 6 OpenSOL backends and 7 transport dial modes, validates non-negative
- * integer TTL fields via `parseRequiredNonNegInt`, and emits `deleted` so the parent
- * refreshes Agents whose `machine_profile_id` and `active_snapshot_hash` were updated.
+ * Discovers available OpenSOL backends dynamically via `GET /api/machine-backends`
+ * (zero hardcoded backend enum), supports `ownership_mode` (`managed | attached`),
+ * OpenSOL config/spec/composition JSON sections, and orthogonal `daemon_dial_json`
+ * (`none | local_uds | direct_http | opensol_expose | ssh_forward`, zero Landlock).
  */
-import { ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { formatApiError, kapyApi } from "../api/http";
 import {
-  MACHINE_BACKENDS,
-  TRANSPORT_DIAL_MODES,
-  type MachineBackend,
+  DAEMON_DIAL_MODES,
+  OWNERSHIP_MODES,
+  type DaemonDialConfig,
+  type DaemonDialMode,
   type MachineProfileResponse,
-  type TransportDialMode,
+  type OpenSolBackendDescriptor,
+  type OwnershipMode,
 } from "../api/types";
-import { parseJsonObject, parseRequiredNonNegInt } from "../utils/helpers";
+import {
+  collectBackendOptions,
+  parseJsonObject,
+  parseRequiredNonNegInt,
+} from "../utils/helpers";
 
-defineProps<{
+const props = defineProps<{
   machineProfiles: MachineProfileResponse[];
+  availableBackends?: OpenSolBackendDescriptor[];
 }>();
 
 const emit = defineEmits<{
@@ -29,45 +37,92 @@ const emit = defineEmits<{
   error: [message: string];
 }>();
 
+const backendOptions = computed<string[]>(() =>
+  collectBackendOptions(props.availableBackends, props.machineProfiles, profBackend.value),
+);
+
 const editingProfileId = ref<string | null>(null);
 const profName = ref("");
-const profBackend = ref<MachineBackend>("docker");
-const profDialMode = ref<TransportDialMode>("none");
+const profBackend = ref<string>(props.availableBackends?.[0]?.backend ?? "local");
+const profBackendTouched = ref(false);
+const profOwnershipMode = ref<OwnershipMode>("managed");
+
+watch(
+  () => props.availableBackends,
+  (next) => {
+    if (
+      !editingProfileId.value &&
+      !profBackendTouched.value &&
+      next &&
+      next.length > 0 &&
+      next[0]?.backend
+    ) {
+      profBackend.value = next[0].backend;
+    }
+  },
+  { immediate: true },
+);
+const profDialMode = ref<DaemonDialMode>("none");
+const profDaemonDialExtraText = ref("{}");
 const profIdleTtl = ref<number | string>(900);
 const profMaxKeepAwake = ref<number | string>(3600);
-const profConfigText = ref("{}");
+const profOpensolConfigText = ref("{}");
 const profDefaultSpecText = ref("{}");
+const profConnConfigText = ref("");
+const profPmConfigText = ref("");
 const profFormError = ref<string | null>(null);
 const profSaving = ref(false);
 
 function resetProfileForm(): void {
   editingProfileId.value = null;
   profName.value = "";
-  profBackend.value = "docker";
+  profBackend.value = props.availableBackends?.[0]?.backend ?? "local";
+  profBackendTouched.value = false;
+  profOwnershipMode.value = "managed";
   profDialMode.value = "none";
+  profDaemonDialExtraText.value = "{}";
   profIdleTtl.value = 900;
   profMaxKeepAwake.value = 3600;
-  profConfigText.value = "{}";
+  profOpensolConfigText.value = "{}";
   profDefaultSpecText.value = "{}";
+  profConnConfigText.value = "";
+  profPmConfigText.value = "";
   profFormError.value = null;
 }
 
 function editProfile(profile: MachineProfileResponse): void {
   editingProfileId.value = profile.id;
   profName.value = profile.name;
-  profBackend.value = MACHINE_BACKENDS.includes(profile.backend as MachineBackend)
-    ? (profile.backend as MachineBackend)
-    : "docker";
-  profDialMode.value = TRANSPORT_DIAL_MODES.includes(
-    profile.transport_dial_mode as TransportDialMode,
-  )
-    ? (profile.transport_dial_mode as TransportDialMode)
+  profBackend.value = profile.backend || "local";
+  profOwnershipMode.value =
+    profile.ownership_mode === "attached" ? "attached" : "managed";
+  const dial = profile.daemon_dial_json ?? { mode: "none" };
+  profDialMode.value = DAEMON_DIAL_MODES.includes(dial.mode as DaemonDialMode)
+    ? (dial.mode as DaemonDialMode)
     : "none";
+  const { mode: _mode, ...dialRest } = dial;
+  profDaemonDialExtraText.value = JSON.stringify(dialRest, null, 2);
   profIdleTtl.value = profile.idle_stop_ttl_seconds;
   profMaxKeepAwake.value = profile.max_keep_awake_seconds;
-  profConfigText.value = JSON.stringify(profile.config_json ?? {}, null, 2);
-  profDefaultSpecText.value = JSON.stringify(profile.default_spec_json ?? {}, null, 2);
+  profOpensolConfigText.value = JSON.stringify(profile.opensol_config_json ?? {}, null, 2);
+  profDefaultSpecText.value = JSON.stringify(profile.default_sandbox_spec_json ?? {}, null, 2);
+  profConnConfigText.value = profile.opensol_connection_config_json
+    ? JSON.stringify(profile.opensol_connection_config_json, null, 2)
+    : "";
+  profPmConfigText.value = profile.opensol_process_manager_config_json
+    ? JSON.stringify(profile.opensol_process_manager_config_json, null, 2)
+    : "";
   profFormError.value = null;
+}
+
+function parseOptionalJsonObject(
+  raw: string,
+  fieldName: string,
+): Record<string, unknown> | null {
+  if (!raw.trim()) {
+    return null;
+  }
+  return parseJsonObject(raw, fieldName);
 }
 
 async function submitProfile(): Promise<void> {
@@ -76,34 +131,58 @@ async function submitProfile(): Promise<void> {
     profFormError.value = "Profile name is required.";
     return;
   }
+  if (!profBackend.value.trim()) {
+    profFormError.value = "OpenSOL backend name is required.";
+    return;
+  }
 
   let idleTtlNum: number;
   let maxKeepAwakeNum: number;
-  let configJson: Record<string, unknown>;
+  let opensolConfigJson: Record<string, unknown>;
   let defaultSpecJson: Record<string, unknown>;
+  let connConfigJson: Record<string, unknown> | null;
+  let pmConfigJson: Record<string, unknown> | null;
+  let dialExtra: Record<string, unknown>;
   try {
     idleTtlNum = parseRequiredNonNegInt(String(profIdleTtl.value), "idle_stop_ttl_seconds");
     maxKeepAwakeNum = parseRequiredNonNegInt(
       String(profMaxKeepAwake.value),
       "max_keep_awake_seconds",
     );
-    configJson = parseJsonObject(profConfigText.value, "config_json");
-    defaultSpecJson = parseJsonObject(profDefaultSpecText.value, "default_spec_json");
+    opensolConfigJson = parseJsonObject(profOpensolConfigText.value, "opensol_config_json");
+    defaultSpecJson = parseJsonObject(profDefaultSpecText.value, "default_sandbox_spec_json");
+    connConfigJson = parseOptionalJsonObject(
+      profConnConfigText.value,
+      "opensol_connection_config_json",
+    );
+    pmConfigJson = parseOptionalJsonObject(
+      profPmConfigText.value,
+      "opensol_process_manager_config_json",
+    );
+    dialExtra = parseJsonObject(profDaemonDialExtraText.value, "daemon_dial_json");
   } catch (err) {
     profFormError.value = formatApiError(err);
     return;
   }
 
+  const daemonDial: DaemonDialConfig = {
+    ...(dialExtra as Partial<DaemonDialConfig>),
+    mode: profDialMode.value,
+  };
+
   profSaving.value = true;
   try {
     const payload = {
       name: profName.value.trim(),
-      backend: profBackend.value,
-      transport_dial_mode: profDialMode.value,
+      backend: profBackend.value.trim(),
+      ownership_mode: profOwnershipMode.value,
+      opensol_config_json: opensolConfigJson,
+      default_sandbox_spec_json: defaultSpecJson,
+      opensol_connection_config_json: connConfigJson,
+      opensol_process_manager_config_json: pmConfigJson,
+      daemon_dial_json: daemonDial,
       idle_stop_ttl_seconds: idleTtlNum,
       max_keep_awake_seconds: maxKeepAwakeNum,
-      config_json: configJson,
-      default_spec_json: defaultSpecJson,
     };
 
     if (editingProfileId.value) {
@@ -143,6 +222,9 @@ async function handleDeleteProfile(profile: MachineProfileResponse): Promise<voi
     <div class="panel">
       <div class="panel-header">
         <strong>OpenSOL Machine Profiles</strong>
+        <span class="muted mono" data-testid="discovered-backends-count">
+          discovered_backends={{ availableBackends?.length ?? 0 }}
+        </span>
       </div>
       <div style="overflow-x: auto">
         <table class="data-table">
@@ -150,7 +232,8 @@ async function handleDeleteProfile(profile: MachineProfileResponse): Promise<voi
             <tr>
               <th>Name</th>
               <th>Backend</th>
-              <th>Dial Mode</th>
+              <th>Ownership</th>
+              <th>Daemon Dial</th>
               <th>Idle Stop TTL</th>
               <th>Max Keep-Awake</th>
               <th>Actions</th>
@@ -158,7 +241,7 @@ async function handleDeleteProfile(profile: MachineProfileResponse): Promise<voi
           </thead>
           <tbody>
             <tr v-if="machineProfiles.length === 0">
-              <td colspan="6" class="empty-state">No machine profiles configured yet.</td>
+              <td colspan="7" class="empty-state">No machine profiles configured yet.</td>
             </tr>
             <tr v-for="prof in machineProfiles" :key="prof.id" data-testid="profile-row">
               <td>
@@ -166,7 +249,8 @@ async function handleDeleteProfile(profile: MachineProfileResponse): Promise<voi
                 <div class="muted mono">{{ prof.id }}</div>
               </td>
               <td><span class="badge">{{ prof.backend }}</span></td>
-              <td class="mono">{{ prof.transport_dial_mode }}</td>
+              <td><span class="badge badge-info">{{ prof.ownership_mode }}</span></td>
+              <td class="mono">{{ prof.daemon_dial_json?.mode ?? "none" }}</td>
               <td class="mono">{{ prof.idle_stop_ttl_seconds }}s</td>
               <td class="mono">{{ prof.max_keep_awake_seconds }}s</td>
               <td>
@@ -227,25 +311,41 @@ async function handleDeleteProfile(profile: MachineProfileResponse): Promise<voi
             />
           </div>
           <div class="field">
-            <label for="prof-backend">Backend (OpenSOL)</label>
-            <select
+            <label for="prof-backend">Backend (OpenSOL list_backends or custom)</label>
+            <input
               id="prof-backend"
               v-model="profBackend"
+              type="text"
+              list="prof-backend-options"
+              class="input mono"
+              placeholder="e.g., local, docker, e2b, ssh, daytona"
+              data-testid="profile-backend-input"
+              @input="profBackendTouched = true"
+            />
+            <datalist id="prof-backend-options" data-testid="profile-backend-options">
+              <option v-for="b in backendOptions" :key="b" :value="b">{{ b }}</option>
+            </datalist>
+          </div>
+          <div class="field">
+            <label for="prof-ownership">ownership_mode</label>
+            <select
+              id="prof-ownership"
+              v-model="profOwnershipMode"
               class="select mono"
-              data-testid="profile-backend-select"
+              data-testid="profile-ownership-select"
             >
-              <option v-for="b in MACHINE_BACKENDS" :key="b" :value="b">{{ b }}</option>
+              <option v-for="m in OWNERSHIP_MODES" :key="m" :value="m">{{ m }}</option>
             </select>
           </div>
           <div class="field">
-            <label for="prof-dial">transport_dial_mode</label>
+            <label for="prof-dial">daemon_dial.mode</label>
             <select
               id="prof-dial"
               v-model="profDialMode"
               class="select mono"
               data-testid="profile-dial-select"
             >
-              <option v-for="m in TRANSPORT_DIAL_MODES" :key="m" :value="m">{{ m }}</option>
+              <option v-for="m in DAEMON_DIAL_MODES" :key="m" :value="m">{{ m }}</option>
             </select>
           </div>
           <div class="row-wrap">
@@ -275,23 +375,55 @@ async function handleDeleteProfile(profile: MachineProfileResponse): Promise<voi
             </div>
           </div>
           <div class="field">
-            <label for="prof-config-json">config_json</label>
+            <label for="prof-config-json">opensol_config_json (Tier-1 BackendConfig)</label>
             <textarea
               id="prof-config-json"
-              v-model="profConfigText"
+              v-model="profOpensolConfigText"
               class="textarea code-editor"
               rows="4"
               data-testid="profile-config-textarea"
             />
           </div>
           <div class="field">
-            <label for="prof-spec-json">default_spec_json</label>
+            <label for="prof-spec-json">default_sandbox_spec_json (Tier-1 SandboxSpec)</label>
             <textarea
               id="prof-spec-json"
               v-model="profDefaultSpecText"
               class="textarea code-editor"
               rows="4"
               data-testid="profile-spec-textarea"
+            />
+          </div>
+          <div class="field">
+            <label for="prof-dial-extra-json">daemon_dial_json extra options (Tier-2 Daemon)</label>
+            <textarea
+              id="prof-dial-extra-json"
+              v-model="profDaemonDialExtraText"
+              class="textarea code-editor"
+              rows="3"
+              data-testid="profile-dial-extra-textarea"
+            />
+          </div>
+          <div class="field">
+            <label for="prof-conn-json">opensol_connection_config_json (optional Layer-2)</label>
+            <textarea
+              id="prof-conn-json"
+              v-model="profConnConfigText"
+              class="textarea code-editor"
+              rows="2"
+              placeholder="(leave empty for backend default)"
+              data-testid="profile-conn-textarea"
+            />
+          </div>
+          <div class="field">
+            <label for="prof-pm-json">opensol_process_manager_config_json (optional Layer-3)</label>
+            <textarea
+              id="prof-pm-json"
+              v-model="profPmConfigText"
+              class="textarea code-editor"
+              rows="2"
+              placeholder="(leave empty for backend default)"
+              data-testid="profile-pm-textarea"
             />
           </div>
         </div>

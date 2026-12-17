@@ -52,10 +52,12 @@ from .models import (
     VALID_DELIVERY_WHEN,
     VALID_HARNESS_TYPES,
     VALID_MACHINE_ACCESS_MODES,
+    VALID_MACHINE_OWNERSHIP_MODES,
     VALID_MESSAGE_KINDS,
     VALID_MESSAGE_ORIGINS,
     VALID_MOUNT_PERMISSIONS,
     VALID_PENDING_ACTION_STATUSES,
+    VALID_SNAPSHOT_FIDELITIES,
     VALID_THREAD_ADDRESSING_MODES,
     VALID_THREAD_CHANNEL_ROLES,
     VALID_TOMBSTONE_SCOPE_TYPES,
@@ -76,12 +78,15 @@ from .models import (
     InboxDelivery,
     Machine,
     MachineAccessMode,
+    MachineOwnershipMode,
+    MachineSnapshot,
     MessageKind,
     MessageOrigin,
     MountPermissions,
     PendingAction,
     PendingActionStatus,
     ResourceGroup,
+    SnapshotFidelity,
     Thread,
     ThreadAddressingMode,
     ThreadChannelRole,
@@ -137,6 +142,7 @@ class RetireResourceGroupResult:
     cancelled_thread_ids: tuple[str, ...]
     detached_mount_count: int
     invalidated_checkpoint_count: int
+    detached_machine_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -495,6 +501,7 @@ async def purge_tombstoned_scope(
         "threads": 0,
         "channels": 0,
         "machines": 0,
+        "snapshots": 0,
         "resource_groups": 0,
     }
 
@@ -627,6 +634,18 @@ async def purge_tombstoned_scope(
             .execution_options(synchronize_session="fetch")
         )
         counts["resource_groups"] += _rowcount(res_rg)
+
+    # Always purge logical Snapshots in the tombstoned scope even if RG rows were already gone.
+    if scope_type == "namespace":
+        snap_pred: Any = col(MachineSnapshot.namespace) == scope_id
+    else:
+        snap_pred = col(MachineSnapshot.resource_group_id) == scope_id
+    res_snap = await session.execute(
+        sa.delete(MachineSnapshot)
+        .where(snap_pred)
+        .execution_options(synchronize_session="fetch")
+    )
+    counts["snapshots"] += _rowcount(res_snap)
 
     tombstone.purged_at = ts
     await session.flush()
@@ -964,14 +983,21 @@ async def retire_resource_group(
     )
     owned_machine_ids = [m.machine_id for m in machines]
     retired_machine_ids: list[str] = []
+    detached_machine_ids: list[str] = []
     for machine in machines:
         if machine.status == "active":
-            machine.status = "retired"
-            machine.retired_at = machine.retired_at or ts
-            machine.next_gc_at = machine.next_gc_at or ts
             machine.awake_until = None
             machine.updated_at = ts
-            retired_machine_ids.append(machine.machine_id)
+            if machine.ownership_mode == "attached":
+                machine.status = "detached"
+                machine.detached_at = machine.detached_at or ts
+                machine.next_gc_at = None
+                detached_machine_ids.append(machine.machine_id)
+            else:
+                machine.status = "retired"
+                machine.retired_at = machine.retired_at or ts
+                machine.next_gc_at = machine.next_gc_at or ts
+                retired_machine_ids.append(machine.machine_id)
 
     detached_mount_count = 0
     mount_predicates: list[Any] = []
@@ -987,12 +1013,23 @@ async def retire_resource_group(
         )
         detached_mount_count = _rowcount(del_res)
 
-    invalidated_checkpoint_count = await _invalidate_machine_checkpoints(
-        session,
-        machine_ids=owned_machine_ids,
-        reason="host_machine_retired",
-        ts=ts,
-    )
+    invalidated_checkpoint_count = 0
+    if retired_machine_ids:
+        invalidated_checkpoint_count += await _invalidate_machine_checkpoints(
+            session,
+            machine_ids=retired_machine_ids,
+            reason="host_machine_retired",
+            ts=ts,
+            clear_host_machine_id=True,
+        )
+    if detached_machine_ids:
+        invalidated_checkpoint_count += await _invalidate_machine_checkpoints(
+            session,
+            machine_ids=detached_machine_ids,
+            reason="host_machine_detached",
+            ts=ts,
+            clear_host_machine_id=True,
+        )
 
     await session.flush()
     return RetireResourceGroupResult(
@@ -1000,6 +1037,7 @@ async def retire_resource_group(
         archived_channel_ids=tuple(archived_channel_ids),
         archived_thread_ids=archived_thread_ids,
         retired_machine_ids=tuple(retired_machine_ids),
+        detached_machine_ids=tuple(detached_machine_ids),
         cancelled_thread_ids=cancelled_thread_ids,
         detached_mount_count=detached_mount_count,
         invalidated_checkpoint_count=invalidated_checkpoint_count,
@@ -1018,6 +1056,8 @@ async def create_machine(
     backend_type: str,
     machine_ref: str,
     machine_id: str | None = None,
+    ownership_mode: MachineOwnershipMode = "managed",
+    parent_machine_id: str | None = None,
     base_snapshot_id: str | None = None,
     access_mode: MachineAccessMode = "concurrent",
     allow_cross_group_mount: bool = False,
@@ -1026,6 +1066,7 @@ async def create_machine(
 ) -> Machine:
     """Register a logical Machine owned by an active, non-tombstoned ResourceGroup."""
     _require_valid_choice(access_mode, VALID_MACHINE_ACCESS_MODES, "access_mode")
+    _require_valid_choice(ownership_mode, VALID_MACHINE_OWNERSHIP_MODES, "ownership_mode")
     rg = await _require_active_rg(session, resource_group_id, action="create Machine in")
     ts = _utcnow(now)
     machine = Machine(
@@ -1033,7 +1074,9 @@ async def create_machine(
         namespace=rg.namespace,
         resource_group_id=rg.resource_group_id,
         backend_type=backend_type,
+        ownership_mode=ownership_mode,
         machine_ref=machine_ref,
+        parent_machine_id=parent_machine_id,
         base_snapshot_id=base_snapshot_id,
         access_mode=access_mode,
         allow_cross_group_mount=allow_cross_group_mount,
@@ -1094,25 +1137,35 @@ async def retire_machine(
     *,
     now: datetime | None = None,
 ) -> RetireMachineResult:
-    """Idempotently retire a single Machine, detach all mounts, and invalidate local Checkpoints.
+    """Idempotently retire (``managed``) or detach (``attached``) a single Machine.
 
-    Transitions an ``active`` Machine to ``retired`` (without regressing an
-    already ``destroyed`` Machine), force-detaches all mounts (including
-    cross-group borrowers), and invalidates any ``locality="machine_local"``
-    Checkpoints referencing ``machine_id`` while preserving ``Thread`` and
-    ``Channel`` liveness.
+    - ``ownership_mode == "managed"``: transitions ``active -> retired`` and
+      queues Worker GC physical destruction (``next_gc_at = now``), without
+      regressing an already ``destroyed`` Machine.
+    - ``ownership_mode == "attached"``: synchronously transitions
+      ``active -> detached`` (``detached_at = now``, ``next_gc_at = None``),
+      never queuing physical destruction of the external host.
+    - In both modes, force-detaches all mounts (including cross-group borrowers)
+      and invalidates any ``locality="machine_local"`` Checkpoints referencing
+      ``machine_id`` while preserving ``Thread`` and ``Channel`` liveness.
     """
     machine = await _get_or_404(
         session, Machine, machine_id, label="Machine", id_field="machine_id", for_update=True
     )
 
     ts = _utcnow(now)
+    is_attached = machine.ownership_mode == "attached"
     if machine.status == "active":
-        machine.status = "retired"
-        machine.retired_at = machine.retired_at or ts
-        machine.next_gc_at = machine.next_gc_at or ts
         machine.awake_until = None
         machine.updated_at = ts
+        if is_attached:
+            machine.status = "detached"
+            machine.detached_at = machine.detached_at or ts
+            machine.next_gc_at = None
+        else:
+            machine.status = "retired"
+            machine.retired_at = machine.retired_at or ts
+            machine.next_gc_at = machine.next_gc_at or ts
 
     detached_rows = (
         (
@@ -1130,8 +1183,9 @@ async def retire_machine(
     invalidated_count = await _invalidate_machine_checkpoints(
         session,
         machine_ids=[machine_id],
-        reason="host_machine_retired",
+        reason="host_machine_detached" if is_attached else "host_machine_retired",
         ts=ts,
+        clear_host_machine_id=True,
     )
     await session.flush()
     return RetireMachineResult(
@@ -1188,11 +1242,12 @@ async def list_machines_due_for_gc(
     limit: int = 50,
     now: datetime | None = None,
 ) -> list[Machine]:
-    """Select retired Machines whose ``next_gc_at`` is due using ``SKIP LOCKED``."""
+    """Select retired ``managed`` Machines whose ``next_gc_at`` is due using ``SKIP LOCKED``."""
     ts = _utcnow(now)
     stmt = (
         select(Machine)
         .where(
+            col(Machine.ownership_mode) == "managed",
             col(Machine.status) == "retired",
             sa.or_(col(Machine.next_gc_at).is_(None), col(Machine.next_gc_at) <= ts),
         )
@@ -1210,24 +1265,98 @@ async def list_idle_machines_for_stop(
     idle_before: datetime,
     limit: int = 50,
     now: datetime | None = None,
+    after_last_used_at: datetime | None = None,
+    after_machine_id: str | None = None,
 ) -> list[Machine]:
-    """Select active Machines eligible for the Generalized Worker Idle Stopper."""
+    """Select active ``managed`` Machines eligible for the Generalized Worker Idle Stopper."""
     if not backend_types:
         return []
     ts = _utcnow(now)
     cutoff = _utcnow(idle_before)
+    conditions: list[Any] = [
+        col(Machine.ownership_mode) == "managed",
+        col(Machine.status) == "active",
+        col(Machine.backend_type).in_(list(backend_types)),
+        col(Machine.last_used_at) < cutoff,
+        sa.or_(col(Machine.awake_until).is_(None), col(Machine.awake_until) < ts),
+    ]
+    if after_last_used_at is not None and after_machine_id is not None:
+        cursor_ts = _utcnow(after_last_used_at)
+        conditions.append(
+            sa.or_(
+                col(Machine.last_used_at) > cursor_ts,
+                sa.and_(
+                    col(Machine.last_used_at) == cursor_ts,
+                    col(Machine.machine_id) > after_machine_id,
+                ),
+            )
+        )
     stmt = (
         select(Machine)
-        .where(
-            col(Machine.status) == "active",
-            col(Machine.backend_type).in_(list(backend_types)),
-            col(Machine.last_used_at) < cutoff,
-            sa.or_(col(Machine.awake_until).is_(None), col(Machine.awake_until) < ts),
-        )
-        .order_by(col(Machine.last_used_at).asc())
+        .where(*conditions)
+        .order_by(col(Machine.last_used_at).asc(), col(Machine.machine_id).asc())
         .limit(limit)
     )
     return list((await session.execute(stmt)).scalars().all())
+
+
+# ---------------------------------------------------------------------------
+# Logical Snapshots (kaly_snapshots)
+# ---------------------------------------------------------------------------
+
+
+async def create_snapshot_record(
+    session: AsyncSession,
+    *,
+    namespace: str,
+    resource_group_id: str,
+    backend_type: str,
+    snapshot_ref: str,
+    actual_fidelity: SnapshotFidelity,
+    source_machine_id: str | None = None,
+    snapshot_id: str | None = None,
+    label: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+) -> MachineSnapshot:
+    """Persist an immutable logical Snapshot fork-point record."""
+    _require_valid_choice(actual_fidelity, VALID_SNAPSHOT_FIDELITIES, "actual_fidelity")
+    await assert_not_tombstoned(
+        session, namespace=namespace, resource_group_id=resource_group_id
+    )
+    ts = _utcnow(now)
+    record = MachineSnapshot(
+        snapshot_id=snapshot_id or new_id("snap"),
+        namespace=namespace,
+        resource_group_id=resource_group_id,
+        source_machine_id=source_machine_id,
+        backend_type=backend_type,
+        snapshot_ref=snapshot_ref,
+        actual_fidelity=actual_fidelity,
+        label=label,
+        metadata_json=dict(metadata) if metadata is not None else {},
+        created_at=ts,
+    )
+    session.add(record)
+    await session.flush()
+    return record
+
+
+async def get_snapshot_record(
+    session: AsyncSession, snapshot_id: str
+) -> MachineSnapshot | None:
+    """Fetch a logical ``MachineSnapshot`` by ``snapshot_id``, or ``None``."""
+    return await session.get(MachineSnapshot, snapshot_id)
+
+
+async def delete_snapshot_record(session: AsyncSession, snapshot_id: str) -> MachineSnapshot | None:
+    """Delete and return a logical ``MachineSnapshot`` record if present, else ``None``."""
+    record = await session.get(MachineSnapshot, snapshot_id, with_for_update=True)
+    if record is None:
+        return None
+    await session.delete(record)
+    await session.flush()
+    return record
 
 
 async def mount_machine(
@@ -1379,6 +1508,7 @@ async def unmount_machine(
             reason="host_machine_detached",
             ts=_utcnow(now),
             thread_id=thread_id,
+            clear_host_machine_id=True,
         )
         await session.flush()
     return removed
@@ -2146,6 +2276,7 @@ async def save_checkpoint(
     host_machine_id: str | None = None,
     session_dir: str | None = None,
     invalidated_reason: str | None = None,
+    last_machine_state_digest: str | None = None,
     now: datetime | None = None,
 ) -> ThreadCheckpoint:
     """Persist a fenced Thread Checkpoint and optionally advance ``last_consumed_channel_seq``."""
@@ -2196,6 +2327,7 @@ async def save_checkpoint(
         host_machine_id=host_machine_id,
         session_dir=session_dir,
         invalidated_reason=invalidated_reason,
+        last_machine_state_digest=last_machine_state_digest,
         created_at=ts,
         updated_at=ts,
     )
@@ -2896,9 +3028,11 @@ __all__ = [
     "create_machine",
     "create_or_get_pending_action",
     "create_resource_group",
+    "create_snapshot_record",
     "create_thread",
     "create_tombstone",
     "decrement_auto_wake_credit",
+    "delete_snapshot_record",
     "drop_pending_deliveries",
     "enqueue_inbox_delivery",
     "find_tombstone",
@@ -2906,6 +3040,7 @@ __all__ = [
     "get_latest_checkpoint",
     "get_machine",
     "get_resource_group",
+    "get_snapshot_record",
     "get_thread",
     "list_channel_members",
     "list_channel_messages",

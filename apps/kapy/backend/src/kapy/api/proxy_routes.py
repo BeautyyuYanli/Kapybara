@@ -412,8 +412,15 @@ async def archive_thread(
 
 
 # ------------------------------------------------------------------
-# Machines & Snapshots
+# Machines, Backends & Snapshots
 # ------------------------------------------------------------------
+
+
+@http_router.get("/machine-backends")
+async def list_machine_backends(
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.list_machine_backends()
 
 
 @http_router.post("/resource-groups/{group_id}/machines")
@@ -439,6 +446,15 @@ async def get_machine(
     client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.get_machine(machine_id)
+
+
+@http_router.post("/machines/{machine_id}/fork")
+async def fork_machine(
+    machine_id: str,
+    payload: OptionalJsonObjectBody,
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.fork_machine(machine_id, payload)
 
 
 @http_router.post("/machines/{machine_id}/exec")
@@ -518,8 +534,9 @@ async def create_machine_snapshot(
 async def delete_snapshot(
     snapshot_id: str,
     client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+    backend_type: Annotated[str | None, Query()] = None,
 ) -> Any:
-    return await client.delete_snapshot(snapshot_id)
+    return await client.delete_snapshot(snapshot_id, backend_type=backend_type)
 
 
 @http_router.post("/machines/{machine_id}/retire")

@@ -60,18 +60,23 @@ impl Sandboxd {
     }
 }
 
+pub(crate) fn sandboxd_connection_capabilities() -> ConnectionCapabilities {
+    ConnectionCapabilities {
+        stdin: None,
+        timeout: true,
+        separate_stderr: true,
+        cancellation: opensol_core::ExecCancellation::NoTargetTerminationGuarantee,
+        transfer: None,
+    }
+}
+
 #[async_trait]
 impl ConnectionAccess for Sandboxd {
     fn backend(&self) -> &'static str {
         "sandboxd"
     }
     fn capabilities(&self) -> ConnectionCapabilities {
-        ConnectionCapabilities {
-            stdin: None,
-            timeout: true,
-            separate_stderr: true,
-            cancellation: opensol_core::ExecCancellation::NoTargetTerminationGuarantee,
-        }
+        sandboxd_connection_capabilities()
     }
 
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult> {
@@ -97,11 +102,10 @@ impl ConnectionAccess for Sandboxd {
                 .await
                 .map_err(|error| grpc::status(error, "sandboxd", "exec"))?
                 .into_inner();
-            Ok(ExecResult {
-                stdout: response.stdout,
-                stderr: response.stderr,
-                exit: ExitStatus::code(response.exit_code),
-            })
+            let mut capture = opensol_core::BoundedOutput::new(request.max_output_bytes);
+            capture.push_stdout(&response.stdout);
+            capture.push_stderr(&response.stderr);
+            Ok(capture.into_result(ExitStatus::code(response.exit_code)))
         })
         .await
     }

@@ -13,6 +13,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             command: Command::new("printf", ["%s", "local argv, not a sandbox\n"]),
             stdin: Vec::new(),
             timeout: Some(Duration::from_secs(5)),
+            max_output_bytes: None,
         })
         .await?;
     std::io::stdout().write_all(&result.stdout)?;

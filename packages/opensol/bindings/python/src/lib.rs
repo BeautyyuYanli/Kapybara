@@ -18,16 +18,16 @@ use futures::{
     future::{AbortHandle, Abortable},
 };
 use opensol_core::{
-    Command, Connection, Error, ErrorKind, EventStream, ExecRequest, ExecResult, ExitStatus,
-    OutputChannel, OutputSubscription, ProcessEvent, ProcessInfo, ProcessManager, ProcessOutcome,
-    ProcessRef, PtySize, Result, SandboxInfo, SandboxManager, SandboxRef, Signal, SpawnRequest,
-    SubscriptionDelivery,
+    ByteStream, Command, Connection, Error, ErrorKind, EventStream, ExecRequest, ExecResult,
+    ExitStatus, ExposedEndpoint, OutputChannel, OutputSubscription, ProcessEvent, ProcessInfo,
+    ProcessManager, ProcessOutcome, ProcessRef, PtySize, Result, SandboxInfo, SandboxManager,
+    SandboxRef, Signal, SpawnRequest, SubscriptionDelivery,
 };
 use pyo3::{
     create_exception,
     exceptions::PyException,
     prelude::*,
-    types::{PyBytes, PyDict, PyList},
+    types::{PyBool, PyBytes, PyDict, PyList},
 };
 use tokio::runtime::Runtime;
 
@@ -98,6 +98,77 @@ fn timeout(value: Option<f64>) -> PyResult<Option<Duration>> {
                 })
         })
         .transpose()
+}
+
+fn parse_positive_timeout(value: &Bound<'_, PyAny>) -> PyResult<Duration> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(exception(Error::invalid(
+            "python",
+            "timeout",
+            "timeout must be a positive number, not bool",
+        )));
+    }
+    let secs: f64 = value.extract().map_err(|_| {
+        exception(Error::invalid(
+            "python",
+            "timeout",
+            "timeout must be finite and positive",
+        ))
+    })?;
+    Ok(timeout(Some(secs))?.expect("positive timeout"))
+}
+
+fn parse_max_output_bytes(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_instance_of::<PyBool>() {
+        return Err(exception(Error::invalid(
+            "python",
+            "exec",
+            "max_output_bytes must be a non-negative integer, not bool",
+        )));
+    }
+    let raw: i128 = value.extract().map_err(|_| {
+        exception(Error::invalid(
+            "python",
+            "exec",
+            "max_output_bytes must be a non-negative integer or None",
+        ))
+    })?;
+    let parsed = usize::try_from(raw).map_err(|_| {
+        exception(Error::invalid(
+            "python",
+            "exec",
+            "max_output_bytes must be within non-negative platform integer bounds",
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+fn parse_port(value: &Bound<'_, PyAny>) -> PyResult<u16> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(exception(Error::invalid(
+            "python",
+            "expose_port",
+            "port must be an integer in 1..=65535, not bool",
+        )));
+    }
+    let raw: i128 = value.extract().map_err(|_| {
+        exception(Error::invalid(
+            "python",
+            "expose_port",
+            "port must be an integer in 1..=65535",
+        ))
+    })?;
+    if !(1..=65535).contains(&raw) {
+        return Err(exception(Error::invalid(
+            "python",
+            "expose_port",
+            "port must be in 1..=65535",
+        )));
+    }
+    Ok(raw as u16)
 }
 
 fn command(
@@ -334,6 +405,90 @@ impl PyExecResult {
     fn success(&self) -> bool {
         self.inner.exit.success()
     }
+    #[getter]
+    fn truncated(&self) -> bool {
+        self.inner.truncated
+    }
+}
+
+#[pyclass(name = "ExposedEndpoint", frozen)]
+#[derive(Clone)]
+struct PyExposedEndpoint {
+    inner: ExposedEndpoint,
+}
+
+#[pymethods]
+impl PyExposedEndpoint {
+    #[getter]
+    fn url(&self) -> &str {
+        &self.inner.url
+    }
+    #[getter]
+    fn headers(&self) -> BTreeMap<String, String> {
+        self.inner.headers.clone()
+    }
+    #[getter]
+    fn tls_ca(&self) -> Option<&str> {
+        self.inner.tls_ca.as_deref()
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "ExposedEndpoint(url={:?}, header_count={}, has_tls_ca={})",
+            self.inner.url,
+            self.inner.headers.len(),
+            self.inner.tls_ca.is_some()
+        )
+    }
+}
+
+#[pyclass(name = "ByteStream", frozen)]
+struct PyByteStream {
+    stream: Arc<tokio::sync::Mutex<Option<ByteStream>>>,
+}
+
+#[pymethods]
+impl PyByteStream {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let stream = self.stream.clone();
+        let runtime = runtime()?;
+        let chunk = py
+            .detach(move || {
+                runtime.block_on(async move {
+                    let mut guard = stream.lock().await;
+                    let Some(inner) = guard.as_mut() else {
+                        return Ok(None);
+                    };
+                    match inner.next().await {
+                        Some(Ok(bytes)) => Ok(Some(bytes)),
+                        Some(Err(error)) => {
+                            *guard = None;
+                            Err(error)
+                        }
+                        None => {
+                            *guard = None;
+                            Ok(None)
+                        }
+                    }
+                })
+            })
+            .map_err(exception)?;
+        Ok(chunk.map(|bytes| PyBytes::new(py, &bytes)))
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let stream = self.stream.clone();
+        let runtime = runtime()?;
+        py.detach(move || {
+            runtime.block_on(async move {
+                *stream.lock().await = None;
+            });
+            Ok(())
+        })
+    }
 }
 
 #[pyclass(name = "SandboxInfo", frozen)]
@@ -368,6 +523,14 @@ impl PySandboxInfo {
     #[getter]
     fn native_state(&self) -> &str {
         &self.inner.native_state
+    }
+    #[getter]
+    fn expires_at(&self) -> Option<&str> {
+        self.inner.expires_at.as_deref()
+    }
+    #[getter]
+    fn idle_timeout_seconds(&self) -> Option<u64> {
+        self.inner.idle_timeout_seconds
     }
 }
 
@@ -422,7 +585,8 @@ impl PyConnection {
         capabilities(py, self.inner.capabilities())
     }
 
-    #[pyo3(signature = (argv, *, cwd=None, env=None, stdin=b"".as_slice(), timeout=None))]
+    #[pyo3(signature = (argv, *, cwd=None, env=None, stdin=b"".as_slice(), timeout=None, max_output_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
     fn exec(
         &self,
         py: Python<'_>,
@@ -431,11 +595,13 @@ impl PyConnection {
         env: Option<BTreeMap<String, String>>,
         stdin: &[u8],
         timeout: Option<f64>,
+        max_output_bytes: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyExecResult> {
         let request = ExecRequest {
             command: command(argv, cwd, env),
             stdin: stdin.to_vec(),
             timeout: crate::timeout(timeout)?,
+            max_output_bytes: parse_max_output_bytes(max_output_bytes)?,
         };
         let connection = self.inner.clone();
         let runtime = runtime()?;
@@ -444,7 +610,8 @@ impl PyConnection {
             .map_err(exception)
     }
 
-    #[pyo3(signature = (script, *, cwd=None, env=None, stdin=b"".as_slice(), timeout=None))]
+    #[pyo3(signature = (script, *, cwd=None, env=None, stdin=b"".as_slice(), timeout=None, max_output_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
     fn shell(
         &self,
         py: Python<'_>,
@@ -453,8 +620,75 @@ impl PyConnection {
         env: Option<BTreeMap<String, String>>,
         stdin: &[u8],
         timeout: Option<f64>,
+        max_output_bytes: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyExecResult> {
-        self.exec(py, Command::shell(script).argv, cwd, env, stdin, timeout)
+        self.exec(
+            py,
+            Command::shell(script).argv,
+            cwd,
+            env,
+            stdin,
+            timeout,
+            max_output_bytes,
+        )
+    }
+
+    fn download_file<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyBytes>> {
+        let connection = self.inner.clone();
+        let runtime = runtime()?;
+        let bytes = py
+            .detach(move || runtime.block_on(connection.download_file(&path)))
+            .map_err(exception)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    fn upload_file(&self, py: Python<'_>, path: String, data: &[u8]) -> PyResult<()> {
+        let connection = self.inner.clone();
+        let data = data.to_vec();
+        let runtime = runtime()?;
+        py.detach(move || runtime.block_on(connection.upload_file(&path, data)))
+            .map_err(exception)
+    }
+
+    fn export_archive(&self, py: Python<'_>, path: String) -> PyResult<PyByteStream> {
+        let connection = self.inner.clone();
+        let runtime = runtime()?;
+        let stream = py
+            .detach(move || runtime.block_on(connection.export_archive(&path)))
+            .map_err(exception)?;
+        Ok(PyByteStream {
+            stream: Arc::new(tokio::sync::Mutex::new(Some(stream))),
+        })
+    }
+
+    fn _validate_import_archive(&self, path: String) -> PyResult<()> {
+        if path.is_empty() || path.contains('\0') {
+            return Err(exception(Error::invalid(
+                self.inner.backend(),
+                "import_archive",
+                "path must be nonempty and contain no NUL bytes",
+            )));
+        }
+        if !self
+            .inner
+            .capabilities()
+            .transfer
+            .is_some_and(|t| t.archive)
+        {
+            return Err(exception(Error::unsupported(
+                self.inner.backend(),
+                "import_archive",
+            )));
+        }
+        Ok(())
+    }
+
+    fn import_archive(&self, py: Python<'_>, path: String, chunks: Vec<Vec<u8>>) -> PyResult<()> {
+        let connection = self.inner.clone();
+        let runtime = runtime()?;
+        let stream: ByteStream = Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)));
+        py.detach(move || runtime.block_on(connection.import_archive(&path, stream)))
+            .map_err(exception)
     }
 }
 
@@ -547,6 +781,21 @@ impl PySandbox {
         let runtime = runtime()?;
         py.detach(move || runtime.block_on(client.fork()))
             .map(|inner| PySandbox { inner })
+            .map_err(exception)
+    }
+    fn set_timeout(&self, py: Python<'_>, timeout: &Bound<'_, PyAny>) -> PyResult<()> {
+        let duration = parse_positive_timeout(timeout)?;
+        let client = self.inner.clone();
+        let runtime = runtime()?;
+        py.detach(move || runtime.block_on(client.set_timeout(duration)))
+            .map_err(exception)
+    }
+    fn expose_port(&self, py: Python<'_>, port: &Bound<'_, PyAny>) -> PyResult<PyExposedEndpoint> {
+        let port = parse_port(port)?;
+        let client = self.inner.clone();
+        let runtime = runtime()?;
+        py.detach(move || runtime.block_on(client.expose_port(port)))
+            .map(|inner| PyExposedEndpoint { inner })
             .map_err(exception)
     }
 }
@@ -786,6 +1035,8 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyExitStatus>()?;
     module.add_class::<PyProcessOutcome>()?;
     module.add_class::<PyExecResult>()?;
+    module.add_class::<PyExposedEndpoint>()?;
+    module.add_class::<PyByteStream>()?;
     module.add_class::<PySandboxInfo>()?;
     module.add_class::<PyProcessInfo>()?;
     module.add_class::<PyConnection>()?;

@@ -41,15 +41,18 @@ import type {
   MachineFileUploadOptions,
   MachineFileUploadResponse,
   MachineFileWriteRequest,
+  MachineForkRequest,
   MachineKeepAwakeRequest,
   MachineKeepAwakeResponse,
   MachineProfileCreate,
   MachineProfileResponse,
   MachineProfileUpdate,
+  MachineRetireResponse,
   MessageEnvelope,
   MessageKind,
   MessageSearchRequest,
   MessageSearchResponse,
+  OpenSolBackendDescriptor,
   ProviderCreate,
   ProviderResponse,
   ProviderUpdate,
@@ -757,8 +760,16 @@ export class KapyHttpClient {
   }
 
   // -------------------------------------------------------------------------
-  // Kaly Proxy: Machines & Snapshots (`/api/machines`, `/api/snapshots`)
+  // Kaly Proxy: Machines, Backends & Snapshots (`/api/machine-backends`, `/api/machines`, `/api/snapshots`)
   // -------------------------------------------------------------------------
+
+  /** Dynamically discover available OpenSOL backends via Kaly's `GET /v3/machine-backends`. */
+  async listMachineBackends(): Promise<OpenSolBackendDescriptor[]> {
+    const resp = await this.requestJson<
+      OpenSolBackendDescriptor[] | { backends?: OpenSolBackendDescriptor[] }
+    >("GET", "/api/machine-backends");
+    return unwrapList<OpenSolBackendDescriptor>(resp, ["backends"]);
+  }
 
   createMachine(groupId: string, payload: MachineCreateRequest): Promise<Machine> {
     return this.requestJson<Machine>(
@@ -779,6 +790,12 @@ export class KapyHttpClient {
 
   getMachine(machineId: string): Promise<Machine> {
     return this.requestJson<Machine>("GET", `/api/machines/${seg(machineId)}`);
+  }
+
+  forkMachine(machineId: string, payload?: MachineForkRequest): Promise<Machine> {
+    return this.requestJson<Machine>("POST", `/api/machines/${seg(machineId)}/fork`, {
+      body: payload,
+    });
   }
 
   execMachine(machineId: string, payload: MachineExecRequest): Promise<MachineExecResponse> {
@@ -924,10 +941,17 @@ export class KapyHttpClient {
     return this.requestJson<unknown>("DELETE", `/api/snapshots/${seg(snapshotId)}`);
   }
 
-  retireMachine(machineId: string, payload?: { reason?: string }): Promise<Machine> {
-    return this.requestJson<Machine>("POST", `/api/machines/${seg(machineId)}/retire`, {
-      body: payload,
-    });
+  retireMachine(
+    machineId: string,
+    payload?: { reason?: string },
+  ): Promise<MachineRetireResponse> {
+    return this.requestJson<MachineRetireResponse>(
+      "POST",
+      `/api/machines/${seg(machineId)}/retire`,
+      {
+        body: payload,
+      },
+    );
   }
 
   // -------------------------------------------------------------------------

@@ -5,7 +5,14 @@
 
 import { kapyApi, type KapyHttpClient } from "../api/http";
 import type { ExecutionStepRecord } from "../api/stream";
-import type { AgentHarness, Channel, MessageEnvelope, Thread } from "../api/types";
+import type {
+  AgentHarness,
+  Channel,
+  MachineProfileResponse,
+  MessageEnvelope,
+  OpenSolBackendDescriptor,
+  Thread,
+} from "../api/types";
 
 /**
  * Parse an optional non-negative integer form string.
@@ -91,6 +98,35 @@ export function parseJsonObjectArray(
     }
   }
   return parsed as Record<string, unknown>[];
+}
+
+/**
+ * Collect selectable OpenSOL backend names from dynamic discovery (`GET /api/machine-backends`).
+ *
+ * Returns an empty list when `availableBackends` is empty so forms fall back to
+ * a free-text `<input>` instead of locking users into a hardcoded `"local"` list.
+ */
+export function collectBackendOptions(
+  availableBackends: readonly OpenSolBackendDescriptor[] | undefined,
+  machineProfiles: readonly Pick<MachineProfileResponse, "backend">[],
+  currentValue?: string,
+): string[] {
+  const discovered = (availableBackends ?? [])
+    .map((desc) => desc.backend?.trim() ?? "")
+    .filter((name) => name.length > 0);
+  if (discovered.length === 0) {
+    return [];
+  }
+  const names = new Set<string>(discovered);
+  for (const prof of machineProfiles) {
+    if (prof.backend?.trim()) {
+      names.add(prof.backend.trim());
+    }
+  }
+  if (currentValue?.trim()) {
+    names.add(currentValue.trim());
+  }
+  return Array.from(names);
 }
 
 /** Normalize an agent harness string to a valid `AgentHarness` literal. */

@@ -291,7 +291,7 @@ async def report_machine_lost(
     fencing_token: int,
     turn_id: str,
     machine: Machine,
-    alias: str,
+    alias: str | None,
     exc: Exception,
     causation_message_id: str | None = None,
 ) -> None:

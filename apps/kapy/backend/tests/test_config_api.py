@@ -117,17 +117,105 @@ def test_machine_profiles_agents_and_bookmarks_crud(tmp_path: Path) -> None:
             json={
                 "name": "e2b-standard",
                 "backend": "e2b",
-                "config_json": {"template": "base"},
-                "default_spec_json": {"snapshot_ref": "snap_base_v1"},
+                "ownership_mode": "managed",
+                "opensol_config_json": {"template": "base"},
+                "default_sandbox_spec_json": {"snapshot_ref": "snap_base_v1"},
+                "daemon_dial_json": {"mode": "opensol_expose", "port": 8780},
                 "idle_stop_ttl_seconds": 600,
                 "max_keep_awake_seconds": 1800,
-                "transport_dial_mode": "e2b_port",
             },
         )
         assert mp.status_code == 201
         mp_body = mp.json()
         assert mp_body["id"].startswith("mp_")
         assert mp_body["backend"] == "e2b"
+        assert mp_body["ownership_mode"] == "managed"
+        assert mp_body["daemon_dial_json"]["mode"] == "opensol_expose"
+
+        # Open backend string (not in any hardcoded enum) is accepted; legacy oar_landlock rejected!
+        mp_open = client.post(
+            "/api/machine-profiles",
+            json={
+                "name": "daytona-cloud",
+                "backend": "daytona",
+                "ownership_mode": "managed",
+                "opensol_config_json": {"target": "us"},
+                "daemon_dial_json": {"mode": "none"},
+            },
+        )
+        assert mp_open.status_code == 201
+        assert mp_open.json()["backend"] == "daytona"
+        assert client.delete(f"/api/machine-profiles/{mp_open.json()['id']}").status_code == 204
+
+        mp_landlock = client.post(
+            "/api/machine-profiles",
+            json={
+                "name": "bad-landlock",
+                "backend": "local",
+                "daemon_dial_json": {"mode": "local_uds", "oar_landlock": True},
+            },
+        )
+        assert mp_landlock.status_code == 422
+        landlock_errs = mp_landlock.json()["detail"]
+        assert any(
+            err.get("type") == "extra_forbidden"
+            and list(err.get("loc", []))[-2:] == ["daemon_dial_json", "oar_landlock"]
+            for err in landlock_errs
+        ), landlock_errs
+
+        # Legacy top-level fields rejected with 422 extra_forbidden on both POST and PATCH.
+        for legacy_field, legacy_val in (
+            ("transport_dial_mode", "docker_net"),
+            ("config_json", {"region": "us"}),
+            ("default_spec_json", {"image": "alpine"}),
+        ):
+            bad_create = client.post(
+                "/api/machine-profiles",
+                json={
+                    "name": f"bad-{legacy_field}",
+                    "backend": "docker",
+                    legacy_field: legacy_val,
+                },
+            )
+            assert bad_create.status_code == 422
+            create_errs = bad_create.json()["detail"]
+            assert any(
+                err.get("type") == "extra_forbidden"
+                and list(err.get("loc", []))[-1] == legacy_field
+                for err in create_errs
+            ), create_errs
+
+            bad_patch = client.patch(
+                f"/api/machine-profiles/{mp_body['id']}",
+                json={legacy_field: legacy_val},
+            )
+            assert bad_patch.status_code == 422
+            patch_errs = bad_patch.json()["detail"]
+            assert any(
+                err.get("type") == "extra_forbidden"
+                and list(err.get("loc", []))[-1] == legacy_field
+                for err in patch_errs
+            ), patch_errs
+
+        # Minimal local_uds profile must NOT materialize port=8780 or daemon_binary="kaly-machine".
+        mp_local = client.post(
+            "/api/machine-profiles",
+            json={
+                "name": "local-minimal",
+                "backend": "local",
+                "ownership_mode": "managed",
+                "daemon_dial_json": {"mode": "local_uds"},
+            },
+        )
+        assert mp_local.status_code == 201
+        assert mp_local.json()["daemon_dial_json"] == {"mode": "local_uds"}
+        mp_local_patch = client.patch(
+            f"/api/machine-profiles/{mp_local.json()['id']}",
+            json={"daemon_dial_json": {"mode": "local_uds"}},
+        )
+        assert mp_local_patch.status_code == 200
+        assert mp_local_patch.json()["daemon_dial_json"] == {"mode": "local_uds"}
+        assert client.delete(f"/api/machine-profiles/{mp_local.json()['id']}").status_code == 204
 
         # GET list and GET by id (200 + 404) for machine profiles.
         mp_list = client.get("/api/machine-profiles")
@@ -346,3 +434,62 @@ def test_optional_web_token_enforced_on_config_and_proxy_routes_and_cors(tmp_pat
         resp = client.get("/api/providers", headers={"Origin": "http://localhost:5173"})
         assert resp.status_code == 200
         assert "access-control-allow-origin" not in resp.headers
+
+
+def test_machine_profile_patch_null_validation_and_falsy_daemon_dial_fields(
+    tmp_path: Path,
+) -> None:
+    """P2-5: _validate_non_null rejects null on required fields; _dump_daemon_dial keeps falsy."""
+    app = build_test_app(tmp_path / "mp_edge.sqlite3")
+    with TestClient(app) as client:
+        # Falsy port=0, enable_files=False, enable_oar=False MUST be preserved in daemon_dial_json!
+        created = client.post(
+            "/api/machine-profiles",
+            json={
+                "name": "falsy-dial",
+                "backend": "local",
+                "ownership_mode": "managed",
+                "opensol_config_json": {},
+                "default_sandbox_spec_json": {},
+                "opensol_connection_config_json": {"backend": "ssh"},
+                "opensol_process_manager_config_json": {"backend": "tmux"},
+                "daemon_dial_json": {
+                    "mode": "local_uds",
+                    "port": 0,
+                    "enable_files": False,
+                    "enable_oar": False,
+                },
+            },
+        )
+        assert created.status_code == 201
+        body = created.json()
+        mp_id = body["id"]
+        assert body["daemon_dial_json"]["port"] == 0
+        assert body["daemon_dial_json"]["enable_files"] is False
+        assert body["daemon_dial_json"]["enable_oar"] is False
+
+        # Explicit null on non-nullable fields rejected with 422 (_validate_non_null)!
+        for field_name in (
+            "name",
+            "backend",
+            "ownership_mode",
+            "opensol_config_json",
+            "default_sandbox_spec_json",
+            "daemon_dial_json",
+            "idle_stop_ttl_seconds",
+            "max_keep_awake_seconds",
+        ):
+            r_null = client.patch(f"/api/machine-profiles/{mp_id}", json={field_name: None})
+            assert r_null.status_code == 422, f"Expected 422 for {field_name}=None"
+
+        # Explicit null on nullable Layer-2 / Layer-3 fields clears them cleanly!
+        cleared = client.patch(
+            f"/api/machine-profiles/{mp_id}",
+            json={
+                "opensol_connection_config_json": None,
+                "opensol_process_manager_config_json": None,
+            },
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["opensol_connection_config_json"] is None
+        assert cleared.json()["opensol_process_manager_config_json"] is None

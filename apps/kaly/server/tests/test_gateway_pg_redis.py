@@ -25,7 +25,7 @@ import asyncio
 import base64
 import json
 import socket
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -187,6 +187,12 @@ async def _simulated_machine_rpc_worker(
             if req.method == "create_machine":
                 create_seq += 1
                 backend = req.payload["backend_type"]
+                resolved_source = req.payload.get("resolved_source") or {}
+                base_snap_id = (
+                    resolved_source.get("snapshot_id")
+                    if resolved_source.get("kind") == "snapshot"
+                    else None
+                )
                 resp = MachineRpcResponse(
                     request_id=req.request_id,
                     ok=True,
@@ -194,7 +200,7 @@ async def _simulated_machine_rpc_worker(
                         "machine_ref": (
                             f"{backend}://{req.payload['resource_group_id']}/c{create_seq}"
                         ),
-                        "base_snapshot_id": req.payload.get("snapshot_ref"),
+                        "base_snapshot_id": base_snap_id,
                     },
                 )
             elif req.method == "exec_machine":
@@ -277,7 +283,43 @@ async def _simulated_machine_rpc_worker(
                 resp = MachineRpcResponse(
                     request_id=req.request_id,
                     ok=True,
-                    result={"snapshot_id": "snap_001", "label": req.payload.get("label")},
+                    result={
+                        "snapshot_id": req.payload.get("snapshot_id") or "snap_001",
+                        "snapshot_ref": "artifact://snap_001",
+                        "actual_fidelity": "filesystem_only",
+                        "label": req.payload.get("label"),
+                    },
+                )
+            elif req.method == "fork_machine":
+                create_seq += 1
+                backend = req.payload["source_backend_type"]
+                target_rg = req.payload["target_resource_group_id"]
+                resp = MachineRpcResponse(
+                    request_id=req.request_id,
+                    ok=True,
+                    result={
+                        "machine_ref": (
+                            f"{backend}://{target_rg}/fork_{create_seq}"
+                        ),
+                        "actual_fidelity": "filesystem_only",
+                    },
+                )
+            elif req.method == "list_backends":
+                resp = MachineRpcResponse(
+                    request_id=req.request_id,
+                    ok=True,
+                    result={
+                        "backends": [
+                            {"backend": "local", "capabilities": {}},
+                            {"backend": "docker", "capabilities": {}},
+                        ]
+                    },
+                )
+            elif req.method == "detach_machine":
+                resp = MachineRpcResponse(
+                    request_id=req.request_id,
+                    ok=True,
+                    result={"detached": True},
                 )
             elif req.method == "delete_snapshot":
                 resp = MachineRpcResponse(
@@ -411,13 +453,13 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
             f"/v3/resource-groups/{rg_id}/machines",
             json={
                 "backend_type": "docker",
-                "snapshot_ref": "snap_base",
                 "keep_awake_seconds": 9999,
             },
         )
         assert m_resp.status_code == 201
         machine_id = m_resp.json()["machine_id"]
-        assert m_resp.json()["base_snapshot_id"] == "snap_base"
+        assert m_resp.json()["ownership_mode"] == "managed"
+        assert "capabilities" in m_resp.json()
         assert "power_state" not in m_resp.json()
         assert "machine_ref" not in m_resp.json()
         assert rpc_log[-1].payload["keep_awake_seconds"] == 600
@@ -425,18 +467,26 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         # Second machine (local backend) for testing keep-awake unsupported, mount 201, and retire.
         m_local_resp = await client.post(
             f"/v3/resource-groups/{rg_id}/machines",
-            json={"backend_type": "local", "snapshot_ref": "snap_local"},
+            json={"backend_type": "local"},
         )
         assert m_local_resp.status_code == 201
         local_machine_id = m_local_resp.json()["machine_id"]
 
-        # Reject legacy existing_workspace_ref with 422.
-        assert (
-            await client.post(
+        # Reject legacy snapshot_ref / existing_workspace_ref with 422 extra_forbidden.
+        for legacy_key, legacy_val in (
+            ("existing_workspace_ref", "/old"),
+            ("snapshot_ref", "snap_legacy"),
+        ):
+            bad_mc = await client.post(
                 f"/v3/resource-groups/{rg_id}/machines",
-                json={"backend_type": "docker", "existing_workspace_ref": "/old"},
+                json={"backend_type": "docker", legacy_key: legacy_val},
             )
-        ).status_code == 422
+            assert bad_mc.status_code == 422
+            errs = bad_mc.json()["details"]["errors"]
+            assert any(
+                e.get("type") == "extra_forbidden" and list(e.get("loc", []))[-1] == legacy_key
+                for e in errs
+            ), errs
 
         # exec, keep-awake (positive clamp, 0 cancel, local unsupported)
         ex = await client.post(f"/v3/machines/{machine_id}/exec", json={"cmd": "uname -a"})
@@ -509,8 +559,26 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
             f"/v3/machines/{machine_id}/snapshots", json={"label": "checkpoint-1"}
         )
         assert snap.status_code == 201
-        assert snap.json()["snapshot_id"] == "snap_001"
-        assert (await client.delete("/v3/snapshots/snap_001")).status_code == 200
+        snap_body = snap.json()
+        snap_id = snap_body["snapshot_id"]
+        assert snap_id.startswith("snap_")
+        assert "snapshot_ref" not in snap_body
+
+        # Derive a Machine from the logical Snapshot via unified source.
+        m_from_snap = await client.post(
+            f"/v3/resource-groups/{rg_id}/machines",
+            json={
+                "backend_type": "docker",
+                "source": {"kind": "snapshot", "snapshot_id": snap_id},
+            },
+        )
+        assert m_from_snap.status_code == 201
+        assert m_from_snap.json()["base_snapshot_id"] == snap_id
+        from_snap_id = m_from_snap.json()["machine_id"]
+        ret_snap_mc = await client.post(f"/v3/machines/{from_snap_id}/retire", json={})
+        assert ret_snap_mc.status_code == 200
+
+        assert (await client.delete(f"/v3/snapshots/{snap_id}")).status_code == 200
 
         # 4. Thread creation, POST /threads/{id}/machines 201, and POST /machines/{id}/retire
         auto_th = await client.post(
@@ -554,7 +622,7 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         assert th_resp.status_code == 201
         th_id = th_resp.json()["thread_id"]
         assert len(th_resp.json()["machines"]) == 1
-        assert th_resp.json()["machines"][0]["base_snapshot_id"] == "snap_base"
+        assert th_resp.json()["machines"][0]["base_snapshot_id"] is None
 
         # POST /v3/threads/{id}/machines 201 happy path with joined Machine metadata.
         mount_resp = await client.post(
@@ -573,7 +641,7 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         assert mount_data["alias"] == "local_box"
         assert mount_data["permissions"] == "ro"
         assert mount_data["backend_type"] == "local"
-        assert mount_data["base_snapshot_id"] == "snap_local"
+        assert mount_data["base_snapshot_id"] is None
         assert mount_data["status"] == "active"
 
         # GET /v3/resource-groups/{rg_id}/machines includes mounted_thread_ids.
@@ -1043,7 +1111,9 @@ async def test_machine_retire_tolerates_503_and_create_cleans_up_orphan_on_mid_r
             machine_id: str,
             machine_ref: str,
             backend_type: str,
+            ownership_mode: str = "managed",
         ) -> dict[str, Any]:
+            del ownership_mode
             retired_orphans.append((machine_id, machine_ref, backend_type))
             return {"retired": True}
 
@@ -2316,3 +2386,1069 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
                 assert frame["sub_id"] == sub_id
                 assert frame["type"] == "error"
                 assert frame["code"] == "revoked"
+
+
+@pytest.mark.asyncio
+async def test_gateway_v3_machine_unification_contracts_pg_redis(
+    pg_database: Database,
+    redis_client: RedisClient,
+    tmp_path: Path,
+) -> None:
+    """PG+Redis HTTP contracts: backends, source/fork, snapshots, attached, revocations."""
+    from kaly.storage.redis import MACHINE_REVOCATIONS_CHANNEL
+
+    revocation_payloads: list[dict[str, Any]] = []
+    fail_delete_snapshot_ids: set[str] = set()
+
+    def _on_revocation(payload: Mapping[str, Any]) -> None:
+        revocation_payloads.append(dict(payload))
+
+    artifact_store = LocalFsArtifactStore(
+        data_dir=tmp_path / "artifacts",
+        base_url="http://testserver",
+        signing_secret="unif-secret",
+    )
+    dispatcher = RedisMachineCommandDispatcher(redis_client, default_timeout_seconds=5.0)
+    deps = GatewayDependencies(
+        database=pg_database,
+        redis=redis_client,
+        machine_dispatcher=dispatcher,
+        artifact_store=artifact_store,
+        api_token="unif-token",
+        on_revocation=_on_revocation,
+    )
+    app = FastAPI()
+    register_gateway(app, deps)
+    headers = {"Authorization": "Bearer unif-token"}
+
+    # Custom lightweight RPC loop that also lets us test delete_snapshot deleted=False (P1-16).
+    stop = False
+
+    async def _rpc_loop() -> None:
+        seq = 0
+        while not stop:
+            item = await redis_client.raw.blpop(MACHINE_RPC_REQUEST_QUEUE, timeout=0.05)  # type: ignore[misc]
+            if item is None:
+                continue
+            req = MachineRpcRequest.from_json(item[1])
+            reply_key = machine_rpc_reply_key(req.request_id)
+            if req.method == "create_machine":
+                seq += 1
+                resp = MachineRpcResponse(
+                    request_id=req.request_id,
+                    ok=True,
+                    result={
+                        "machine_ref": json.dumps(
+                            {
+                                "v": 1,
+                                "backend": req.payload["backend_type"],
+                                "ownership_mode": req.payload.get("ownership_mode", "managed"),
+                                "sandbox_ref": {
+                                    "backend": req.payload["backend_type"],
+                                    "id": f"sbx_{seq}",
+                                },
+                            }
+                        )
+                    },
+                )
+            elif req.method == "fork_machine":
+                seq += 1
+                resp = MachineRpcResponse(
+                    request_id=req.request_id,
+                    ok=True,
+                    result={
+                        "machine_ref": json.dumps(
+                            {
+                                "v": 1,
+                                "backend": req.payload["source_backend_type"],
+                                "ownership_mode": "managed",
+                                "sandbox_ref": {
+                                    "backend": req.payload["source_backend_type"],
+                                    "id": f"fork_{seq}",
+                                },
+                            }
+                        ),
+                        "actual_fidelity": "filesystem_only",
+                    },
+                )
+            elif req.method == "create_snapshot":
+                sid = req.payload.get("snapshot_id") or f"snap_unif_{seq}"
+                ns = req.payload.get("namespace") or "ns_a"
+                resp = MachineRpcResponse(
+                    request_id=req.request_id,
+                    ok=True,
+                    result={
+                        "snapshot_id": sid,
+                        "snapshot_ref": f"artifact://{ns}/{sid}.tar.zst",
+                        "actual_fidelity": "filesystem_only",
+                    },
+                )
+            elif req.method == "delete_snapshot":
+                sid = req.payload["snapshot_id"]
+                ok_del = sid not in fail_delete_snapshot_ids
+                resp = MachineRpcResponse(
+                    request_id=req.request_id,
+                    ok=True,
+                    result={"snapshot_id": sid, "deleted": ok_del, "supported": ok_del},
+                )
+            elif req.method in ("detach_machine", "retire_machine"):
+                resp = MachineRpcResponse(
+                    request_id=req.request_id,
+                    ok=True,
+                    result={"ok": True},
+                )
+            else:
+                resp = MachineRpcResponse(
+                    request_id=req.request_id,
+                    ok=False,
+                    error=MachineRpcError(status_code=400, code="unknown", message=req.method),
+                )
+            await redis_client.raw.rpush(reply_key, resp.to_json())  # type: ignore[misc]
+            await redis_client.raw.expire(reply_key, 30)
+
+    await redis_client.raw.delete(MACHINE_RPC_REQUEST_QUEUE)
+    rpc_task = asyncio.create_task(_rpc_loop())
+
+    # Subscribe to Redis MACHINE_REVOCATIONS_CHANNEL to verify real pub/sub delivery!
+    pubsub = redis_client.raw.pubsub()
+    await pubsub.subscribe(MACHINE_REVOCATIONS_CHANNEL)
+    published_revocations: list[dict[str, Any]] = []
+
+    async def _wait_revocation_matching(predicate: Callable[[dict[str, Any]], bool]) -> None:
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not any(predicate(p) for p in published_revocations) and (
+            asyncio.get_running_loop().time() < deadline
+        ):
+            msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.05)
+            if msg and msg.get("type") == "message":
+                published_revocations.append(json.loads(msg["data"]))
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+            headers=headers,
+        ) as client:
+            # 1. GET /v3/machine-backends fast-path OpenSOL discovery.
+            r_backends = await client.get("/v3/machine-backends")
+            assert r_backends.status_code == 200
+            b_names = {b["backend"] for b in r_backends.json()["backends"]}
+            assert {"local", "docker", "e2b", "ssh"}.issubset(b_names)
+
+            # Create two RGs in ns_a and one RG in ns_b.
+            rg_a1 = (await client.post("/v3/resource-groups", json={"namespace": "ns_a"})).json()[
+                "resource_group_id"
+            ]
+            rg_a2 = (await client.post("/v3/resource-groups", json={"namespace": "ns_a"})).json()[
+                "resource_group_id"
+            ]
+            rg_b = (await client.post("/v3/resource-groups", json={"namespace": "ns_b"})).json()[
+                "resource_group_id"
+            ]
+
+            # 2. Managed exclusive_shell machine -> fork preserves access_mode!
+            m_src = await client.post(
+                f"/v3/resource-groups/{rg_a1}/machines",
+                json={"backend_type": "docker", "access_mode": "exclusive_shell"},
+            )
+            assert m_src.status_code == 201
+            src_id = m_src.json()["machine_id"]
+
+            r_fork = await client.post(
+                f"/v3/machines/{src_id}/fork",
+                json={"fidelity": "filesystem_only", "target_resource_group_id": rg_a2},
+            )
+            assert r_fork.status_code == 201
+            assert r_fork.json()["parent_machine_id"] == src_id
+            assert r_fork.json()["resource_group_id"] == rg_a2
+            assert r_fork.json()["access_mode"] == "exclusive_shell"
+
+            # Same-ns source.kind="machine" works; cross-ns fails 403; attached+source fails 400!
+            r_src_same = await client.post(
+                f"/v3/resource-groups/{rg_a2}/machines",
+                json={
+                    "backend_type": "docker",
+                    "source": {"kind": "machine", "machine_id": src_id},
+                },
+            )
+            assert r_src_same.status_code == 201
+            assert r_src_same.json()["parent_machine_id"] == src_id
+
+            r_src_xns = await client.post(
+                f"/v3/resource-groups/{rg_b}/machines",
+                json={
+                    "backend_type": "docker",
+                    "source": {"kind": "machine", "machine_id": src_id},
+                },
+            )
+            assert r_src_xns.status_code == 403
+
+            r_att_fork = await client.post(
+                f"/v3/resource-groups/{rg_a1}/machines",
+                json={
+                    "backend_type": "docker",
+                    "ownership_mode": "attached",
+                    "source": {"kind": "machine", "machine_id": src_id},
+                },
+            )
+            assert r_att_fork.status_code == 400
+
+            # 3. Snapshot survives source destroyed; cross-ns 403; 501 fail-closed; 404 post-delete.
+            r_snap = await client.post(
+                f"/v3/machines/{src_id}/snapshots", json={"label": "decoupled"}
+            )
+            assert r_snap.status_code == 201
+            snap_id = r_snap.json()["snapshot_id"]
+
+            # Destroy source machine in DB -> snapshot MUST still restore cleanly!
+            async with pg_database.session() as s:
+                row = await repositories.get_machine(s, src_id)
+                assert row is not None
+                row.status = "destroyed"
+                await s.commit()
+
+            r_from_snap = await client.post(
+                f"/v3/resource-groups/{rg_a2}/machines",
+                json={
+                    "backend_type": "docker",
+                    "source": {"kind": "snapshot", "snapshot_id": snap_id},
+                },
+            )
+            assert r_from_snap.status_code == 201
+            assert r_from_snap.json()["base_snapshot_id"] == snap_id
+
+            r_snap_xns = await client.post(
+                f"/v3/resource-groups/{rg_b}/machines",
+                json={
+                    "backend_type": "docker",
+                    "source": {"kind": "snapshot", "snapshot_id": snap_id},
+                },
+            )
+            assert r_snap_xns.status_code == 403
+
+            # P1-16: Worker deleted=False fails closed (501) and retains PG row!
+            fail_delete_snapshot_ids.add(snap_id)
+            r_del_fail = await client.delete(f"/v3/snapshots/{snap_id}")
+            assert r_del_fail.status_code == 501
+            fail_delete_snapshot_ids.discard(snap_id)
+
+            r_del_ok = await client.delete(f"/v3/snapshots/{snap_id}")
+            assert r_del_ok.status_code == 200
+            assert r_del_ok.json()["deleted"] is True
+
+            # Restoring deleted snapshot returns 404!
+            r_after_del = await client.post(
+                f"/v3/resource-groups/{rg_a2}/machines",
+                json={
+                    "backend_type": "docker",
+                    "source": {"kind": "snapshot", "snapshot_id": snap_id},
+                },
+            )
+            assert r_after_del.status_code == 404
+
+            # 4. Attached ownership 4-state lifecycle: active -> detached (never retired/destroyed).
+            r_att = await client.post(
+                f"/v3/resource-groups/{rg_a1}/machines",
+                json={"backend_type": "ssh", "ownership_mode": "attached"},
+            )
+            assert r_att.status_code == 201
+            att_id = r_att.json()["machine_id"]
+            assert r_att.json()["ownership_mode"] == "attached"
+            assert r_att.json()["status"] == "active"
+
+            r_det = await client.post(f"/v3/machines/{att_id}/retire", json={})
+            assert r_det.status_code == 200
+            assert r_det.json()["status"] == "detached"
+            assert (await client.get(f"/v3/machines/{att_id}")).json()["status"] == "detached"
+
+            # 5. P0-1/P0-2: /v3/revocations & /v3/tombstones publish scoped revocations
+            #    and invoke on_revocation!
+            r_rev = await client.post(
+                "/v3/revocations",
+                json={"resource_group_ids": [rg_a1], "reason": "key_rotated"},
+            )
+            assert r_rev.status_code == 200
+            await _wait_revocation_matching(
+                lambda p: rg_a1 in (p.get("resource_group_ids") or [])
+            )
+            assert any(
+                rg_a1 in (p.get("resource_group_ids") or []) for p in published_revocations
+            )
+            assert len(revocation_payloads) == 1
+            assert rg_a1 in revocation_payloads[0]["resource_group_ids"]
+
+            r_tomb = await client.post(
+                "/v3/tombstones",
+                json={"scope_type": "resource_group", "scope_id": rg_a2},
+            )
+            assert r_tomb.status_code == 200
+            await _wait_revocation_matching(
+                lambda p: p.get("scope_type") == "resource_group" and p.get("scope_id") == rg_a2
+            )
+            assert any(
+                p.get("scope_type") == "resource_group" and p.get("scope_id") == rg_a2
+                for p in published_revocations
+            )
+            assert len(revocation_payloads) == 2
+            assert revocation_payloads[1]["preserve_gc_profiles"] is True
+    finally:
+        stop = True
+        rpc_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await rpc_task
+        await pubsub.unsubscribe(MACHINE_REVOCATIONS_CHANNEL)
+        await pubsub.aclose()
+        await redis_client.raw.delete(MACHINE_RPC_REQUEST_QUEUE)
+
+
+@pytest.mark.asyncio
+async def test_gateway_machine_rpc_worker_backends_fork_negatives_and_redis_revocations(
+    pg_database: Database,
+    redis_client: RedisClient,
+    tmp_path: Path,
+) -> None:
+    """P2-5: Real MachineRpcWorker list_backends (custom + 401), fork negatives & Redis eviction."""
+    from fastapi import FastAPI
+
+    from kaly.gateway.machine_dispatch import RedisMachineCommandDispatcher
+    from kaly.machine.backend import (
+        DaemonDialConfig,
+        MachineBackendProfile,
+        MachineCapabilities,
+        MachineCreateSpec,
+        MachineHandle,
+        MachineInspectResult,
+    )
+    from kaly.machine.keepalive import KeepAwakeManager
+    from kaly.machine.opensol_runtime import OpenSolMachineRuntime
+    from kaly.machine.registry import MachineBackendRegistry
+    from kaly.machine.snapshots import PortableSnapshotBackend
+    from kaly.spi.standalone import LocalFsArtifactStore
+    from kaly.storage.redis import MACHINE_REVOCATIONS_CHANNEL
+    from kaly.worker.machine_rpc import LocalMachineCommandDispatcher, MachineRpcWorker
+
+    class _CustomGpuBackend:
+        backend_type = "custom_gpu_pool"
+
+        def capabilities(self, **_kw: Any) -> MachineCapabilities:
+            return MachineCapabilities(
+                ownership_mode="managed",
+                sleep_behavior="ephemeral",
+                supports_keep_awake=True,
+                fork_fidelity="filesystem_only",
+                snapshot_fidelity="filesystem_only",
+            )
+
+        async def create(self, spec: MachineCreateSpec) -> MachineHandle:
+            return MachineHandle(
+                machine_id=spec.machine_id,
+                backend_type=self.backend_type,
+                namespace=spec.namespace,
+                resource_group_id=spec.resource_group_id,
+                ownership_mode=spec.ownership_mode,
+                sandbox_id=f"gpu_{spec.machine_id}",
+            )
+
+        async def inspect(self, handle: MachineHandle) -> MachineInspectResult:
+            return MachineInspectResult(
+                machine_id=handle.machine_id,
+                backend_type=self.backend_type,
+                state="running",
+            )
+
+        async def destroy(self, handle: MachineHandle) -> None:
+            del handle
+
+        async def keep_alive(self, handle: MachineHandle, *, ttl_seconds: int) -> None:
+            del handle, ttl_seconds
+
+    art_store = LocalFsArtifactStore(data_dir=tmp_path / "gw_rpc_art")
+    snap_backend = PortableSnapshotBackend(art_store)
+    local_root = tmp_path / "gw_rpc_local"
+    local_prof = MachineBackendProfile(
+        profile_id="boot_local_gw",
+        backend="local",
+        ownership_mode="managed",
+        opensol_config={},
+        local_root=str(local_root),
+        daemon_dial=DaemonDialConfig(mode="none"),
+    )
+    runtime = OpenSolMachineRuntime(
+        profiles={"local": local_prof},
+        snapshot_backend=snap_backend,
+        artifact_store=art_store,
+        default_local_root=str(local_root),
+    )
+    registry = MachineBackendRegistry(opensol_runtime=runtime)
+    registry.register(_CustomGpuBackend())  # type: ignore[arg-type]
+    keep_awake = KeepAwakeManager(max_keep_awake_seconds=3600)
+    local_disp = LocalMachineCommandDispatcher(
+        registry=registry,
+        keep_awake_manager=keep_awake,
+        snapshot_backend=snap_backend,
+        artifact_store=art_store,
+        database=pg_database,
+    )
+    rpc_worker = MachineRpcWorker(
+        redis=redis_client,
+        dispatcher=local_disp,
+        registry=registry,
+        keep_awake_manager=keep_awake,
+        enable_revocation_listener=True,
+    )
+
+    api_token = "tok_gw_rpc_secret"
+    app = FastAPI()
+    deps = GatewayDependencies(
+        pg_database,
+        redis_client,
+        machine_dispatcher=RedisMachineCommandDispatcher(
+            redis_client, default_timeout_seconds=10.0
+        ),
+        artifact_store=art_store,
+        api_token=api_token,
+    )
+    register_gateway(app, deps)
+
+    await redis_client.raw.delete(MACHINE_RPC_REQUEST_QUEUE)
+    rpc_worker.start()
+
+    # Wait briefly for MachineRpcWorker revocation subscription to be active in Redis.
+    deadline = asyncio.get_running_loop().time() + 3.0
+    while asyncio.get_running_loop().time() < deadline:
+        subs = await redis_client.raw.pubsub_numsub(MACHINE_REVOCATIONS_CHANNEL)
+        if subs and subs[0][1] >= 1:
+            break
+        await asyncio.sleep(0.02)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://gw-rpc.test",
+        ) as anon_client:
+            # Unauthenticated GET /v3/machine-backends -> 401!
+            assert (await anon_client.get("/v3/machine-backends")).status_code == 401
+
+        headers = {"Authorization": f"Bearer {api_token}"}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://gw-rpc.test",
+            headers=headers,
+        ) as client:
+            # 1. GET /v3/machine-backends routed via REAL MachineRpcWorker includes custom backend!
+            r_b = await client.get("/v3/machine-backends")
+            assert r_b.status_code == 200
+            backends_by_name = {b["backend"]: b for b in r_b.json()["backends"]}
+            assert "custom_gpu_pool" in backends_by_name
+            assert backends_by_name["custom_gpu_pool"]["custom"] is True
+            assert "local" in backends_by_name
+
+            rg_a = (await client.post("/v3/resource-groups", json={"namespace": "ns_gw_a"})).json()[
+                "resource_group_id"
+            ]
+            rg_b = (await client.post("/v3/resource-groups", json={"namespace": "ns_gw_b"})).json()[
+                "resource_group_id"
+            ]
+
+            # 2. Fork negative matrix: 404, 403 cross-ns, 400 attached, 409 retired, attached+snap!
+            r_404 = await client.post("/v3/machines/mc_nonexistent/fork", json={})
+            assert r_404.status_code == 404
+
+            r_m = await client.post(
+                f"/v3/resource-groups/{rg_a}/machines",
+                json={"backend_type": "local", "ownership_mode": "managed"},
+            )
+            assert r_m.status_code == 201
+            m_id = r_m.json()["machine_id"]
+
+            # 403 cross-namespace fork
+            assert (
+                await client.post(
+                    f"/v3/machines/{m_id}/fork",
+                    json={"target_resource_group_id": rg_b},
+                )
+            ).status_code == 403
+
+            # Capture snapshot, then reject attached + source.kind="snapshot" upfront with 400
+            # BEFORE dispatching ANY RPC onto Redis!
+            r_snap = await client.post(f"/v3/machines/{m_id}/snapshots", json={"label": "s"})
+            assert r_snap.status_code == 201
+            snap_id = r_snap.json()["snapshot_id"]
+            rpc_create_calls = 0
+            orig_local_create = local_disp.create_machine
+
+            async def _spy_local_create(**kw: Any) -> dict[str, Any]:
+                nonlocal rpc_create_calls
+                rpc_create_calls += 1
+                return await orig_local_create(**kw)
+
+            local_disp.create_machine = _spy_local_create  # type: ignore[method-assign]
+            try:
+                r_att_snap = await client.post(
+                    f"/v3/resource-groups/{rg_a}/machines",
+                    json={
+                        "backend_type": "local",
+                        "ownership_mode": "attached",
+                        "source": {"kind": "snapshot", "snapshot_id": snap_id},
+                    },
+                )
+                assert r_att_snap.status_code == 400
+                assert rpc_create_calls == 0
+            finally:
+                local_disp.create_machine = orig_local_create  # type: ignore[method-assign]
+
+            # P2-1: POST /v3/machines/{id}/exec with keep_awake_seconds > 0 on non-keep-awake
+            # local backend MUST NOT synthesize/persist a fake awake_until!
+            r_local_exec = await client.post(
+                f"/v3/machines/{m_id}/exec",
+                json={"cmd": ["echo", "ok"], "keep_awake_seconds": 300},
+            )
+            assert r_local_exec.status_code == 200
+            assert r_local_exec.json().get("keep_awake_supported") is False
+            r_local_get = await client.get(f"/v3/machines/{m_id}")
+            assert r_local_get.status_code == 200
+            assert r_local_get.json()["awake_until"] is None
+
+            # P2-10: cross-namespace create(source.kind="machine") -> 403 cross_namespace_forbidden;
+            # same-namespace host fork into rg_a2 succeeds (201) with parent_machine_id linkage!
+            r_cross_ns_create = await client.post(
+                f"/v3/resource-groups/{rg_b}/machines",
+                json={
+                    "backend_type": "local",
+                    "source": {"kind": "machine", "machine_id": m_id},
+                },
+            )
+            assert r_cross_ns_create.status_code == 403
+            assert r_cross_ns_create.json()["code"] == "cross_namespace_forbidden"
+
+            rg_a2 = (
+                await client.post("/v3/resource-groups", json={"namespace": "ns_gw_a"})
+            ).json()["resource_group_id"]
+            r_same_ns_rg = await client.post(
+                f"/v3/machines/{m_id}/fork",
+                json={"target_resource_group_id": rg_a2},
+            )
+            assert r_same_ns_rg.status_code == 201
+            assert r_same_ns_rg.json()["resource_group_id"] == rg_a2
+            assert r_same_ns_rg.json()["parent_machine_id"] == m_id
+            assert (
+                await client.post(
+                    f"/v3/machines/{r_same_ns_rg.json()['machine_id']}/retire", json={}
+                )
+            ).status_code == 200
+
+            # Attached machine fork -> 400 unsupported; detached source -> 409 invalid_state
+            r_att = await client.post(
+                f"/v3/resource-groups/{rg_a}/machines",
+                json={"backend_type": "local", "ownership_mode": "attached"},
+            )
+            assert r_att.status_code == 201
+            att_id = r_att.json()["machine_id"]
+            assert (await client.post(f"/v3/machines/{att_id}/fork", json={})).status_code == 400
+            assert (await client.post(f"/v3/machines/{att_id}/retire", json={})).status_code == 200
+            assert (await client.get(f"/v3/machines/{att_id}")).json()["status"] == "detached"
+            assert (await client.post(f"/v3/machines/{att_id}/fork", json={})).status_code == 409
+
+            # Fork on retired AND destroyed machines -> 409 invalid_state
+            r_m_ret = await client.post(
+                f"/v3/resource-groups/{rg_a}/machines",
+                json={"backend_type": "local", "ownership_mode": "managed"},
+            )
+            ret_id = r_m_ret.json()["machine_id"]
+            assert (await client.post(f"/v3/machines/{ret_id}/retire", json={})).status_code == 200
+            assert (await client.post(f"/v3/machines/{ret_id}/fork", json={})).status_code == 409
+            async with pg_database.session() as s:
+                await repositories.mark_machine_destroyed(s, ret_id)
+                await s.commit()
+            assert (await client.post(f"/v3/machines/{ret_id}/fork", json={})).status_code == 409
+
+            # P2-10: Fork & create_machine(source.kind="machine") 409 machine_busy & 400 unsupported
+            from kaly.gateway.errors import GatewayHTTPError as _GwErr
+
+            orig_fork_fn = local_disp.fork_machine
+
+            async def _busy_fork(**_kw: Any) -> dict[str, Any]:
+                raise _GwErr(409, "machine_busy", "Active OAR session")
+
+            local_disp.fork_machine = _busy_fork  # type: ignore[method-assign]
+            try:
+                r_f_busy = await client.post(f"/v3/machines/{m_id}/fork", json={})
+                assert r_f_busy.status_code == 409
+                assert r_f_busy.json()["code"] == "machine_busy"
+                r_c_busy = await client.post(
+                    f"/v3/resource-groups/{rg_a}/machines",
+                    json={
+                        "backend_type": "local",
+                        "source": {"kind": "machine", "machine_id": m_id},
+                    },
+                )
+                assert r_c_busy.status_code == 409
+                assert r_c_busy.json()["code"] == "machine_busy"
+            finally:
+                local_disp.fork_machine = orig_fork_fn  # type: ignore[method-assign]
+
+            # memory_and_fs on local -> 400 unsupported via create(source.kind="machine")
+            r_c_unsup = await client.post(
+                f"/v3/resource-groups/{rg_a}/machines",
+                json={
+                    "backend_type": "local",
+                    "source": {
+                        "kind": "machine",
+                        "machine_id": m_id,
+                        "fidelity": "memory_and_fs",
+                    },
+                },
+            )
+            assert r_c_unsup.status_code == 400
+
+            # DB rollback on duplicate machine_id during fork & create(source=machine)
+            # cleans up orphan workspace cleanly!
+            conflict_id = "mc_fork_dup_conflict"
+            async with pg_database.session() as s:
+                await repositories.create_machine(
+                    s,
+                    resource_group_id=rg_a,
+                    backend_type="local",
+                    machine_ref="opensol://local/placeholder",
+                    machine_id=conflict_id,
+                )
+                await s.commit()
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                base_url="http://gw-rpc.test",
+                headers=headers,
+            ) as err_client:
+                r_dup = await err_client.post(
+                    f"/v3/machines/{m_id}/fork",
+                    json={"machine_id": conflict_id},
+                )
+                assert r_dup.status_code in (409, 500)
+                r_c_dup = await err_client.post(
+                    f"/v3/resource-groups/{rg_a}/machines",
+                    json={
+                        "backend_type": "local",
+                        "source": {"kind": "machine", "machine_id": m_id},
+                        "machine_id": conflict_id,
+                    },
+                )
+                assert r_c_dup.status_code in (409, 500)
+            orphan_dir = local_root / "ns_gw_a" / rg_a / conflict_id
+            assert not orphan_dir.exists()
+
+            # 3. Real Redis keep_awake_cancel & scoped revocation eviction via MachineRpcWorker!
+            r_gpu = await client.post(
+                f"/v3/resource-groups/{rg_a}/machines",
+                json={
+                    "backend_type": "custom_gpu_pool",
+                    "ownership_mode": "managed",
+                    "keep_awake_seconds": 600,
+                },
+            )
+            assert r_gpu.status_code == 201
+            gpu_id = r_gpu.json()["machine_id"]
+            assert keep_awake.get_state(gpu_id) is not None
+
+            # Retiring the machine broadcasts keep_awake_cancel over Redis!
+            ka_cancelled = asyncio.Event()
+            orig_ka_cancel = keep_awake.cancel
+
+            async def _spy_ka_cancel(mid: str, **kw: Any) -> bool:
+                res = await orig_ka_cancel(mid, **kw)
+                if mid == gpu_id:
+                    ka_cancelled.set()
+                return res
+
+            keep_awake.cancel = _spy_ka_cancel  # type: ignore[method-assign]
+            assert (await client.post(f"/v3/machines/{gpu_id}/retire", json={})).status_code == 200
+            await asyncio.wait_for(ka_cancelled.wait(), timeout=3.0)
+            assert keep_awake.get_state(gpu_id) is None
+
+            # Scoped revocation on rg_a evicts rg_a's pooled backend entry while preserving rg_b!
+            r_mb = await client.post(
+                f"/v3/resource-groups/{rg_b}/machines",
+                json={
+                    "backend_type": "local",
+                    "ownership_mode": "managed",
+                    "options": {
+                        "machine_profile": {
+                            "profile_id": "prof_rg_b_iso",
+                            "backend": "local",
+                            "ownership_mode": "managed",
+                            "opensol_config": {},
+                            "local_root": str(local_root),
+                            "daemon_dial": {"mode": "none"},
+                        }
+                    },
+                },
+            )
+            assert r_mb.status_code == 201
+            mb_id = r_mb.json()["machine_id"]
+            assert runtime.pool_size >= 2
+
+            pool_before = runtime.pool_size
+            evicted_ev = asyncio.Event()
+            orig_evict = registry.evict_credentials
+
+            def _spy_evict(**kw: Any) -> int:
+                n = orig_evict(**kw)
+                evicted_ev.set()
+                return n
+
+            registry.evict_credentials = _spy_evict  # type: ignore[method-assign]
+            r_rev = await client.post(
+                "/v3/revocations",
+                json={"resource_group_ids": [rg_a], "reason": "tenant_a_rotated"},
+            )
+            assert r_rev.status_code == 200
+            await asyncio.wait_for(evicted_ev.wait(), timeout=3.0)
+            assert runtime.pool_size < pool_before
+            # Unrelated tenant rg_b's pool entry survived scoped eviction!
+            assert runtime.pool_size >= 1
+
+            # Clean up remaining machines & snapshot
+            assert (await client.delete(f"/v3/snapshots/{snap_id}")).status_code == 200
+            for cid in (m_id, mb_id):
+                await client.post(f"/v3/machines/{cid}/retire", json={})
+    finally:
+        await rpc_worker.stop()
+        await keep_awake.aclose()
+        await registry.aclose()
+        await redis_client.raw.delete(MACHINE_RPC_REQUEST_QUEUE)
+
+
+@pytest.mark.asyncio
+async def test_production_worker_runtime_revocation_listener_cross_worker_keep_awake_and_archive(
+    pg_database: Database,
+    redis_client: RedisClient,
+    tmp_path: Path,
+) -> None:
+    """P2-6: Real create_worker_runtime() + start()/stop(), pubsub_numsub == 2, live peer
+    heartbeat cancellation over Redis, archive cancellation, and behavioral Stage-3 GC destroy().
+    """
+    from fastapi import FastAPI
+
+    from kaly.app import create_worker_runtime
+    from kaly.config import KalySettings
+    from kaly.gateway.machine_dispatch import RedisMachineCommandDispatcher
+    from kaly.machine.backend import (
+        DaemonDialConfig,
+        MachineBackendProfile,
+        MachineCapabilities,
+        MachineCreateSpec,
+        MachineHandle,
+        MachineInspectResult,
+    )
+    from kaly.machine.keepalive import KeepAwakeManager
+    from kaly.machine.opensol_runtime import OpenSolMachineRuntime
+    from kaly.machine.registry import MachineBackendRegistry
+    from kaly.spi.standalone import StandaloneAdapterSettings, build_adapter
+    from kaly.storage.redis import MACHINE_REVOCATIONS_CHANNEL
+    from kaly.worker.machine_rpc import apply_machine_revocation_event
+    from tests.test_machine_opensol_and_registry import _FakeOpenSolModule, _sample_descriptors
+
+    class _PeerHibernateBackend:
+        backend_type = "peer_hibernate"
+
+        def capabilities(self, **_kw: Any) -> MachineCapabilities:
+            return MachineCapabilities(
+                ownership_mode="managed",
+                sleep_behavior="hibernate_on_idle",
+                supports_keep_awake=True,
+                default_idle_sleep_seconds=300,
+                opensol_raw={"sandbox_manager": {"sandbox": {"set_timeout": True}}},
+            )
+
+        async def create(self, spec: MachineCreateSpec) -> MachineHandle:
+            return MachineHandle(
+                machine_id=spec.machine_id,
+                backend_type=self.backend_type,
+                namespace=spec.namespace,
+                resource_group_id=spec.resource_group_id,
+                ownership_mode=spec.ownership_mode,
+                sandbox_id=f"ph_{spec.machine_id}",
+            )
+
+        async def inspect(self, handle: MachineHandle) -> MachineInspectResult:
+            return MachineInspectResult(
+                machine_id=handle.machine_id, backend_type=self.backend_type, state="running"
+            )
+
+        async def destroy(self, handle: MachineHandle) -> None:
+            del handle
+
+        async def keep_alive(
+            self, handle: MachineHandle, *, ttl_seconds: int | None = None
+        ) -> None:
+            del handle, ttl_seconds
+
+    fake = _FakeOpenSolModule(_sample_descriptors())
+    runtime_a = OpenSolMachineRuntime(
+        profiles={
+            "e2b": MachineBackendProfile(
+                profile_id="boot_e2b_wr",
+                backend="e2b",
+                ownership_mode="managed",
+                opensol_config={"api_key": "boot-wr-key"},
+                daemon_dial=DaemonDialConfig(mode="none"),
+            )
+        },
+        opensol_module=fake,
+        default_local_root=str(tmp_path / "wr_local"),
+    )
+    registry_a = MachineBackendRegistry(opensol_runtime=runtime_a)
+    peer_backend = _PeerHibernateBackend()
+    registry_a.register(peer_backend)  # type: ignore[arg-type]
+
+    # Assemble the REAL production WorkerRuntime (no __new__ shell!) with enable_machine_rpc=True.
+    wr = create_worker_runtime(
+        settings=KalySettings(
+            worker_id="wk_prod_p26",
+            worker_poll_interval_seconds=10.0,
+            machine_local_root=str(tmp_path / "wr_local"),
+            machine_oar_sessions_root=str(tmp_path / "wr_oar"),
+        ),
+        database=pg_database,
+        redis=redis_client,
+        integration=build_adapter(
+            StandaloneAdapterSettings(artifact_data_dir=str(tmp_path / "wr_art"))
+        ),
+        registry=registry_a,
+        enable_machine_rpc=True,
+    )
+    ka_worker_a = wr.keep_awake_manager
+
+    # Second peer worker's KeepAwakeManager subscribing to MACHINE_REVOCATIONS_CHANNEL!
+    ka_worker_b = KeepAwakeManager(max_keep_awake_seconds=3600, heartbeat_interval_seconds=0.5)
+    peer_registry = MachineBackendRegistry()
+    peer_stop = asyncio.Event()
+
+    async def _peer_listener() -> None:
+        async for _, payload in redis_client.subscribe_json(MACHINE_REVOCATIONS_CHANNEL):
+            await apply_machine_revocation_event(
+                registry=peer_registry,
+                keep_awake_manager=ka_worker_b,
+                payload=payload,
+            )
+            if peer_stop.is_set():
+                return
+
+    await wr.start()
+    peer_listener_task = asyncio.create_task(_peer_listener())
+
+    # Wait for BOTH real WorkerRuntime and peer listener subscriptions to be active, and assert
+    # pubsub_numsub == 2 (proving WorkerRuntime owns the single sub, not duplicated by RpcWorker!).
+    deadline = asyncio.get_running_loop().time() + 3.0
+    sub_count = 0
+    while asyncio.get_running_loop().time() < deadline:
+        subs = await redis_client.raw.pubsub_numsub(MACHINE_REVOCATIONS_CHANNEL)
+        sub_count = int(subs[0][1]) if subs else 0
+        if sub_count >= 2:
+            break
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(0.05)
+    subs_stable = await redis_client.raw.pubsub_numsub(MACHINE_REVOCATIONS_CHANNEL)
+    assert int(subs_stable[0][1]) == 2
+
+    app = FastAPI()
+    register_gateway(
+        app,
+        GatewayDependencies(
+            pg_database,
+            redis_client,
+            machine_dispatcher=RedisMachineCommandDispatcher(
+                redis_client, default_timeout_seconds=10.0
+            ),
+        ),
+    )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://wr-gw.test",
+        ) as client:
+            rg = (await client.post("/v3/resource-groups", json={"namespace": "ns_wr"})).json()[
+                "resource_group_id"
+            ]
+            r_pe = await client.post(
+                f"/v3/resource-groups/{rg}/machines",
+                json={"backend_type": "peer_hibernate", "ownership_mode": "managed"},
+            )
+            assert r_pe.status_code == 201
+            pe_id = r_pe.json()["machine_id"]
+            pe_handle = MachineHandle(
+                machine_id=pe_id,
+                backend_type="peer_hibernate",
+                namespace="ns_wr",
+                resource_group_id=rg,
+                ownership_mode="managed",
+            )
+
+            async def _wait_for(pred: Any, *, max_steps: int = 150) -> None:
+                for _ in range(max_steps):
+                    if pred():
+                        return
+                    await asyncio.sleep(0.02)
+
+            # 1. Cross-worker positive keep_awake replace_before cancels OLDER live heartbeat task!
+            st_b1 = await ka_worker_b.keep_awake(
+                peer_backend,  # type: ignore[arg-type]
+                pe_handle,
+                requested_ttl_seconds=600,
+                enable_heartbeat=True,
+            )
+            assert st_b1.heartbeat_active is True
+            assert ka_worker_b.get_state(pe_id) is not None
+            await asyncio.sleep(0.05)
+            r_ka_pos = await client.post(
+                f"/v3/machines/{pe_id}/keep-awake", json={"duration_seconds": 300}
+            )
+            assert r_ka_pos.status_code == 200
+            await _wait_for(lambda: ka_worker_b.get_state(pe_id) is None)
+            assert ka_worker_b.get_state(pe_id) is None
+            assert ka_worker_a.get_state(pe_id) is not None
+
+            # 2. Cross-worker keep_awake(0) cancels BOTH worker A and peer worker B's live task!
+            st_b2 = await ka_worker_b.keep_awake(
+                peer_backend,  # type: ignore[arg-type]
+                pe_handle,
+                requested_ttl_seconds=600,
+                enable_heartbeat=True,
+            )
+            assert st_b2.heartbeat_active is True
+            r_ka_zero = await client.post(
+                f"/v3/machines/{pe_id}/keep-awake", json={"duration_seconds": 0}
+            )
+            assert r_ka_zero.status_code == 200
+            await _wait_for(lambda: ka_worker_b.get_state(pe_id) is None)
+            assert ka_worker_b.get_state(pe_id) is None
+            assert ka_worker_a.get_state(pe_id) is None
+
+            # 3. archive_thread & archive_channel with retire_exclusive_machines=True
+            #    publish keep_awake_cancel over Redis cancelling peer Worker B's live heartbeats!
+            ch_r = await client.post("/v3/channels", json={"resource_group_id": rg})
+            assert ch_r.status_code == 201
+            ch_id = ch_r.json()["channel_id"]
+            th1_r = await client.post(
+                "/v3/threads", json={"resource_group_id": rg, "channel_id": ch_id}
+            )
+            assert th1_r.status_code == 201
+            th1_id = th1_r.json()["thread_id"]
+            th2_r = await client.post(
+                "/v3/threads", json={"resource_group_id": rg, "channel_id": ch_id}
+            )
+            assert th2_r.status_code == 201
+            th2_id = th2_r.json()["thread_id"]
+            m_th1 = (
+                await client.post(
+                    f"/v3/resource-groups/{rg}/machines",
+                    json={"backend_type": "peer_hibernate", "ownership_mode": "managed"},
+                )
+            ).json()["machine_id"]
+            m_th2 = (
+                await client.post(
+                    f"/v3/resource-groups/{rg}/machines",
+                    json={"backend_type": "peer_hibernate", "ownership_mode": "managed"},
+                )
+            ).json()["machine_id"]
+            assert (
+                await client.post(
+                    f"/v3/threads/{th1_id}/machines",
+                    json={"machine_id": m_th1, "alias": "exc1"},
+                )
+            ).status_code == 201
+            assert (
+                await client.post(
+                    f"/v3/threads/{th2_id}/machines",
+                    json={"machine_id": m_th2, "alias": "exc2"},
+                )
+            ).status_code == 201
+            for ex_mid in (m_th1, m_th2):
+                st_ex = await ka_worker_b.keep_awake(
+                    peer_backend,  # type: ignore[arg-type]
+                    MachineHandle(
+                        machine_id=ex_mid,
+                        backend_type="peer_hibernate",
+                        namespace="ns_wr",
+                        resource_group_id=rg,
+                        ownership_mode="managed",
+                    ),
+                    requested_ttl_seconds=600,
+                    enable_heartbeat=True,
+                )
+                assert st_ex.heartbeat_active is True
+            r_arch_th = await client.post(
+                f"/v3/threads/{th1_id}/archive",
+                json={"retire_exclusive_machines": True},
+            )
+            assert r_arch_th.status_code == 200
+            await _wait_for(lambda: ka_worker_b.get_state(m_th1) is None)
+            assert ka_worker_b.get_state(m_th1) is None
+
+            r_arch_ch = await client.post(
+                f"/v3/channels/{ch_id}/archive",
+                json={"retire_exclusive_machines": True},
+            )
+            assert r_arch_ch.status_code == 200
+            await _wait_for(lambda: ka_worker_b.get_state(m_th2) is None)
+            assert ka_worker_b.get_state(m_th2) is None
+
+            # 4. Stage-3 Tombstone via real WorkerRuntime._run_revocation_listener evicts pool
+            #    while preserving GC credentials behaviorally (Stage-3 destroy() succeeds with
+            #    original tenant api_key and leaves pool_size == 0; zero private-dict access!).
+            r_tomb_m = await client.post(
+                f"/v3/resource-groups/{rg}/machines",
+                json={
+                    "backend_type": "e2b",
+                    "ownership_mode": "managed",
+                    "options": {
+                        "machine_profile": {
+                            "profile_id": "prof_wr_tomb",
+                            "backend": "e2b",
+                            "ownership_mode": "managed",
+                            "opensol_config": {"api_key": "tomb-wr-secret"},
+                            "daemon_dial": {"mode": "none"},
+                        }
+                    },
+                },
+            )
+            assert r_tomb_m.status_code == 201
+            tomb_mid = r_tomb_m.json()["machine_id"]
+            assert runtime_a.pool_size == 1
+
+            async with pg_database.session() as s:
+                tomb_row = await repositories.get_machine(s, tomb_mid)
+                assert tomb_row is not None
+                tomb_handle = MachineHandle.from_machine_ref(
+                    tomb_row.machine_ref,
+                    machine_id=tomb_row.machine_id,
+                    backend_type=tomb_row.backend_type,
+                    namespace=tomb_row.namespace,
+                    resource_group_id=tomb_row.resource_group_id,
+                    ownership_mode=tomb_row.ownership_mode,
+                )
+
+            r_tomb = await client.post(
+                "/v3/tombstones",
+                json={"scope_type": "resource_group", "scope_id": rg, "reason": "gdpr"},
+            )
+            assert r_tomb.status_code == 200
+            await _wait_for(lambda: runtime_a.pool_size == 0)
+            assert runtime_a.pool_size == 0
+
+            # Behavioral Stage-3 GC proof: destroy() re-opens backend with preserved tenant key
+            # and cleans up its orphaned pool entry back to 0!
+            creations_before_gc = len(fake.backend_creations)
+            await runtime_a.destroy(tomb_handle)
+            assert len(fake.backend_creations) == creations_before_gc + 1
+            assert fake.backend_creations[-1] == ("e2b", {"api_key": "tomb-wr-secret"})
+            assert runtime_a.pool_size == 0
+    finally:
+        peer_stop.set()
+        peer_listener_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await peer_listener_task
+        await wr.stop()
+        await ka_worker_b.aclose()
+        await peer_registry.aclose()
+        await redis_client.raw.delete(MACHINE_RPC_REQUEST_QUEUE)
+        await redis_client.raw.delete(MACHINE_RPC_REQUEST_QUEUE)

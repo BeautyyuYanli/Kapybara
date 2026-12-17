@@ -24,6 +24,7 @@ from .deps import (
     GatewayDepsDep,
     best_effort_retire_machines,
     publish_cancel_nudges,
+    publish_keep_awake_cancel,
     publish_subscription_control,
 )
 from .schemas import (
@@ -162,18 +163,18 @@ async def retire_resource_group(
     reason = body.reason if body is not None and body.reason else "resource_group_retired"
     res = await repositories.retire_resource_group(session, group_id)
 
-    retired_machines: list[tuple[str, str, str]] = []
-    if res.retired_machine_ids:
-        rows = (
-            await session.execute(
-                select(
-                    col(Machine.machine_id),
-                    col(Machine.machine_ref),
-                    col(Machine.backend_type),
-                ).where(col(Machine.machine_id).in_(list(res.retired_machine_ids)))
+    machines_to_release: list[Machine] = []
+    affected_machine_ids = list(res.retired_machine_ids) + list(res.detached_machine_ids)
+    if affected_machine_ids:
+        machines_to_release = list(
+            (
+                await session.execute(
+                    select(Machine).where(col(Machine.machine_id).in_(affected_machine_ids))
+                )
             )
-        ).all()
-        retired_machines = [(mid, mref, btype) for mid, mref, btype in rows]
+            .scalars()
+            .all()
+        )
 
     await session.commit()
 
@@ -188,13 +189,16 @@ async def retire_resource_group(
         channel_ids=res.archived_channel_ids,
         thread_ids=res.archived_thread_ids,
     )
-    await best_effort_retire_machines(deps.machine_dispatcher, retired_machines)
+    if affected_machine_ids:
+        await publish_keep_awake_cancel(deps.redis, affected_machine_ids)
+    await best_effort_retire_machines(deps.machine_dispatcher, machines_to_release)
 
     return {
         **serialize_resource_group(res.resource_group),
         "archived_channel_ids": list(res.archived_channel_ids),
         "archived_thread_ids": list(res.archived_thread_ids),
         "retired_machine_ids": list(res.retired_machine_ids),
+        "detached_machine_ids": list(res.detached_machine_ids),
         "cancelled_thread_ids": list(res.cancelled_thread_ids),
         "detached_mount_count": res.detached_mount_count,
         "invalidated_checkpoint_count": res.invalidated_checkpoint_count,

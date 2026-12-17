@@ -60,11 +60,14 @@ class MachineProfilePatch(TypedDict, total=False):
 
     name: str
     backend: str
-    config_json: Mapping[str, Any]
-    default_spec_json: Mapping[str, Any]
+    ownership_mode: str
+    opensol_config_json: Mapping[str, Any]
+    default_sandbox_spec_json: Mapping[str, Any]
+    opensol_connection_config_json: Mapping[str, Any] | None
+    opensol_process_manager_config_json: Mapping[str, Any] | None
+    daemon_dial_json: Mapping[str, Any]
     idle_stop_ttl_seconds: int
     max_keep_awake_seconds: int
-    transport_dial_mode: str
 
 
 class AgentPatch(TypedDict, total=False):
@@ -248,23 +251,39 @@ class KapyRepository:
         *,
         name: str,
         backend: str,
-        config_json: Mapping[str, Any] | None = None,
-        default_spec_json: Mapping[str, Any] | None = None,
+        ownership_mode: str = "managed",
+        opensol_config_json: Mapping[str, Any] | None = None,
+        default_sandbox_spec_json: Mapping[str, Any] | None = None,
+        opensol_connection_config_json: Mapping[str, Any] | None = None,
+        opensol_process_manager_config_json: Mapping[str, Any] | None = None,
+        daemon_dial_json: Mapping[str, Any] | None = None,
         idle_stop_ttl_seconds: int = 900,
         max_keep_awake_seconds: int = 3600,
-        transport_dial_mode: str = "none",
         profile_id: str | None = None,
     ) -> KapyMachineProfile:
-        """Create an OpenSOL machine profile template; raises ``ConflictError`` on duplicate."""
+        """Create an orthogonal OpenSOL machine profile template; raises ``ConflictError``."""
+        dial_dict = dict(daemon_dial_json) if daemon_dial_json is not None else {"mode": "none"}
+        dial_dict.setdefault("mode", "none")
         profile = KapyMachineProfile(
             id=profile_id or generate_prefixed_id(MACHINE_PROFILE_ID_PREFIX),
             name=name,
             backend=backend,
-            config_json=dict(config_json or {}),
-            default_spec_json=dict(default_spec_json or {}),
+            ownership_mode=ownership_mode,
+            opensol_config_json=dict(opensol_config_json or {}),
+            default_sandbox_spec_json=dict(default_sandbox_spec_json or {}),
+            opensol_connection_config_json=(
+                dict(opensol_connection_config_json)
+                if opensol_connection_config_json is not None
+                else None
+            ),
+            opensol_process_manager_config_json=(
+                dict(opensol_process_manager_config_json)
+                if opensol_process_manager_config_json is not None
+                else None
+            ),
+            daemon_dial_json=dial_dict,
             idle_stop_ttl_seconds=idle_stop_ttl_seconds,
             max_keep_awake_seconds=max_keep_awake_seconds,
-            transport_dial_mode=transport_dial_mode,
             updated_at=utc_now(),
         )
         async with self._session_maker() as session:
@@ -293,16 +312,30 @@ class KapyRepository:
                 profile.name = updates["name"]
             if "backend" in updates:
                 profile.backend = updates["backend"]
-            if "config_json" in updates:
-                profile.config_json = dict(updates["config_json"])
-            if "default_spec_json" in updates:
-                profile.default_spec_json = dict(updates["default_spec_json"])
+            if "ownership_mode" in updates:
+                profile.ownership_mode = updates["ownership_mode"]
+            if "opensol_config_json" in updates:
+                profile.opensol_config_json = dict(updates["opensol_config_json"])
+            if "default_sandbox_spec_json" in updates:
+                profile.default_sandbox_spec_json = dict(updates["default_sandbox_spec_json"])
+            if "opensol_connection_config_json" in updates:
+                raw_conn = updates["opensol_connection_config_json"]
+                profile.opensol_connection_config_json = (
+                    dict(raw_conn) if raw_conn is not None else None
+                )
+            if "opensol_process_manager_config_json" in updates:
+                raw_pm = updates["opensol_process_manager_config_json"]
+                profile.opensol_process_manager_config_json = (
+                    dict(raw_pm) if raw_pm is not None else None
+                )
+            if "daemon_dial_json" in updates:
+                dial_dict = dict(updates["daemon_dial_json"])
+                dial_dict.setdefault("mode", "none")
+                profile.daemon_dial_json = dial_dict
             if "idle_stop_ttl_seconds" in updates:
                 profile.idle_stop_ttl_seconds = updates["idle_stop_ttl_seconds"]
             if "max_keep_awake_seconds" in updates:
                 profile.max_keep_awake_seconds = updates["max_keep_awake_seconds"]
-            if "transport_dial_mode" in updates:
-                profile.transport_dial_mode = updates["transport_dial_mode"]
             profile.updated_at = utc_now()
 
             try:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -119,6 +120,533 @@ def test_alembic_upgrade_downgrade_upgrade_cycle(
         assert recreated == EXPECTED_TABLES
     finally:
         sync_engine.dispose()
+
+
+def test_alembic_0002_in_place_data_migration_preserves_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 0001 -> 0002 -> 0001 preserves rows, strips legacy keys, and keeps agent FKs."""
+    db_file = tmp_path / "kapy_0002_data.sqlite3"
+    monkeypatch.setenv("KAPY_DATABASE_URL", f"sqlite+aiosqlite:///{db_file}")
+
+    cfg = Config(str(ALEMBIC_INI))
+    command.upgrade(cfg, "0001_initial_kapy_tables")
+
+    def _as_dict(raw: Any) -> dict[str, Any]:
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str):
+            return json.loads(raw)
+        raise AssertionError(f"Unexpected JSON value: {raw!r}")
+
+    sync_engine = create_engine(f"sqlite:///{db_file}")
+    try:
+        with sync_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO kapy_providers "
+                    "(id, name, kind, extra_headers_json, updated_at) VALUES "
+                    "('prov_1', 'openai', 'openai', '{}', '2026-12-16T00:00:00+00:00')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO kapy_machine_profiles "
+                    "(id, name, backend, config_json, default_spec_json, "
+                    "idle_stop_ttl_seconds, max_keep_awake_seconds, "
+                    "transport_dial_mode, updated_at) VALUES "
+                    "(:id, :name, :backend, :cfg, :spec, :ttl, :ka, :dial, :ts)"
+                ),
+                [
+                    {
+                        "id": "mp_none",
+                        "name": "local-none",
+                        "backend": "local",
+                        "cfg": json.dumps(
+                            {
+                                "root": "/data/none",
+                                "oar_landlock": True,
+                                "snapshot_ref": "legacy",
+                            }
+                        ),
+                        "spec": json.dumps({"snapshot_ref": "snap_drop", "env": {"A": "1"}}),
+                        "ttl": 300,
+                        "ka": 900,
+                        "dial": "none",
+                        "ts": "2026-12-16T00:00:00+00:00",
+                    },
+                    {
+                        "id": "mp_uds",
+                        "name": "local-uds",
+                        "backend": "local",
+                        "cfg": json.dumps(
+                            {
+                                "root": "/data/uds",
+                                "oar_landlock": False,
+                                "daemon_binary": "kapy",
+                                "control_token": "tok_uds",
+                            }
+                        ),
+                        "spec": "{}",
+                        "ttl": 300,
+                        "ka": 900,
+                        "dial": "local_uds",
+                        "ts": "2026-12-16T00:00:00+00:00",
+                    },
+                    {
+                        "id": "mp_docker",
+                        "name": "docker-old",
+                        "backend": "docker",
+                        "cfg": json.dumps(
+                            {
+                                "image": "ubuntu:24.04",
+                                "control_host": "127.0.0.1",
+                                "control_tls": True,
+                                "forward_local_port": 8781,
+                                "forward_bind_host": "127.0.0.1",
+                                "sandboxd_config": {"endpoint": "http://sd:9000"},
+                            }
+                        ),
+                        "spec": json.dumps({"image": "py:3.12", "snapshot_ref": "old_snap"}),
+                        "ttl": 600,
+                        "ka": 1800,
+                        "dial": "docker_net",
+                        "ts": "2026-12-16T00:00:00+00:00",
+                    },
+                    {
+                        "id": "mp_e2b",
+                        "name": "e2b-old",
+                        "backend": "e2b",
+                        "cfg": json.dumps(
+                            {
+                                "region": "us",
+                                "e2b_access_token": "legacy_tok",
+                                "exposed_endpoint": "https://e2b.example/{port}",
+                            }
+                        ),
+                        "spec": json.dumps({"template": "py"}),
+                        "ttl": 600,
+                        "ka": 1800,
+                        "dial": "e2b_port",
+                        "ts": "2026-12-16T00:00:00+00:00",
+                    },
+                    {
+                        "id": "mp_osh",
+                        "name": "openshell-old",
+                        "backend": "openshell",
+                        "cfg": json.dumps({"endpoint": "http://osh:8080"}),
+                        "spec": "{}",
+                        "ttl": 600,
+                        "ka": 1800,
+                        "dial": "openshell_expose",
+                        "ts": "2026-12-16T00:00:00+00:00",
+                    },
+                    {
+                        "id": "mp_k8s",
+                        "name": "k8s-old",
+                        "backend": "agent-sandbox",
+                        "cfg": json.dumps({"namespace": "sandboxes", "files_mode": "ro"}),
+                        "spec": "{}",
+                        "ttl": 600,
+                        "ka": 1800,
+                        "dial": "k8s_service",
+                        "ts": "2026-12-16T00:00:00+00:00",
+                    },
+                    {
+                        "id": "mp_ssh",
+                        "name": "ssh-old",
+                        "backend": "ssh",
+                        "cfg": json.dumps(
+                            {
+                                "destination": "u@h",
+                                "oar_landlock": True,
+                                "forward_local_port": 9090,
+                            }
+                        ),
+                        "spec": "{}",
+                        "ttl": 900,
+                        "ka": 3600,
+                        "dial": "ssh_forward",
+                        "ts": "2026-12-16T00:00:00+00:00",
+                    },
+                ],
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO kapy_agents "
+                    "(id, name, provider_id, model, harness, machine_profile_id, "
+                    "system_prompt, tool_policies_json, mcp_servers_json, "
+                    "active_snapshot_hash, status, updated_at) VALUES "
+                    "('agt_1', 'coder', 'prov_1', 'gpt-5', 'pydantic_ai', 'mp_docker', "
+                    "'hi', '{}', '[]', 'sha256:test', 'active', '2026-12-16T00:00:00+00:00')"
+                )
+            )
+    finally:
+        sync_engine.dispose()
+
+    command.upgrade(cfg, "head")
+
+    # Verify PRAGMA foreign_key_check is clean on SQLite with foreign_keys=ON & test ORM/API reads!
+    sync_engine = create_engine(f"sqlite:///{db_file}")
+    try:
+        with sync_engine.connect() as conn:
+            conn.execute(text("PRAGMA foreign_keys = ON"))
+            assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+            rows = {
+                r[0]: (
+                    r[1],
+                    _as_dict(r[2]),
+                    _as_dict(r[3]),
+                    _as_dict(r[4]) if r[4] is not None else None,
+                    _as_dict(r[5]),
+                )
+                for r in conn.execute(
+                    text(
+                        "SELECT id, ownership_mode, opensol_config_json, "
+                        "default_sandbox_spec_json, opensol_connection_config_json, "
+                        "daemon_dial_json FROM kapy_machine_profiles"
+                    )
+                ).all()
+            }
+            agent_mp = conn.execute(
+                text("SELECT machine_profile_id FROM kapy_agents WHERE id = 'agt_1'")
+            ).scalar_one()
+
+        assert agent_mp == "mp_docker"
+        assert rows["mp_none"] == (
+            "managed",
+            {"root": "/data/none"},
+            {"env": {"A": "1"}},
+            None,
+            {"mode": "none"},
+        )
+        assert rows["mp_uds"] == (
+            "managed",
+            {"root": "/data/uds"},
+            {},
+            None,
+            {"mode": "local_uds", "daemon_binary": "kapy", "control_token": "tok_uds"},
+        )
+        assert rows["mp_docker"] == (
+            "managed",
+            {"image": "ubuntu:24.04"},
+            {"image": "py:3.12"},
+            {"backend": "sandboxd", "config": {"endpoint": "http://sd:9000"}},
+            {
+                "mode": "opensol_expose",
+                "endpoint_template": "https://127.0.0.1:{port}",
+                "port": 8781,
+            },
+        )
+        assert rows["mp_e2b"] == (
+            "managed",
+            {"region": "us"},
+            {"template": "py"},
+            None,
+            {"mode": "opensol_expose", "endpoint_template": "https://e2b.example/{port}"},
+        )
+        assert rows["mp_osh"] == (
+            "managed",
+            {"endpoint": "http://osh:8080"},
+            {},
+            None,
+            {"mode": "opensol_expose"},
+        )
+        assert rows["mp_k8s"] == (
+            "managed",
+            {"namespace": "sandboxes"},
+            {},
+            None,
+            {"mode": "direct_http", "files_mode": "ro"},
+        )
+        assert rows["mp_ssh"] == (
+            "attached",
+            {"destination": "u@h"},
+            {},
+            None,
+            {"mode": "ssh_forward", "port": 9090},
+        )
+    finally:
+        sync_engine.dispose()
+
+    # Post-0002 ORM repository & FastAPI HTTP reads succeed against the migrated database!
+    from fastapi.testclient import TestClient
+
+    from kapy.app import create_app
+    from kapy.config import KapySettings
+
+    migrated_app = create_app(
+        KapySettings(
+            database_url=f"sqlite+aiosqlite:///{db_file}",
+            auto_create_tables=False,
+        )
+    )
+    with TestClient(migrated_app) as api_client:
+        mp_list = api_client.get("/api/machine-profiles")
+        assert mp_list.status_code == 200
+        by_id = {p["id"]: p for p in mp_list.json()}
+        assert by_id["mp_docker"]["opensol_connection_config_json"] == {
+            "backend": "sandboxd",
+            "config": {"endpoint": "http://sd:9000"},
+        }
+        assert by_id["mp_ssh"]["ownership_mode"] == "attached"
+        ag_list = api_client.get("/api/agents")
+        assert ag_list.status_code == 200
+        assert ag_list.json()[0]["machine_profile_id"] == "mp_docker"
+
+    # Backend-aware downgrade 0002 -> 0001 preserves rows, dial modes, and kapy_agents FK.
+    command.downgrade(cfg, "0001_initial_kapy_tables")
+
+    sync_engine = create_engine(f"sqlite:///{db_file}")
+    try:
+        with sync_engine.connect() as conn:
+            conn.execute(text("PRAGMA foreign_keys = ON"))
+            assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+            downgraded = {
+                r[0]: (r[1], _as_dict(r[2]), _as_dict(r[3]))
+                for r in conn.execute(
+                    text(
+                        "SELECT id, transport_dial_mode, config_json, default_spec_json "
+                        "FROM kapy_machine_profiles"
+                    )
+                ).all()
+            }
+            agent_mp_after = conn.execute(
+                text("SELECT machine_profile_id FROM kapy_agents WHERE id = 'agt_1'")
+            ).scalar_one()
+
+        assert agent_mp_after == "mp_docker"
+        assert downgraded["mp_none"][0] == "none"
+        assert downgraded["mp_uds"][0] == "local_uds"
+        assert downgraded["mp_docker"] == (
+            "docker_net",
+            {"image": "ubuntu:24.04"},
+            {"image": "py:3.12"},
+        )
+        assert downgraded["mp_e2b"][0] == "e2b_port"
+        assert downgraded["mp_osh"][0] == "openshell_expose"
+        assert downgraded["mp_k8s"][0] == "k8s_service"
+        assert downgraded["mp_ssh"][0] == "ssh_forward"
+    finally:
+        sync_engine.dispose()
+
+
+def test_alembic_0002_sqlite_fk_enforced_and_malformed_json_resilience(tmp_path: Path) -> None:
+    """P0-3: Real Alembic upgrade/downgrade with PRAGMA foreign_keys=ON preserves FKs & version."""
+    from fastapi.testclient import TestClient
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    from kapy.app import create_app
+
+    from .conftest import make_settings
+
+    db_file = tmp_path / "fk_on.sqlite3"
+    db_url = f"sqlite:///{db_file}"
+    cfg = Config(str(ALEMBIC_INI))
+    cfg.set_main_option("sqlalchemy.url", db_url)
+
+    def _enable_fk(dbapi_conn: Any, _rec: Any) -> None:
+        if dbapi_conn.__class__.__module__.startswith("sqlite3"):
+            dbapi_conn.execute("PRAGMA foreign_keys = ON")
+
+    event.listen(Engine, "connect", _enable_fk)
+    try:
+        command.upgrade(cfg, "0001_initial_kapy_tables")
+
+        seed_engine = create_engine(db_url)
+        try:
+            with seed_engine.begin() as conn:
+                assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+                conn.execute(
+                    text(
+                        "INSERT INTO kapy_providers "
+                        "(id, name, kind, api_key_ref, extra_headers_json, updated_at) VALUES "
+                        "('p1', 'openai', 'openai', 'env://KAPY_TEST_OPENAI_KEY', '{}', "
+                        "'2026-12-16T00:00:00+00:00')"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO kapy_machine_profiles "
+                        "(id, name, backend, config_json, default_spec_json, "
+                        "idle_stop_ttl_seconds, max_keep_awake_seconds, "
+                        "transport_dial_mode, updated_at) "
+                        "VALUES ('mp_badjson', 'bad', 'docker', '{not-json', '[]', "
+                        "600, 1800, 'docker_net', '2026-12-16T00:00:00+00:00')"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO kapy_agents "
+                        "(id, name, provider_id, model, harness, machine_profile_id, "
+                        "system_prompt, tool_policies_json, mcp_servers_json, "
+                        "active_snapshot_hash, status, updated_at) VALUES "
+                        "('agt_fk', 'coder', 'p1', 'gpt-5', 'pydantic_ai', 'mp_badjson', "
+                        "'hi', '{}', '[]', 'sha256:fk', 'active', '2026-12-16T00:00:00+00:00')"
+                    )
+                )
+        finally:
+            seed_engine.dispose()
+
+        # Offline --sql mode fails cleanly because 0002 migrates live JSON rows in-place.
+        with pytest.raises(RuntimeError, match="online execution"):
+            command.upgrade(cfg, "0001_initial_kapy_tables:head", sql=True)
+
+        # Capture PRAGMA foreign_keys directly on env.py's OWN DBAPI connection right before
+        # SQLAlchemy closes it (proving restoration WITHOUT relying on a new-connection listener)
+        # AND observe PRAGMA foreign_keys == 0 during DROP TABLE inside the migration!
+        fk_during_drop: list[int] = []
+        fk_before_close: list[int] = []
+        fail_once = {"armed": True}
+
+        def _inject_mid_batch_error(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            _parameters: Any,
+            _context: Any,
+            _executemany: Any,
+        ) -> None:
+            upper = statement.lstrip().upper()
+            if upper.startswith("DROP TABLE"):
+                raw = _conn.connection.dbapi_connection
+                if raw is not None:
+                    fk_during_drop.append(int(raw.execute("PRAGMA foreign_keys").fetchone()[0]))
+            # Fail right AFTER CREATE TABLE _alembic_tmp_... + INSERT + DROP TABLE
+            # kapy_machine_profiles have executed: without transactional DDL this would
+            # permanently destroy kapy_machine_profiles and leak _alembic_tmp_...!
+            if fail_once["armed"] and "RENAME TO" in upper and "_ALEMBIC_TMP_" in upper:
+                fail_once["armed"] = False
+                raise RuntimeError("injected_after_alembic_tmp_and_drop_table")
+
+        def _record_fk_on_close(dbapi_conn: Any, _rec: Any) -> None:
+            if dbapi_conn.__class__.__module__.startswith("sqlite3"):
+                fk_before_close.append(int(dbapi_conn.execute("PRAGMA foreign_keys").fetchone()[0]))
+
+        event.listen(Engine, "before_cursor_execute", _inject_mid_batch_error)
+        event.listen(Engine, "close", _record_fk_on_close)
+        try:
+            # 1. Mid-migration failure after _alembic_tmp_kapy_machine_profiles + DROP TABLE:
+            #    transactional DDL MUST roll back atomically (restoring kapy_machine_profiles,
+            #    leaving zero _alembic_tmp table) AND restore PRAGMA foreign_keys = 1 on env.py's
+            #    own DBAPI connection!
+            fk_before_close.clear()
+            with pytest.raises(RuntimeError, match="injected_after_alembic_tmp_and_drop_table"):
+                command.upgrade(cfg, "head")
+            assert fk_during_drop and all(v == 0 for v in fk_during_drop)
+            assert fk_before_close and fk_before_close[-1] == 1
+
+            rollback_engine = create_engine(db_url)
+            try:
+                with rollback_engine.connect() as conn:
+                    tables = {
+                        r[0]
+                        for r in conn.execute(
+                            text("SELECT name FROM sqlite_master WHERE type = 'table'")
+                        ).fetchall()
+                    }
+                    assert "kapy_machine_profiles" in tables
+                    assert "_alembic_tmp_kapy_machine_profiles" not in tables
+                    ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                    assert ver == "0001_initial_kapy_tables"
+                    fk_val = conn.execute(
+                        text("SELECT machine_profile_id FROM kapy_agents WHERE id = 'agt_fk'")
+                    ).scalar_one()
+                    assert fk_val == "mp_badjson"
+            finally:
+                rollback_engine.dispose()
+
+            # 2. Clean retry after rollback succeeds completely via env.py with PRAGMA FK restored!
+            fk_during_drop.clear()
+            fk_before_close.clear()
+            command.upgrade(cfg, "head")
+            assert fk_during_drop and all(v == 0 for v in fk_during_drop)
+            assert fk_before_close and fk_before_close[-1] == 1
+        finally:
+            event.remove(Engine, "before_cursor_execute", _inject_mid_batch_error)
+            event.remove(Engine, "close", _record_fk_on_close)
+
+        # Verify on a brand-new connection that alembic_version AND kapy_agents FK survived!
+        check_engine = create_engine(db_url)
+        try:
+            with check_engine.connect() as conn:
+                assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+                assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+                ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                assert ver == "0002_orthogonal_machine_profiles"
+                fk_val = conn.execute(
+                    text("SELECT machine_profile_id FROM kapy_agents WHERE id = 'agt_fk'")
+                ).scalar_one()
+                assert fk_val == "mp_badjson"
+                row = conn.execute(
+                    text(
+                        "SELECT opensol_config_json, default_sandbox_spec_json, daemon_dial_json "
+                        "FROM kapy_machine_profiles WHERE id = 'mp_badjson'"
+                    )
+                ).one()
+
+                def _parse_json(raw: Any) -> dict[str, Any]:
+                    return raw if isinstance(raw, dict) else json.loads(raw)
+
+                assert _parse_json(row[0]) == {}
+                assert _parse_json(row[1]) == {}
+                assert _parse_json(row[2]) == {"mode": "opensol_expose"}
+        finally:
+            check_engine.dispose()
+
+        # Verify migrated 0001 -> 0002 profile projects via /internal/kaly/wake-admission!
+        import os
+
+        prev_key = os.environ.get("KAPY_TEST_OPENAI_KEY")
+        os.environ["KAPY_TEST_OPENAI_KEY"] = "sk-migrated-test"
+        try:
+            settings = make_settings(f"sqlite+aiosqlite:///{db_file}", internal_token="tok-mig-adm")
+            app = create_app(settings)
+            with TestClient(app) as client:
+                r_adm = client.post(
+                    "/internal/kaly/wake-admission",
+                    json={
+                        "resource_group_id": "rg_mig",
+                        "thread_id": "th_mig",
+                        "profile_id": "agt_fk",
+                    },
+                    headers={"X-Kapy-Internal-Token": "tok-mig-adm"},
+                )
+                assert r_adm.status_code == 200, r_adm.text
+                adm_body = r_adm.json()
+                assert adm_body["config_hash"] == "sha256:fk"
+                mp_proj = adm_body["runtime_config"]["machine_profile"]
+                assert mp_proj["profile_id"] == "mp_badjson"
+                assert mp_proj["backend"] == "docker"
+                assert mp_proj["ownership_mode"] == "managed"
+                assert mp_proj["opensol_config"] == {}
+                assert mp_proj["default_sandbox_spec"] == {}
+                assert mp_proj["daemon_dial"]["mode"] == "opensol_expose"
+        finally:
+            if prev_key is None:
+                os.environ.pop("KAPY_TEST_OPENAI_KEY", None)
+            else:
+                os.environ["KAPY_TEST_OPENAI_KEY"] = prev_key
+
+        # Run REAL alembic.command.downgrade back to 0001 with PRAGMA foreign_keys=ON!
+        command.downgrade(cfg, "0001_initial_kapy_tables")
+
+        down_engine = create_engine(db_url)
+        try:
+            with down_engine.connect() as conn:
+                assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+                assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+                ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                assert ver == "0001_initial_kapy_tables"
+                fk_val = conn.execute(
+                    text("SELECT machine_profile_id FROM kapy_agents WHERE id = 'agt_fk'")
+                ).scalar_one()
+                assert fk_val == "mp_badjson"
+        finally:
+            down_engine.dispose()
+    finally:
+        event.remove(Engine, "connect", _enable_fk)
 
 
 def test_alembic_programmatic_sqlalchemy_url_overrides_env_var(

@@ -16,9 +16,9 @@ Implements Design 01 §2.3, §4.1, Design 07 §2.3, and Proposal §4.3:
      Tombstone unpurged if any physical destroy or artifact purge fails).
   3. ``run_idle_stopper_once``: Generalized Worker Idle Stopper for registered
      backends with ``sleep_behavior == "ephemeral"`` and
-     ``native_idle_ttl is False``, preserving logical ``status="active"`` and
-     tracking ``(machine_id -> stopped_last_used_at)`` in memory to avoid
-     redundant stop calls.
+     ``supports_native_set_timeout is False``, preserving logical
+     ``status="active"``, paginating past watermarked rows, and respecting
+     per-profile ``idle_stop_ttl_seconds``.
   4. ``update_queue_depth_metric_once``: updates
      ``kaly_pending_work_queue_depth`` from PostgreSQL.
 """
@@ -350,6 +350,20 @@ class LeaderMaintenanceRunner:
 
             all_destroyed = True
             for machine in remaining_machines:
+                if machine.ownership_mode == "attached":
+                    # Never physically destroy attached external hosts; only detach local handles.
+                    try:
+                        backend = self._registry.get(machine.backend_type)
+                        detach_fn = getattr(backend, "detach", None)
+                        if callable(detach_fn):
+                            await detach_fn(machine_handle_from_row(machine))
+                    except Exception:
+                        logger.debug(
+                            "Best-effort detach of attached machine %s failed during purge",
+                            machine.machine_id,
+                            exc_info=True,
+                        )
+                    continue
                 if await self._destroy_physical_machine(machine, ts=ts):
                     if machine.machine_id not in destroyed_ids:
                         destroyed_ids.append(machine.machine_id)
@@ -396,71 +410,139 @@ class LeaderMaintenanceRunner:
             deferred_tombstones=tuple(deferred_tombstones),
         )
 
+    def _resolve_idle_ttl_for_machine(
+        self,
+        machine: Machine,
+        *,
+        profile_id: str | None,
+    ) -> int:
+        """Resolve per-profile ``idle_stop_ttl_seconds`` via public runtime helper."""
+        runtime = self._registry.opensol_runtime
+        if runtime is not None:
+            return runtime.resolve_idle_stop_ttl(
+                machine.machine_id,
+                machine.backend_type,
+                profile_id=profile_id,
+                default_ttl=self._idle_stop_ttl_seconds,
+            )
+        return self._idle_stop_ttl_seconds
+
+    def _compute_min_eligible_ttl(self, eligible_types: list[str]) -> int:
+        runtime = self._registry.opensol_runtime
+        if runtime is not None:
+            return runtime.min_idle_stop_ttl(
+                eligible_types,
+                default_ttl=self._idle_stop_ttl_seconds,
+            )
+        return max(1, self._idle_stop_ttl_seconds)
+
     async def run_idle_stopper_once(
         self, *, limit: int = 50, now: datetime | None = None
     ) -> list[str]:
-        """Stop idle ephemeral Machines without native idle TTL while keeping logical ``active``."""
-        caps_by_type = self._registry.list_capabilities()
+        """Stop all idle ``managed`` ephemeral Machines while preserving logical ``active``."""
+        caps_by_type = self._registry.list_capabilities(ownership_mode="managed")
         eligible_types = [
             btype
             for btype, caps in caps_by_type.items()
-            if caps.sleep_behavior == "ephemeral" and not caps.native_idle_ttl
+            if caps.sleep_behavior == "ephemeral" and not caps.supports_native_set_timeout
         ]
         if not eligible_types:
             return []
 
         ts = now if now is not None else datetime.now(UTC)
-        idle_before = ts - timedelta(seconds=self._idle_stop_ttl_seconds)
-
-        async with self._database.session() as session:
-            candidates = await repositories.list_idle_machines_for_stop(
-                session,
-                backend_types=eligible_types,
-                idle_before=idle_before,
-                limit=limit,
-                now=ts,
-            )
+        min_ttl = self._compute_min_eligible_ttl(eligible_types)
+        broad_cutoff = ts - timedelta(seconds=min_ttl)
+        runtime = self._registry.opensol_runtime
 
         stopped_ids: list[str] = []
-        for machine in candidates:
-            if self._stopped_watermarks.get(machine.machine_id) == machine.last_used_at:
-                continue
-            backend = self._registry.get(machine.backend_type)
-            stop_fn = getattr(backend, "stop_idle", None)
-            if not callable(stop_fn):
-                continue
-            handle = machine_handle_from_row(machine)
-            try:
-                stopped = await stop_fn(handle)
-            except MachineLostError:
-                logger.warning(
-                    "Idle stopper detected MachineLostError on %s (%s)",
-                    machine.machine_id,
-                    machine.backend_type,
-                )
-                if self._metrics is not None:
-                    self._metrics.inc_machine_lost(
-                        backend_type=machine.backend_type,
-                        machine_owner_rg_id=machine.resource_group_id,
-                    )
-                continue
-            except Exception:
-                logger.warning(
-                    "Idle stopper transiently failed on %s (%s)",
-                    machine.machine_id,
-                    machine.backend_type,
-                    exc_info=True,
-                )
-                continue
+        processed_non_watermarked = 0
+        cursor_ts: datetime | None = None
+        cursor_mid: str | None = None
 
-            if stopped:
-                self._stopped_watermarks[machine.machine_id] = machine.last_used_at
-                stopped_ids.append(machine.machine_id)
-                if self._metrics is not None:
-                    self._metrics.inc_machine_idle_stop(
-                        backend_type=machine.backend_type,
-                        machine_owner_rg_id=machine.resource_group_id,
+        # Paginate across keyset (last_used_at, machine_id) so watermarked rows never starve #51+.
+        while processed_non_watermarked < limit:
+            async with self._database.session() as session:
+                batch = await repositories.list_idle_machines_for_stop(
+                    session,
+                    backend_types=eligible_types,
+                    idle_before=broad_cutoff,
+                    limit=limit,
+                    now=ts,
+                    after_last_used_at=cursor_ts,
+                    after_machine_id=cursor_mid,
+                )
+            if not batch:
+                break
+
+            for machine in batch:
+                cursor_ts = machine.last_used_at
+                cursor_mid = machine.machine_id
+
+                if self._stopped_watermarks.get(machine.machine_id) == machine.last_used_at:
+                    continue
+
+                handle = machine_handle_from_row(machine)
+                effective_ttl = self._resolve_idle_ttl_for_machine(
+                    machine, profile_id=handle.profile_id
+                )
+                if machine.last_used_at >= ts - timedelta(seconds=effective_ttl):
+                    continue
+
+                if runtime is not None and runtime.has_active_lease(machine.machine_id):
+                    continue
+
+                backend = self._registry.get(machine.backend_type)
+                stop_status_fn = getattr(backend, "stop_idle_status", None)
+                stop_fn = getattr(backend, "stop_idle", None)
+                if not callable(stop_status_fn) and not callable(stop_fn):
+                    continue
+
+                processed_non_watermarked += 1
+                try:
+                    if callable(stop_status_fn):
+                        status = await stop_status_fn(handle)
+                    else:
+                        assert callable(stop_fn)
+                        status = "stopped" if await stop_fn(handle) else "already_stopped"
+                except MachineLostError:
+                    # Watermark so subsequent sweeps do not loop inspect() / inflate metrics.
+                    self._stopped_watermarks[machine.machine_id] = machine.last_used_at
+                    logger.warning(
+                        "Idle stopper detected MachineLostError on %s (%s)",
+                        machine.machine_id,
+                        machine.backend_type,
                     )
+                    if self._metrics is not None:
+                        self._metrics.inc_machine_lost(
+                            backend_type=machine.backend_type,
+                            machine_owner_rg_id=machine.resource_group_id,
+                        )
+                    continue
+                except Exception:
+                    logger.warning(
+                        "Idle stopper transiently failed on %s (%s)",
+                        machine.machine_id,
+                        machine.backend_type,
+                        exc_info=True,
+                    )
+                    continue
+
+                # Watermark ONLY stopped / already_stopped machines; never watermark "pending"
+                # or "busy" sandboxes so they are re-evaluated once settled/idle.
+                if status in ("stopped", "already_stopped"):
+                    self._stopped_watermarks[machine.machine_id] = machine.last_used_at
+                if status == "stopped":
+                    stopped_ids.append(machine.machine_id)
+                    if self._metrics is not None:
+                        self._metrics.inc_machine_idle_stop(
+                            backend_type=machine.backend_type,
+                            machine_owner_rg_id=machine.resource_group_id,
+                        )
+                if processed_non_watermarked >= limit:
+                    break
+
+            if len(batch) < limit:
+                break
 
         return stopped_ids
 

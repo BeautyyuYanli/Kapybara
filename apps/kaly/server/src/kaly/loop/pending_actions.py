@@ -21,7 +21,7 @@ from __future__ import annotations
 import copy
 import hashlib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -41,7 +41,11 @@ from kaly.storage.ids import new_id
 from kaly.storage.models import Channel, PendingAction
 from kaly.storage.redis import channel_stream_key
 from kaly.transport.context import TunnelContext
-from kaly.transport.runtime_mcp import RuntimeToolExecutor
+from kaly.transport.runtime_mcp import (
+    RuntimeToolExecutor,
+    is_tool_error_result,
+    resolve_effective_tool_policy,
+)
 
 from .checkpoint import compact_json, record_tool_effect_finished, record_tool_effect_started
 
@@ -274,7 +278,7 @@ async def execute_approved_action(
         answered_by = action.answered_by
 
     # Re-validate against the turn's effective locked tool_policies (Design 02 §6).
-    policy = tunnel_ctx.tool_policies.get(tool_name, "deny")
+    policy = resolve_effective_tool_policy(tunnel_ctx.tool_policies, tool_name, effective_args)
     if policy == "deny":
         async with database.session() as session:
             await repositories.resolve_pending_action(
@@ -356,7 +360,22 @@ async def execute_approved_action(
                 "answered_by": answered_by,
             }
         else:
-            outcome = await tool_executor.call_tool(tunnel_ctx, tool_name, effective_args)
+            # Promote the human-approved tool (and machine_fork when create_machine forks)
+            # from "require_approval" to "allow" on a shallow copy; never promote "deny".
+            approved_policies = dict(tunnel_ctx.tool_policies)
+            if approved_policies.get(tool_name) == "require_approval":
+                approved_policies[tool_name] = "allow"
+            if (
+                tool_name == "create_machine"
+                and isinstance(effective_args.get("source"), Mapping)
+                and effective_args["source"].get("kind") == "machine"
+                and approved_policies.get("machine_fork") == "require_approval"
+            ):
+                approved_policies["machine_fork"] = "allow"
+            approved_ctx = replace(tunnel_ctx, tool_policies=approved_policies)
+            outcome = await tool_executor.call_tool(approved_ctx, tool_name, effective_args)
+            if is_tool_error_result(outcome):
+                succeeded = False
     except Exception as exc:
         succeeded = False
         outcome = {

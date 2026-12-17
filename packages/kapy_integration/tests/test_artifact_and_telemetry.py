@@ -403,3 +403,154 @@ def test_telemetry_sink_forwards_otel_endpoint_and_service_name(
         assert captured_kwargs["service_name"] == "kaly-kapy-worker"
     finally:
         sink.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_kapy_artifact_store_delegates_delete_blob(tmp_path: Path) -> None:
+    """P1-2: KapyArtifactStore local_fs & S3 end-to-end write/read/delete through SPI plumbing."""
+    from pydantic import SecretStr
+
+    from kaly.spi.plumbing import delete_artifact_blob, read_artifact_blob, write_artifact_blob
+    from kapy_integration.artifact_store import KapyArtifactStore
+
+    # 1. Local FS backend: artifact_data_dir targets tmp_path (zero .kaly-data pollution).
+    art_dir = tmp_path / "kapy_art"
+    local_settings = KapyIntegrationSettings(
+        artifact_backend="local_fs",
+        artifact_data_dir=str(art_dir),
+    )
+    store = KapyArtifactStore(local_settings)
+    assert store.root_dir == (art_dir / "artifacts").resolve()
+    uri = await write_artifact_blob(
+        store,
+        namespace="ns_del",
+        resource_group_id="rg_del",
+        filename="snap.tar.zst",
+        mime="application/zstd",
+        data=b"snapshot-bytes",
+        http_client=None,  # type: ignore[arg-type]
+    )
+    got_bytes, got_meta = await read_artifact_blob(
+        store,
+        namespace="ns_del",
+        artifact_uri=uri,
+        http_client=None,  # type: ignore[arg-type]
+    )
+    assert got_bytes == b"snapshot-bytes"
+    assert got_meta.get("mime") == "application/zstd"
+    assert (
+        await delete_artifact_blob(
+            store,
+            namespace="ns_del",
+            artifact_uri=uri,
+            resource_group_id="rg_del",
+        )
+        is True
+    )
+    assert (
+        await delete_artifact_blob(
+            store,
+            namespace="ns_del",
+            artifact_uri=uri,
+            resource_group_id="rg_del",
+        )
+        is False
+    )
+
+    # 2. Real KapyArtifactStore(artifact_backend="s3") through MockTransport (no private attrs!):
+    #    write_artifact_blob & read_artifact_blob skip local fast path cleanly, and delete works.
+    objects: dict[str, tuple[bytes, str]] = {}
+
+    def _s3_handler(request: httpx.Request) -> httpx.Response:
+        bucket_prefix = "/kapy-s3-bucket/"
+        raw_path = request.url.path
+        if request.method == "PUT" and raw_path.startswith(bucket_prefix):
+            key = raw_path[len(bucket_prefix) :]
+            objects[key] = (
+                request.content,
+                request.headers.get("content-type", "application/octet-stream"),
+            )
+            return httpx.Response(200)
+        if request.method == "GET" and request.url.params.get("list-type") == "2":
+            pref = request.url.params.get("prefix", "")
+            matched = [k for k in sorted(objects) if k.startswith(pref)]
+            items = "".join(f"<Contents><Key>{k}</Key></Contents>" for k in matched)
+            xml = (
+                "<ListBucketResult>"
+                f"<IsTruncated>false</IsTruncated>{items}"
+                "</ListBucketResult>"
+            )
+            return httpx.Response(200, text=xml, headers={"Content-Type": "application/xml"})
+        if request.method == "GET" and raw_path.startswith(bucket_prefix):
+            key = raw_path[len(bucket_prefix) :]
+            if key not in objects:
+                return httpx.Response(404)
+            body, ctype = objects[key]
+            return httpx.Response(200, content=body, headers={"Content-Type": ctype})
+        if request.method == "DELETE" and raw_path.startswith(bucket_prefix):
+            key = raw_path[len(bucket_prefix) :]
+            objects.pop(key, None)
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_s3_handler)) as s3_client:
+        s3_settings = KapyIntegrationSettings(
+            artifact_backend="s3",
+            s3_bucket="kapy-s3-bucket",
+            s3_region="us-east-1",
+            s3_access_key_id=SecretStr("AKIAS3TEST"),
+            s3_secret_access_key=SecretStr("secret-s3-key"),
+            s3_endpoint_url="http://minio.test:9000",
+            s3_prefix="kapy/art",
+        )
+        s3_store = KapyArtifactStore(s3_settings, client=s3_client)
+        assert s3_store.local_fs_store is None
+
+        s3_uri = await write_artifact_blob(
+            s3_store,
+            namespace="ns_s3",
+            resource_group_id="rg_s3",
+            filename="snap.tar.zst",
+            mime="application/zstd",
+            data=b"s3-snapshot-payload",
+            http_client=s3_client,
+        )
+        s3_data, s3_meta = await read_artifact_blob(
+            s3_store,
+            namespace="ns_s3",
+            artifact_uri=s3_uri,
+            http_client=s3_client,
+        )
+        assert s3_data == b"s3-snapshot-payload"
+        assert s3_meta["mime"] == "application/zstd"
+
+        # Wrong RG cannot delete the object
+        assert (
+            await delete_artifact_blob(
+                s3_store,
+                namespace="ns_s3",
+                artifact_uri=s3_uri,
+                resource_group_id="rg_other",
+            )
+            is False
+        )
+        # Correct RG deletes object and evicts cache so repeat returns False
+        assert (
+            await delete_artifact_blob(
+                s3_store,
+                namespace="ns_s3",
+                artifact_uri=s3_uri,
+                resource_group_id="rg_s3",
+            )
+            is True
+        )
+        assert (
+            await delete_artifact_blob(
+                s3_store,
+                namespace="ns_s3",
+                artifact_uri=s3_uri,
+                resource_group_id="rg_s3",
+            )
+            is False
+        )
+        assert objects == {}

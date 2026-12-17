@@ -525,6 +525,334 @@ func TestPendingWaitTimeoutAndGraceExpiry(t *testing.T) {
 	}
 }
 
+func TestManagerResetClearsActiveTunnelsAndStaysOpen(t *testing.T) {
+	runtimeDir := t.TempDir()
+	mgr, err := tunnel.NewManager(tunnel.Config{RuntimeDir: runtimeDir})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	t1, err := mgr.Create(tunnel.CreateRequest{ThreadID: "thr_1"})
+	if err != nil {
+		t.Fatalf("Create t1: %v", err)
+	}
+	t2, err := mgr.Create(tunnel.CreateRequest{ThreadID: "thr_2"})
+	if err != nil {
+		t.Fatalf("Create t2: %v", err)
+	}
+	if mgr.ActiveCount() != 2 {
+		t.Fatalf("ActiveCount=%d want 2", mgr.ActiveCount())
+	}
+
+	cleared, err := mgr.Reset()
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if cleared != 2 || mgr.ActiveCount() != 0 {
+		t.Fatalf("cleared=%d ActiveCount=%d want 2, 0", cleared, mgr.ActiveCount())
+	}
+	for _, p := range []string{t1.TokenFilePath(), t2.TokenFilePath()} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected token file %s removed on Reset, err=%v", p, err)
+		}
+	}
+
+	// Manager remains usable immediately after Reset.
+	t3, err := mgr.Create(tunnel.CreateRequest{ThreadID: "thr_3"})
+	if err != nil {
+		t.Fatalf("Create after Reset: %v", err)
+	}
+	if mgr.ActiveCount() != 1 || t3.ID() == "" {
+		t.Fatalf("expected fresh tunnel after Reset, count=%d id=%q", mgr.ActiveCount(), t3.ID())
+	}
+}
+
+func TestManagerResetTearsDownActiveWSRevokesHashSweepsStaleAndRacesCleanly(t *testing.T) {
+	runtimeDir := t.TempDir()
+	mgr, err := tunnel.NewManager(tunnel.Config{RuntimeDir: runtimeDir})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Seed a stale directory under <RuntimeDir>/tunnels/* as if left from a forked snapshot.
+	staleDir := filepath.Join(runtimeDir, "tunnels", "stale-fork-orphan")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatalf("mkdir staleDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(staleDir, "token"), []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write stale token: %v", err)
+	}
+
+	tun, err := mgr.Create(tunnel.CreateRequest{ThreadID: "thr_ws"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	tokenBytes, err := os.ReadFile(tun.TokenFilePath())
+	if err != nil {
+		t.Fatalf("read token file: %v", err)
+	}
+	tokenHash := sha256.Sum256(bytes.TrimSpace(tokenBytes))
+	if _, ok := mgr.LookupByTokenHash(tokenHash); !ok {
+		t.Fatal("expected tunnel token hash active before Reset")
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/tunnels/" + tun.ID() + "/stream"
+	_, wsDone := dialReverseH2Worker(t, wsURL, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	waitUntil(t, 3*time.Second, func() bool {
+		return tun.IsConnected()
+	})
+
+	cleared, err := mgr.Reset()
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if cleared != 1 {
+		t.Fatalf("cleared=%d want 1", cleared)
+	}
+	select {
+	case <-wsDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected active reverse-H2 WebSocket loop torn down on Reset")
+	}
+	if _, ok := mgr.LookupByID(tun.ID()); ok {
+		t.Fatal("expected tunnel ID removed after Reset")
+	}
+	if _, ok := mgr.LookupByTokenHash(tokenHash); ok {
+		t.Fatal("expected token hash revoked after Reset")
+	}
+	if _, err := os.Stat(staleDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale tunnel directory swept on Reset, err=%v", err)
+	}
+
+	// Concurrent Create + Reset stress keeping surviving tunnels (not deleting every tunnel
+	// immediately), then verifying registry <-> disk consistency deterministically after wg.Wait().
+	var (
+		wg          sync.WaitGroup
+		createdMu   sync.Mutex
+		createdTuns []*tunnel.Tunnel
+	)
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 5 {
+				created, cErr := mgr.Create(tunnel.CreateRequest{ThreadID: fmt.Sprintf("thr_c_%d_%d", idx, j)})
+				if cErr != nil {
+					t.Errorf("concurrent Create %d/%d: %v", idx, j, cErr)
+					continue
+				}
+				createdMu.Lock()
+				createdTuns = append(createdTuns, created)
+				createdMu.Unlock()
+			}
+		}(i)
+	}
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 4 {
+				if _, rErr := mgr.Reset(); rErr != nil {
+					t.Errorf("concurrent Reset: %v", rErr)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	surviving := 0
+	for _, ct := range createdTuns {
+		if _, ok := mgr.LookupByID(ct.ID()); ok {
+			surviving++
+			info, stErr := os.Stat(ct.TokenFilePath())
+			if stErr != nil {
+				t.Errorf("surviving tunnel %s missing token file %s: %v", ct.ID(), ct.TokenFilePath(), stErr)
+			} else if info.Mode().Perm() != 0o600 {
+				t.Errorf("surviving tunnel %s token file mode=%o want 0600", ct.ID(), info.Mode().Perm())
+			}
+		}
+	}
+	if surviving != mgr.ActiveCount() {
+		t.Fatalf("surviving count mismatch: tracked=%d ActiveCount=%d", surviving, mgr.ActiveCount())
+	}
+	entries, err := os.ReadDir(filepath.Join(runtimeDir, "tunnels"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadDir tunnels after concurrent Reset: %v", err)
+	}
+	if len(entries) != surviving {
+		t.Fatalf("on-disk tunnel dir count=%d does not match surviving=%d", len(entries), surviving)
+	}
+	if _, err := mgr.Reset(); err != nil {
+		t.Fatalf("final Reset: %v", err)
+	}
+	if mgr.ActiveCount() != 0 {
+		t.Fatalf("expected ActiveCount=0 after final Reset, got %d", mgr.ActiveCount())
+	}
+
+	// Surviving tunnel created after Reset retains its 0600 token file on disk, and
+	// LookupByTokenHash returns false once Reset revokes it.
+	postTun, err := mgr.Create(tunnel.CreateRequest{ThreadID: "thr_post_reset"})
+	if err != nil {
+		t.Fatalf("Create after Reset: %v", err)
+	}
+	rawTok, err := os.ReadFile(postTun.TokenFilePath())
+	if err != nil {
+		t.Fatalf("expected intact token file on disk after Create: %v", err)
+	}
+	postHash := sha256.Sum256([]byte(strings.TrimSpace(string(rawTok))))
+	if _, ok := mgr.LookupByTokenHash(postHash); !ok {
+		t.Fatal("expected LookupByTokenHash true for live post-Reset tunnel")
+	}
+	if _, err := mgr.Reset(); err != nil {
+		t.Fatalf("Reset postTun: %v", err)
+	}
+	if _, ok := mgr.LookupByTokenHash(postHash); ok {
+		t.Fatal("expected LookupByTokenHash false after Reset")
+	}
+	if _, err := os.Stat(postTun.TokenFilePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected token file deleted on Reset, err=%v", err)
+	}
+
+	// Dual concurrent Close() with an active WebSocket stream + concurrent Create():
+	// both Close() callers tear down cleanly and leave zero tunnel dirs on disk.
+	// (Deterministic m.wg.Wait() synchronization for BOTH Close() paths is verified in
+	// TestManager_DualCloseSynchronizesOnWgWait in manager_internal_test.go.)
+	closeMux := http.NewServeMux()
+	mgr.RegisterRoutes(closeMux)
+	streamExited := make(chan struct{})
+	var streamExitOnce sync.Once
+	closeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer streamExitOnce.Do(func() { close(streamExited) })
+		closeMux.ServeHTTP(w, r)
+	}))
+	defer closeSrv.Close()
+
+	activeTun, err := mgr.Create(tunnel.CreateRequest{ThreadID: "thr_active_ws_close"})
+	if err != nil {
+		t.Fatalf("Create activeTun: %v", err)
+	}
+	activeWSURL := "ws" + strings.TrimPrefix(closeSrv.URL, "http") + "/v1/tunnels/" + activeTun.ID() + "/stream"
+	closeWorker, _ := dialReverseH2Worker(t, activeWSURL, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer closeWorker()
+	waitUntil(t, 2*time.Second, func() bool { return activeTun.IsConnected() })
+
+	var closeWG sync.WaitGroup
+	closeWG.Add(3)
+	go func() {
+		defer closeWG.Done()
+		c, cErr := mgr.Create(tunnel.CreateRequest{ThreadID: "thr_close_race"})
+		if cErr != nil && !errors.Is(cErr, tunnel.ErrTunnelClosed) {
+			t.Errorf("unexpected Create error racing Close(): %v", cErr)
+		}
+		if c != nil {
+			_ = mgr.Delete(c.ID())
+		}
+	}()
+	for i := range 2 {
+		go func(idx int) {
+			defer closeWG.Done()
+			if err := mgr.Close(); err != nil {
+				t.Errorf("concurrent Close(%d): %v", idx, err)
+			}
+			if activeTun.IsConnected() {
+				t.Errorf("Close(%d) returned while active WS stream was still connected", idx)
+			}
+		}(i)
+	}
+	closeWG.Wait()
+	select {
+	case <-streamExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream HTTP handler did not exit after Close()")
+	}
+	entriesAfterClose, err := os.ReadDir(filepath.Join(runtimeDir, "tunnels"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadDir tunnels after Close(): %v", err)
+	}
+	if len(entriesAfterClose) != 0 {
+		t.Fatalf("expected zero tunnel dirs on disk after Close(), found %d", len(entriesAfterClose))
+	}
+
+	// Deterministic post-Close() Create returns ErrTunnelClosed without writing to disk!
+	if _, err := mgr.Create(tunnel.CreateRequest{ThreadID: "thr_post_close"}); !errors.Is(err, tunnel.ErrTunnelClosed) {
+		t.Fatalf("expected ErrTunnelClosed after Close(), got %v", err)
+	}
+	entriesPostClose, err := os.ReadDir(filepath.Join(runtimeDir, "tunnels"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadDir tunnels after post-Close Create: %v", err)
+	}
+	if len(entriesPostClose) != 0 {
+		t.Fatalf("post-Close Create wrote %d tunnel dirs on disk", len(entriesPostClose))
+	}
+
+	// Short GraceWindow -race test overlapping expireGrace with Reset() and Close().
+	graceDir := t.TempDir()
+	graceMgr, err := tunnel.NewManager(tunnel.Config{
+		RuntimeDir:         graceDir,
+		GraceWindow:        40 * time.Millisecond,
+		PendingWaitTimeout: 500 * time.Millisecond,
+		PingInterval:       20 * time.Millisecond,
+		PingTimeout:        40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewManager graceMgr: %v", err)
+	}
+	graceMux := http.NewServeMux()
+	graceMgr.RegisterRoutes(graceMux)
+	graceSrv := httptest.NewServer(graceMux)
+	defer graceSrv.Close()
+
+	for round := range 4 {
+		gt, err := graceMgr.Create(tunnel.CreateRequest{ThreadID: fmt.Sprintf("thr_grace_%d", round)})
+		if err != nil {
+			t.Fatalf("Create grace round %d: %v", round, err)
+		}
+		gURL := "ws" + strings.TrimPrefix(graceSrv.URL, "http") + "/v1/tunnels/" + gt.ID() + "/stream"
+		dropWorker, _ := dialReverseH2Worker(t, gURL, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		waitUntil(t, 2*time.Second, func() bool { return gt.IsConnected() })
+		// Disconnect worker to arm the 40ms expireGrace timer, then race Reset() around expiry!
+		dropWorker()
+		time.Sleep(time.Duration(25+round*10) * time.Millisecond)
+		if _, err := graceMgr.Reset(); err != nil {
+			t.Fatalf("Reset racing expireGrace round %d: %v", round, err)
+		}
+	}
+	// Final round: arm expireGrace and race directly against Close().
+	gtFinal, err := graceMgr.Create(tunnel.CreateRequest{ThreadID: "thr_grace_close"})
+	if err != nil {
+		t.Fatalf("Create grace final: %v", err)
+	}
+	gFinalURL := "ws" + strings.TrimPrefix(graceSrv.URL, "http") + "/v1/tunnels/" + gtFinal.ID() + "/stream"
+	dropFinal, _ := dialReverseH2Worker(t, gFinalURL, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	waitUntil(t, 2*time.Second, func() bool { return gtFinal.IsConnected() })
+	dropFinal()
+	time.Sleep(35 * time.Millisecond)
+	if err := graceMgr.Close(); err != nil {
+		t.Fatalf("Close racing expireGrace: %v", err)
+	}
+	entriesGrace, err := os.ReadDir(filepath.Join(graceDir, "tunnels"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadDir tunnels after grace Close(): %v", err)
+	}
+	if len(entriesGrace) != 0 {
+		t.Fatalf("expected zero tunnel dirs after grace Close(), found %d", len(entriesGrace))
+	}
+}
+
 func waitUntil(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

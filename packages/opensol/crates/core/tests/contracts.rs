@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use futures::{executor::block_on, stream};
 use opensol_core::{
-    Command, Error, ErrorKind, ExitStatus, OutputChannel, ProcessEvent, ProcessOutcome, wait_events,
+    BoundedOutput, Command, Connection, ConnectionCapabilities, Error, ErrorKind, ExecRequest,
+    ExecResult, ExitStatus, OutputChannel, ProcessEvent, ProcessOutcome, TransferCapabilities,
+    raw::ConnectionAccess, wait_events,
 };
 
 #[test]
@@ -115,5 +117,84 @@ fn wait_preserves_native_completion_without_exit_and_does_not_hide_stream_errors
             .unwrap_err()
             .kind,
         ErrorKind::Transport
+    );
+}
+
+#[test]
+fn bounded_output_and_transfer_path_boundaries() {
+    let mut exact = BoundedOutput::new(Some(5));
+    exact.push_stdout(b"abc");
+    exact.push_stderr(b"de");
+    let res_exact = exact.into_result(ExitStatus::code(0));
+    assert!(!res_exact.truncated);
+    assert_eq!(res_exact.stdout, b"abc");
+    assert_eq!(res_exact.stderr, b"de");
+
+    let mut over = BoundedOutput::new(Some(5));
+    over.push_stdout(b"abcd");
+    over.push_stderr(b"efg");
+    over.push_stdout(b"z");
+    let res_over = over.into_result(ExitStatus::code(0));
+    assert!(res_over.truncated);
+    assert_eq!(res_over.stdout, b"abcd");
+    assert_eq!(res_over.stderr, b"e");
+
+    let mut unbounded = BoundedOutput::new(None);
+    unbounded.push_stdout(b"hello world");
+    let res_unb = unbounded.into_result(ExitStatus::code(0));
+    assert!(!res_unb.truncated);
+    assert_eq!(res_unb.stdout, b"hello world");
+
+    struct DummyTransfer;
+
+    #[async_trait::async_trait]
+    impl ConnectionAccess for DummyTransfer {
+        fn backend(&self) -> &'static str {
+            "test"
+        }
+        fn capabilities(&self) -> ConnectionCapabilities {
+            ConnectionCapabilities {
+                stdin: None,
+                timeout: true,
+                separate_stderr: true,
+                cancellation: opensol_core::ExecCancellation::NoTargetTerminationGuarantee,
+                transfer: Some(TransferCapabilities {
+                    file: true,
+                    archive: true,
+                }),
+            }
+        }
+        async fn exec(&self, _request: ExecRequest) -> opensol_core::Result<ExecResult> {
+            Ok(ExecResult {
+                exit: ExitStatus::code(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                truncated: false,
+            })
+        }
+        async fn download_file(&self, _path: &str) -> opensol_core::Result<Vec<u8>> {
+            Ok(b"ok".to_vec())
+        }
+        async fn upload_file(&self, _path: &str, _data: Vec<u8>) -> opensol_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    let conn = Connection::new(DummyTransfer);
+    for bad in ["", "a\0b"] {
+        assert_eq!(
+            block_on(conn.download_file(bad)).unwrap_err().kind,
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            block_on(conn.upload_file(bad, b"x".to_vec()))
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidArgument
+        );
+    }
+    assert_eq!(
+        block_on(conn.download_file("/workspace/file.txt")).unwrap(),
+        b"ok"
     );
 }

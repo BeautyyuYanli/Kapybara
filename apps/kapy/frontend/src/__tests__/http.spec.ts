@@ -297,6 +297,22 @@ describe("KapyHttpClient", () => {
       if (url.includes("/files/list")) {
         return jsonResponse([{ name: "app.ts", path: "/workspace/app.ts", is_dir: false }]);
       }
+      if (url.includes("/machine-backends")) {
+        return jsonResponse({
+          backends: [
+            { backend: "local", capabilities: {} },
+            { backend: "daytona", capabilities: {} },
+          ],
+        });
+      }
+      if (url.includes("/machines/mc_1/fork")) {
+        return jsonResponse({
+          machine_id: "mc_fork_1",
+          parent_machine_id: "mc_1",
+          status: "active",
+          actual_fidelity: "filesystem_only",
+        });
+      }
       if (url.includes("/machines") && method === "GET") {
         return jsonResponse({ machines: [{ machine_id: "mc_1", status: "active" }] });
       }
@@ -337,6 +353,15 @@ describe("KapyHttpClient", () => {
     });
     await client.createTombstones({ scope_type: "resource_group", scope_id: "rg_1" });
     await client.keepAwakeMachine("mc_1", { duration_seconds: 600 });
+    expect((await client.listMachineBackends()).map((b) => b.backend)).toEqual([
+      "local",
+      "daytona",
+    ]);
+    const forked = await client.forkMachine("mc_1", {
+      fidelity: "filesystem_only",
+      target_resource_group_id: "rg_2",
+    });
+    expect(forked.machine_id).toBe("mc_fork_1");
 
     expect(requests).toEqual([
       {
@@ -397,6 +422,16 @@ describe("KapyHttpClient", () => {
         method: "POST",
         url: "/api/machines/mc_1/keep-awake",
         body: { duration_seconds: 600 },
+      },
+      {
+        method: "GET",
+        url: "/api/machine-backends",
+        body: undefined,
+      },
+      {
+        method: "POST",
+        url: "/api/machines/mc_1/fork",
+        body: { fidelity: "filesystem_only", target_resource_group_id: "rg_2" },
       },
     ]);
   });

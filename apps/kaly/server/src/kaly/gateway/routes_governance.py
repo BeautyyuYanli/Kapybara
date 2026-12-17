@@ -15,6 +15,7 @@ Unauthenticated endpoints:
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import re
 from typing import Any
@@ -28,13 +29,14 @@ from kaly.egress.router import serialize_channel_message
 from kaly.spi.plumbing import render_prometheus_metrics
 from kaly.spi.standalone import LocalFsArtifactStore
 from kaly.storage import repositories
-from kaly.storage.models import Channel, ResourceGroup, Thread
+from kaly.storage.models import Channel, Machine, ResourceGroup, Thread, ThreadMachine
 from kaly.storage.redis import thread_control_key
 
 from .auth import require_gateway_auth
 from .deps import (
     DbSessionDep,
     GatewayDepsDep,
+    best_effort_retire_machines,
     publish_cancel_nudges,
     publish_subscription_control,
     safe_publish_json,
@@ -157,11 +159,41 @@ async def create_revocations(
                 payload_json={"reason": body.reason},
             )
 
+    # Resolve affected machines in revoked RGs or mounted on revoked Threads.
+    affected_machine_ids: set[str] = set()
+    if rg_ids:
+        rg_machines = (
+            (
+                await session.execute(
+                    select(col(Machine.machine_id)).where(
+                        col(Machine.resource_group_id).in_(rg_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        affected_machine_ids.update(rg_machines)
+    if existing_tids:
+        mounted_machines = (
+            (
+                await session.execute(
+                    select(col(ThreadMachine.machine_id)).where(
+                        col(ThreadMachine.thread_id).in_(existing_tids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        affected_machine_ids.update(mounted_machines)
+
     await session.commit()
 
     sorted_rgs = sorted(rg_ids)
     sorted_channels = sorted(channel_ids)
     sorted_all_tids = sorted(thread_ids)
+    sorted_machine_ids = sorted(affected_machine_ids)
 
     for tid in existing_tids:
         await safe_publish_json(
@@ -177,6 +209,25 @@ async def create_revocations(
         channel_ids=sorted_channels,
         thread_ids=sorted_all_tids,
     )
+    revocation_payload: dict[str, Any] = {
+        "type": "revocation",
+        "resource_group_ids": sorted_rgs,
+        "machine_ids": sorted_machine_ids,
+        "channel_ids": sorted_channels,
+        "thread_ids": sorted_all_tids,
+        "reason": body.reason,
+    }
+    try:
+        await deps.redis.publish_machine_revocation(revocation_payload)
+    except Exception:
+        logger.warning("Failed to publish machine revocation notice", exc_info=True)
+    if deps.on_revocation is not None:
+        try:
+            cb_res = deps.on_revocation(revocation_payload)
+            if inspect.isawaitable(cb_res):
+                await cb_res
+        except Exception:
+            logger.warning("In-process on_revocation callback raised", exc_info=True)
 
     return {
         "revoked_resource_group_ids": sorted_rgs,
@@ -238,13 +289,27 @@ async def create_tombstones(
 
     retired_rg_ids: list[str] = []
     retired_machine_ids: list[str] = []
+    detached_machine_ids: list[str] = []
     cancelled_thread_ids: list[str] = []
 
     for rg_id in scope_rg_ids:
         retire_res = await repositories.retire_resource_group(session, rg_id)
         retired_rg_ids.append(rg_id)
         retired_machine_ids.extend(retire_res.retired_machine_ids)
+        detached_machine_ids.extend(retire_res.detached_machine_ids)
         cancelled_thread_ids.extend(retire_res.cancelled_thread_ids)
+
+    detached_machines: list[Machine] = []
+    if detached_machine_ids:
+        detached_machines = list(
+            (
+                await session.execute(
+                    select(Machine).where(col(Machine.machine_id).in_(detached_machine_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
 
     # Collect ALL Channels and Threads in scope (including previously archived
     # read-only ones) so active WS observers receive `revoked` promptly.
@@ -305,6 +370,31 @@ async def create_tombstones(
         channel_ids=all_channel_ids,
         thread_ids=all_thread_ids,
     )
+    if detached_machines:
+        await best_effort_retire_machines(deps.machine_dispatcher, detached_machines)
+    tombstone_machine_ids = sorted(set(retired_machine_ids) | set(detached_machine_ids))
+    tombstone_payload: dict[str, Any] = {
+        "type": "tombstone",
+        "scope_type": body.scope_type,
+        "scope_id": body.scope_id,
+        "resource_group_ids": notify_rg_ids,
+        "machine_ids": tombstone_machine_ids,
+        "preserve_gc_profiles": True,
+        "reason": revoke_reason,
+    }
+    if body.scope_type == "namespace":
+        tombstone_payload["namespace"] = body.scope_id
+    try:
+        await deps.redis.publish_machine_revocation(tombstone_payload)
+    except Exception:
+        logger.warning("Failed to publish machine revocation notice on tombstone", exc_info=True)
+    if deps.on_revocation is not None:
+        try:
+            cb_res = deps.on_revocation(tombstone_payload)
+            if inspect.isawaitable(cb_res):
+                await cb_res
+        except Exception:
+            logger.warning("In-process on_revocation callback raised on tombstone", exc_info=True)
 
     return {
         "scope_type": tombstone.scope_type,
@@ -314,6 +404,7 @@ async def create_tombstones(
         "purged_at": tombstone.purged_at.isoformat() if tombstone.purged_at is not None else None,
         "retired_resource_group_ids": retired_rg_ids,
         "retired_machine_ids": retired_machine_ids,
+        "detached_machine_ids": detached_machine_ids,
         "cancelled_thread_ids": cancelled_thread_ids,
         "artifacts_purged": artifacts_purged,
     }

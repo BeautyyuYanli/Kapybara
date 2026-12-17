@@ -38,10 +38,8 @@ import anyio
 import httpx
 import zstandard
 
-from kaly.spi.plumbing import ManagedAsyncClient
+from kaly.spi.plumbing import ManagedAsyncClient, read_artifact_blob, write_artifact_blob
 from kaly.spi.protocols import ArtifactStore
-from kaly.spi.standalone import LocalFsArtifactStore
-from kaly.storage.ids import new_artifact_uri
 
 from .backend import SnapshotError, SnapshotMetadata
 
@@ -241,7 +239,7 @@ class _VirtualFsValidator:
     symlinks and duplicate/overwriting entries can never bypass containment.
     """
 
-    def __init__(self, dest_root: Path) -> None:
+    def __init__(self, dest_root: Path | None) -> None:
         self._dest_root = dest_root
         self._entries: dict[str, _VfsKind] = {}
         self._symlinks: dict[str, str] = {}
@@ -251,6 +249,8 @@ class _VirtualFsValidator:
         kind = self._entries.get(canonical_rel)
         if kind is not None:
             return kind, self._symlinks.get(canonical_rel)
+        if self._dest_root is None:
+            return None, None
         disk_path = self._dest_root / canonical_rel
         try:
             st = os.lstat(disk_path)
@@ -443,21 +443,23 @@ class _VirtualFsValidator:
             hardlink_target=canonical_target,
         )
 
-    def validate_final_symlinks(self) -> None:
+    def validate_final_symlinks(self) -> dict[str, str]:
         """Re-resolve every recorded archive symlink against the completed virtual state.
 
         Catches forward-referenced symlink escapes and loops (where a symlink target
         references a sibling or ancestor symlink defined later in the archive) before
-        writing anything to disk.
+        writing anything to disk. Returns a mapping of ``canonical_rel -> canonical_target``.
         """
+        resolved_targets: dict[str, str] = {}
         for canonical_rel, linkname in self._symlinks.items():
             canonical_parent, _ = posixpath.split(canonical_rel)
             parent_parts = canonical_parent.split("/") if canonical_parent else []
-            self._resolve_from(
+            resolved_targets[canonical_rel] = self._resolve_from(
                 parent_parts,
                 linkname.split("/"),
                 context_label=f"symlink '{canonical_rel}' -> '{linkname}'",
             )
+        return resolved_targets
 
 
 def _validate_all_members(
@@ -645,43 +647,18 @@ class PortableSnapshotBackend:
         filename = f"snapshot-{machine_id or 'machine'}.tar.zst"
         mime = "application/zstd"
 
-        if isinstance(self._artifact_store, LocalFsArtifactStore):
-            artifact_uri = new_artifact_uri()
-            artifact_id = artifact_uri.removeprefix("artifact://")
-            try:
-                await anyio.to_thread.run_sync(
-                    functools.partial(
-                        self._artifact_store.write_blob,
-                        namespace=namespace,
-                        resource_group_id=resource_group_id,
-                        artifact_id=artifact_id,
-                        data=archive_bytes,
-                        filename=filename,
-                        mime=mime,
-                    )
-                )
-            except Exception as exc:
-                raise SnapshotError(f"Failed to persist snapshot blob: {exc}") from exc
-        else:
-            try:
-                descriptor = await self._artifact_store.issue_upload_url(
-                    namespace=namespace,
-                    resource_group_id=resource_group_id,
-                    filename=filename,
-                    mime=mime,
-                )
-                artifact_uri = descriptor["artifact_uri"]
-                upload_url = descriptor["upload_url"]
-                method = descriptor.get("method", "PUT").upper()
-                resp = await self._http.get().request(
-                    method,
-                    upload_url,
-                    content=archive_bytes,
-                    headers={"Content-Type": mime},
-                )
-                resp.raise_for_status()
-            except Exception as exc:
-                raise SnapshotError(f"Failed to upload snapshot to ArtifactStore: {exc}") from exc
+        try:
+            artifact_uri = await write_artifact_blob(
+                self._artifact_store,
+                namespace=namespace,
+                resource_group_id=resource_group_id,
+                data=archive_bytes,
+                filename=filename,
+                mime=mime,
+                http_client=self._http.get(),
+            )
+        except Exception as exc:
+            raise SnapshotError(f"Failed to persist snapshot to ArtifactStore: {exc}") from exc
 
         return SnapshotMetadata(
             snapshot_ref=artifact_uri,
@@ -704,38 +681,20 @@ class PortableSnapshotBackend:
         dest_dir: str | Path,
     ) -> None:
         """Download ``snapshot_ref`` within ``namespace`` and extract safely into ``dest_dir``."""
-        if isinstance(self._artifact_store, LocalFsArtifactStore):
-            try:
-                archive_bytes, _meta = await anyio.to_thread.run_sync(
-                    functools.partial(
-                        self._artifact_store.read_blob,
-                        namespace=namespace,
-                        artifact_uri=snapshot_ref,
-                    )
-                )
-            except FileNotFoundError as exc:
-                raise SnapshotError(
-                    f"Snapshot '{snapshot_ref}' not found in namespace '{namespace}'",
-                    code="snapshot_not_found",
-                ) from exc
-            except Exception as exc:
-                raise SnapshotError(f"Failed to read snapshot '{snapshot_ref}': {exc}") from exc
-        else:
-            try:
-                download_url = await self._artifact_store.issue_download_url(
-                    namespace=namespace,
-                    artifact_uri=snapshot_ref,
-                )
-                resp = await self._http.get().get(download_url)
-                resp.raise_for_status()
-                archive_bytes = resp.content
-            except FileNotFoundError as exc:
-                raise SnapshotError(
-                    f"Snapshot '{snapshot_ref}' not found in namespace '{namespace}'",
-                    code="snapshot_not_found",
-                ) from exc
-            except Exception as exc:
-                raise SnapshotError(f"Failed to download snapshot '{snapshot_ref}': {exc}") from exc
+        try:
+            archive_bytes, _meta = await read_artifact_blob(
+                self._artifact_store,
+                namespace=namespace,
+                artifact_uri=snapshot_ref,
+                http_client=self._http.get(),
+            )
+        except FileNotFoundError as exc:
+            raise SnapshotError(
+                f"Snapshot '{snapshot_ref}' not found in namespace '{namespace}'",
+                code="snapshot_not_found",
+            ) from exc
+        except Exception as exc:
+            raise SnapshotError(f"Failed to read snapshot '{snapshot_ref}': {exc}") from exc
 
         await anyio.to_thread.run_sync(
             functools.partial(
@@ -752,4 +711,355 @@ class PortableSnapshotBackend:
         await self._http.aclose()
 
 
-__all__ = ["PortableSnapshotBackend"]
+def _write_sanitized_tar_into(
+    raw_tar_bytes: bytes,
+    dst_stream: Any,
+    *,
+    exclude_prefixes: Sequence[str] = (),
+    max_bytes: int = 1024 * 1024 * 1024,
+    max_members: int = 100_000,
+) -> tuple[int, int]:
+    """Filter ``raw_tar_bytes`` for hygiene and write clean canonical tar entries into stream.
+
+    Validates EVERY member in a complete first pass against canonical virtual paths
+    (checking exclusions on BOTH raw and canonical resolved paths and running
+    ``validate_final_symlinks()`` to catch forward-referenced chained escapes/loops
+    and symlinks targeting excluded directories) BEFORE writing any bytes to ``dst_stream``.
+    """
+    normalized_excludes = tuple(
+        p for p in (_normalize_exclude_prefix(raw) for raw in exclude_prefixes) if p
+    )
+    kept_count = 0
+    excluded_count = 0
+    total_payload = 0
+
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw_tar_bytes), mode="r:") as src_tf:
+            members = src_tf.getmembers()
+            if len(members) > max_members:
+                raise SnapshotError(
+                    f"Archive contains {len(members)} members, exceeding limit {max_members}"
+                )
+
+            # Pass 1: Validate all members against canonical virtual state and hygiene exclusions.
+            validator = _VirtualFsValidator(None)
+            accepted: list[_ValidatedMember] = []
+            for member in members:
+                if member.type not in _ALLOWED_TAR_TYPES:
+                    excluded_count += 1
+                    continue
+                rel = _validate_member_rel_name(member.name, allow_root_dot=member.isdir())
+                if rel is None:
+                    continue
+                if _should_exclude_path(rel, Path(rel), normalized_excludes):
+                    excluded_count += 1
+                    continue
+                validated = validator.validate_member(member)
+                if validated is None:
+                    continue
+                # Re-check exclusions on canonical resolved path (e.g., alias -> harness-sessions).
+                if _should_exclude_path(
+                    validated.canonical_rel,
+                    Path(validated.canonical_rel),
+                    normalized_excludes,
+                ):
+                    if not member.isdir():
+                        validator._entries.pop(validated.canonical_rel, None)
+                        validator._symlinks.pop(validated.canonical_rel, None)
+                    excluded_count += 1
+                    continue
+                if (
+                    member.islnk()
+                    and validated.hardlink_target is not None
+                    and _should_exclude_path(
+                        validated.hardlink_target,
+                        Path(validated.hardlink_target),
+                        normalized_excludes,
+                    )
+                ):
+                    raise SnapshotError(
+                        f"Hardlink '{validated.canonical_rel}' targets excluded path "
+                        f"'{validated.hardlink_target}'"
+                    )
+                accepted.append(validated)
+
+            # Pass 2: Iteratively drop symlinks targeting excluded dirs to a fixed point and
+            # re-validate the surviving symlink graph BEFORE emitting any tar bytes (prevents
+            # excluded intermediate symlinks from turning a previously in-bounds chain into a
+            # root escape once the intermediate link is omitted).
+            surviving = list(accepted)
+            while True:
+                final_symlink_targets = validator.validate_final_symlinks()
+                dropped_rels: set[str] = set()
+                for item in surviving:
+                    if item.member.issym():
+                        resolved_target = final_symlink_targets.get(item.canonical_rel, "")
+                        if resolved_target and _should_exclude_path(
+                            resolved_target, Path(resolved_target), normalized_excludes
+                        ):
+                            dropped_rels.add(item.canonical_rel)
+                if not dropped_rels:
+                    break
+                for rel in dropped_rels:
+                    validator._symlinks.pop(rel, None)
+                    validator._entries.pop(rel, None)
+                surviving = [
+                    item
+                    for item in surviving
+                    if not (item.member.issym() and item.canonical_rel in dropped_rels)
+                ]
+                excluded_count += len(dropped_rels)
+
+            filtered: list[_ValidatedMember] = []
+            for item in surviving:
+                total_payload += max(0, item.member.size) if item.member.isreg() else 0
+                if total_payload > max_bytes:
+                    raise SnapshotError(f"Archive payload exceeds limit ({max_bytes} bytes)")
+                filtered.append(item)
+
+            # Pass 3: Write only validated canonical entries to dst_stream.
+            with tarfile.open(fileobj=dst_stream, mode="w|") as dst_tf:
+                for item in filtered:
+                    member = item.member
+                    clean_info = tarfile.TarInfo(name=item.canonical_rel)
+                    clean_info.type = member.type
+                    clean_info.mode = member.mode
+                    clean_info.size = member.size if member.isreg() else 0
+                    clean_info.mtime = member.mtime
+                    clean_info.linkname = (
+                        item.hardlink_target
+                        if member.islnk() and item.hardlink_target is not None
+                        else member.linkname
+                    )
+                    clean_info.uid = 0
+                    clean_info.gid = 0
+                    if member.isreg():
+                        fh = src_tf.extractfile(member)
+                        if fh is None:
+                            excluded_count += 1
+                            continue
+                        with fh:
+                            dst_tf.addfile(clean_info, fh)
+                    else:
+                        dst_tf.addfile(clean_info)
+                    kept_count += 1
+    except SnapshotError:
+        raise
+    except Exception as exc:
+        raise SnapshotError(f"Failed to sanitize tar archive stream: {exc}") from exc
+
+    return kept_count, excluded_count
+
+
+def sanitize_tar_bytes(
+    raw_tar_bytes: bytes,
+    *,
+    exclude_prefixes: Sequence[str] = (),
+    max_bytes: int = 1024 * 1024 * 1024,
+    max_members: int = 100_000,
+) -> tuple[bytes, int, int]:
+    """Filter an uncompressed tar archive into clean uncompressed tar bytes (zero zstd overhead)."""
+    out_buf = io.BytesIO()
+    kept, excluded = _write_sanitized_tar_into(
+        raw_tar_bytes,
+        out_buf,
+        exclude_prefixes=exclude_prefixes,
+        max_bytes=max_bytes,
+        max_members=max_members,
+    )
+    return out_buf.getvalue(), kept, excluded
+
+
+def filter_and_compress_tar_bytes(
+    raw_tar_bytes: bytes,
+    *,
+    exclude_prefixes: Sequence[str] = (),
+    compression_level: int = 3,
+    max_bytes: int = 1024 * 1024 * 1024,
+    max_members: int = 100_000,
+) -> tuple[bytes, int, int]:
+    """Filter an uncompressed tar archive (e.g. from OpenSOL ``export_archive``) and zstd-compress.
+
+    Enforces identical archive hygiene as ``_archive_directory_sync``: strips OAR
+    harness-session directories, tunnel token directories, special files, and
+    traversal/absolute-path entries before compressing into ``tar.zst``.
+    """
+    out_buf = io.BytesIO()
+    cctx = zstandard.ZstdCompressor(level=compression_level)
+    with cctx.stream_writer(out_buf, closefd=False) as zstd_stream:
+        kept_count, excluded_count = _write_sanitized_tar_into(
+            raw_tar_bytes,
+            zstd_stream,
+            exclude_prefixes=exclude_prefixes,
+            max_bytes=max_bytes,
+            max_members=max_members,
+        )
+    return out_buf.getvalue(), kept_count, excluded_count
+
+
+def copy_directory_sanitized_sync(
+    source_dir: Path,
+    dest_dir: Path,
+    *,
+    exclude_prefixes: Sequence[str] = (),
+) -> tuple[int, int]:
+    """Copy a local workspace directory directly with 2-pass symlink containment & hygiene.
+
+    Pass 1 walks ``source_dir`` without following symlinks, prunes excluded hygiene
+    directories/special files, and validates the complete symlink graph (catching
+    absolute targets, relative escapes, forward-referenced chained escapes, and
+    symlink loops with ``SnapshotError`` before writing anything to ``dest_dir``).
+    Symlinks whose resolved canonical targets land inside excluded directories are
+    stripped cleanly without leaking excluded data.
+    """
+    src = source_dir.resolve()
+    dst = dest_dir.resolve()
+    if not src.is_dir():
+        raise SnapshotError(f"Fork source directory does not exist: {source_dir}")
+    normalized_excludes = tuple(
+        p for p in (_normalize_exclude_prefix(raw) for raw in exclude_prefixes) if p
+    )
+
+    validator = _VirtualFsValidator(None)
+    dirs_to_create: list[str] = []
+    files_to_copy: list[tuple[str, Path]] = []
+    symlinks_to_validate: list[tuple[str, str]] = []
+    excluded = 0
+
+    # Pass 1: Collect entries and validate every symlink against the complete tree.
+    for root, dirs, files in os.walk(src, topdown=True, followlinks=False):
+        root_path = Path(root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            d_path = root_path / d
+            rel = d_path.relative_to(src).as_posix()
+            if _should_exclude_path(rel, d_path, normalized_excludes):
+                excluded += 1
+                continue
+            st = os.lstat(d_path)
+            if stat.S_ISLNK(st.st_mode):
+                link_target = os.readlink(d_path)
+                info = tarfile.TarInfo(name=rel)
+                info.type = tarfile.SYMTYPE
+                info.linkname = link_target
+                validator.validate_member(info)
+                symlinks_to_validate.append((rel, link_target))
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                excluded += 1
+                continue
+            info = tarfile.TarInfo(name=rel)
+            info.type = tarfile.DIRTYPE
+            validator.validate_member(info)
+            dirs_to_create.append(rel)
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for fname in sorted(files):
+            f_path = root_path / fname
+            rel = f_path.relative_to(src).as_posix()
+            if _should_exclude_path(rel, f_path, normalized_excludes):
+                excluded += 1
+                continue
+            st = os.lstat(f_path)
+            if stat.S_ISLNK(st.st_mode):
+                link_target = os.readlink(f_path)
+                info = tarfile.TarInfo(name=rel)
+                info.type = tarfile.SYMTYPE
+                info.linkname = link_target
+                validator.validate_member(info)
+                symlinks_to_validate.append((rel, link_target))
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                excluded += 1
+                continue
+            info = tarfile.TarInfo(name=rel)
+            info.type = tarfile.REGTYPE
+            info.size = st.st_size
+            validator.validate_member(info)
+            files_to_copy.append((rel, f_path))
+
+    # Iteratively drop symlinks targeting excluded dirs to a fixed point and re-validate
+    # the surviving symlink graph BEFORE touching dst on disk (prevents partial dirty state
+    # and catches chains that escape root once an excluded intermediate symlink is omitted).
+    safe_symlinks = list(symlinks_to_validate)
+    while True:
+        final_symlink_targets = validator.validate_final_symlinks()
+        dropped_rels: set[str] = set()
+        for rel, _link_target in safe_symlinks:
+            resolved_target = final_symlink_targets.get(rel, "")
+            if resolved_target and _should_exclude_path(
+                resolved_target, Path(resolved_target), normalized_excludes
+            ):
+                dropped_rels.add(rel)
+        if not dropped_rels:
+            break
+        for rel in dropped_rels:
+            validator._symlinks.pop(rel, None)
+            validator._entries.pop(rel, None)
+        safe_symlinks = [(r, t) for r, t in safe_symlinks if r not in dropped_rels]
+        excluded += len(dropped_rels)
+
+    # Pass 2: Materialize validated dirs, regular files, and contained symlinks into dst.
+    dst.mkdir(parents=True, exist_ok=True)
+    for rel in dirs_to_create:
+        (dst / rel).mkdir(parents=True, exist_ok=True)
+
+    copied = 0
+    for rel, f_path in files_to_copy:
+        target = dst / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f_path, target)
+        copied += 1
+
+    for rel, link_target in safe_symlinks:
+        target = dst / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(link_target, target)
+        copied += 1
+
+    # Belt-and-suspenders post-copy check on disk.
+    for rel, _ in safe_symlinks:
+        target = dst / rel
+        if not target.resolve().is_relative_to(dst):
+            raise SnapshotError(f"Copied symlink '{rel}' escaped destination root")
+
+    return copied, excluded
+
+
+def decompress_and_validate_tar_zst(
+    archive_bytes: bytes,
+    *,
+    max_restore_bytes: int = 1024 * 1024 * 1024,
+    max_restore_members: int = 100_000,
+) -> bytes:
+    """Decompress a ``tar.zst`` snapshot and validate every member into raw tar bytes."""
+    tar_stream_cap = max_restore_bytes + (max_restore_members * 1024) + 1_048_576
+    spool = _decompress_bounded_to_spool(archive_bytes, max_bytes=tar_stream_cap)
+    try:
+        with tempfile.TemporaryDirectory() as empty_root:
+            with tarfile.open(fileobj=cast(Any, spool), mode="r:") as tf:
+                members = tf.getmembers()
+                _validate_all_members(
+                    members,
+                    dest_root=Path(empty_root).resolve(),
+                    max_restore_bytes=max_restore_bytes,
+                    max_restore_members=max_restore_members,
+                )
+        spool.seek(0)
+        return spool.read()
+    except SnapshotError:
+        raise
+    except Exception as exc:
+        raise SnapshotError(f"Failed to validate tar.zst archive: {exc}") from exc
+    finally:
+        spool.close()
+
+
+__all__ = [
+    "PortableSnapshotBackend",
+    "copy_directory_sanitized_sync",
+    "decompress_and_validate_tar_zst",
+    "filter_and_compress_tar_bytes",
+    "sanitize_tar_bytes",
+]

@@ -497,6 +497,21 @@ async def test_unconfigured_machine_dispatcher_raises_503_for_all_methods() -> N
         lambda: dispatcher.retire_machine(
             machine_id="m_1", machine_ref="ref", backend_type="docker"
         ),
+        lambda: dispatcher.fork_machine(
+            source_machine_id="m_1",
+            source_machine_ref="ref",
+            source_backend_type="docker",
+            target_resource_group_id="rg_1",
+            target_namespace="default",
+            target_machine_id="m_2",
+        ),
+        lambda: dispatcher.detach_machine(
+            machine_id="m_1", machine_ref="ref", backend_type="ssh"
+        ),
+        lambda: dispatcher.process_operation(
+            machine_id="m_1", machine_ref="ref", backend_type="docker", action="list"
+        ),
+        lambda: dispatcher.list_backends(),
     ]
     for factory in call_factories:
         with pytest.raises(GatewayHTTPError) as exc_info:

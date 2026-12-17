@@ -222,6 +222,7 @@ impl ConnectionAccess for Backend {
             timeout: false,
             separate_stderr: true,
             cancellation: ExecCancellation::NoTargetTerminationGuarantee,
+            transfer: None,
         }
     }
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult> {
@@ -233,6 +234,7 @@ impl ConnectionAccess for Backend {
             stdout: vec![0, 0xff],
             stderr: vec![],
             exit: ExitStatus::code(7),
+            truncated: false,
         })
     }
 }
@@ -1631,5 +1633,251 @@ fn representation_extensions_bind_and_validate_independently_of_task_control() {
         );
         assert_eq!(output.tail(1).await.unwrap_err().kind, ErrorKind::Transport);
         assert_eq!(*bytes.calls.lock().unwrap(), ["read_output", "tail_output"]);
+    });
+}
+
+#[test]
+fn connection_exec_enforces_max_output_bytes_and_backend_inspect_normalizes() {
+    use opensol_core::TransferCapabilities;
+
+    struct StaticExec {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl ConnectionAccess for StaticExec {
+        fn backend(&self) -> &'static str {
+            "fake"
+        }
+        fn capabilities(&self) -> ConnectionCapabilities {
+            ConnectionCapabilities {
+                stdin: None,
+                timeout: false,
+                separate_stderr: true,
+                cancellation: ExecCancellation::NoTargetTerminationGuarantee,
+                transfer: None,
+            }
+        }
+        async fn exec(&self, _request: ExecRequest) -> Result<ExecResult> {
+            Ok(ExecResult {
+                stdout: self.stdout.clone(),
+                stderr: self.stderr.clone(),
+                exit: ExitStatus::code(0),
+                truncated: false,
+            })
+        }
+    }
+
+    struct CustomTransferConn(Option<TransferCapabilities>);
+
+    #[async_trait]
+    impl ConnectionAccess for CustomTransferConn {
+        fn backend(&self) -> &'static str {
+            "fake"
+        }
+        fn capabilities(&self) -> ConnectionCapabilities {
+            ConnectionCapabilities {
+                stdin: None,
+                timeout: false,
+                separate_stderr: false,
+                cancellation: ExecCancellation::NoTargetTerminationGuarantee,
+                transfer: self.0,
+            }
+        }
+        async fn exec(&self, _request: ExecRequest) -> Result<ExecResult> {
+            Ok(ExecResult {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                exit: ExitStatus::code(0),
+                truncated: false,
+            })
+        }
+    }
+
+    struct ConfigurableBackend {
+        transfer: Option<TransferCapabilities>,
+        include_unnormalized_pm: bool,
+    }
+
+    #[async_trait]
+    impl opensol_core::BackendAccess for ConfigurableBackend {
+        fn backend(&self) -> &'static str {
+            "fake"
+        }
+        fn capabilities(&self) -> opensol_core::BackendCapabilities {
+            opensol_core::BackendCapabilities {
+                sandboxes: None,
+                connection: Some(opensol_core::TargetRequirement::Forbidden),
+                processes: self
+                    .include_unnormalized_pm
+                    .then_some(opensol_core::TargetRequirement::Forbidden),
+                connection_dependency: opensol_core::ConnectionDependency::Forbidden,
+            }
+        }
+        fn inspect_capabilities(&self) -> opensol_core::FullCapabilities {
+            opensol_core::FullCapabilities {
+                backend_name: "fake".into(),
+                backend: self.capabilities(),
+                sandbox_manager: None,
+                connection: Some(ConnectionCapabilities {
+                    stdin: None,
+                    timeout: false,
+                    separate_stderr: false,
+                    cancellation: ExecCancellation::NoTargetTerminationGuarantee,
+                    transfer: self.transfer,
+                }),
+                process_manager: self
+                    .include_unnormalized_pm
+                    .then(|| ProcessManagerCapabilities {
+                        spawn_modes: vec![
+                            SpawnMode {
+                                pty: true,
+                                stdin: true,
+                            },
+                            SpawnMode {
+                                pty: false,
+                                stdin: false,
+                            },
+                            SpawnMode {
+                                pty: true,
+                                stdin: true,
+                            },
+                        ],
+                        process: ProcessCapabilities {
+                            supported_signals: vec![
+                                Signal::Terminate,
+                                Signal::Interrupt,
+                                Signal::Terminate,
+                            ],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+            }
+        }
+        fn validate_open(
+            &self,
+            _api: opensol_core::Api,
+            _target: Option<&SandboxRef>,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    block_on(async {
+        let conn = Connection::new(StaticExec {
+            stdout: b"abcdef".to_vec(),
+            stderr: b"123456".to_vec(),
+        });
+
+        let mut req = ExecRequest::new(Command::new("echo", [] as [&str; 0]));
+        req.max_output_bytes = Some(12);
+        let res = conn.exec(req).await.unwrap();
+        assert!(!res.truncated);
+        assert_eq!(res.stdout, b"abcdef");
+        assert_eq!(res.stderr, b"123456");
+
+        let mut req = ExecRequest::new(Command::new("echo", [] as [&str; 0]));
+        req.max_output_bytes = Some(8);
+        let res = conn.exec(req).await.unwrap();
+        assert!(res.truncated);
+        assert_eq!(res.stdout, b"abcdef");
+        assert_eq!(res.stderr, b"12");
+
+        let mut req = ExecRequest::new(Command::new("echo", [] as [&str; 0]));
+        req.max_output_bytes = Some(3);
+        let res = conn.exec(req).await.unwrap();
+        assert!(res.truncated);
+        assert_eq!(res.stdout, b"abc");
+        assert!(res.stderr.is_empty());
+
+        let mut req = ExecRequest::new(Command::new("echo", [] as [&str; 0]));
+        req.max_output_bytes = Some(0);
+        assert_eq!(
+            conn.exec(req).await.unwrap_err().kind,
+            ErrorKind::InvalidArgument
+        );
+
+        let false_false = Some(TransferCapabilities {
+            file: false,
+            archive: false,
+        });
+        let file_only = Some(TransferCapabilities {
+            file: true,
+            archive: false,
+        });
+        let archive_only = Some(TransferCapabilities {
+            file: false,
+            archive: true,
+        });
+
+        // Both Connection::capabilities() and Backend::inspect_capabilities() normalize
+        // false/false -> None while preserving file=true and archive=true.
+        assert_eq!(
+            Connection::new(CustomTransferConn(false_false))
+                .capabilities()
+                .transfer,
+            None
+        );
+        assert_eq!(
+            Connection::new(CustomTransferConn(file_only))
+                .capabilities()
+                .transfer,
+            file_only
+        );
+        assert_eq!(
+            Connection::new(CustomTransferConn(archive_only))
+                .capabilities()
+                .transfer,
+            archive_only
+        );
+        assert_eq!(
+            opensol_core::Backend::new(ConfigurableBackend {
+                transfer: file_only,
+                include_unnormalized_pm: false,
+            })
+            .inspect_capabilities()
+            .connection
+            .unwrap()
+            .transfer,
+            file_only
+        );
+        assert_eq!(
+            opensol_core::Backend::new(ConfigurableBackend {
+                transfer: archive_only,
+                include_unnormalized_pm: false,
+            })
+            .inspect_capabilities()
+            .connection
+            .unwrap()
+            .transfer,
+            archive_only
+        );
+
+        let full = opensol_core::Backend::new(ConfigurableBackend {
+            transfer: false_false,
+            include_unnormalized_pm: true,
+        })
+        .inspect_capabilities();
+        assert_eq!(full.connection.unwrap().transfer, None);
+        let pm = full.process_manager.unwrap();
+        assert_eq!(
+            pm.spawn_modes,
+            vec![
+                SpawnMode {
+                    pty: false,
+                    stdin: false
+                },
+                SpawnMode {
+                    pty: true,
+                    stdin: true
+                },
+            ]
+        );
+        assert_eq!(
+            pm.process.supported_signals,
+            vec![Signal::Interrupt, Signal::Terminate]
+        );
     });
 }

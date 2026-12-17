@@ -13,8 +13,13 @@ import types
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, ClassVar, Union, get_args, get_origin, get_type_hints
 
-from ._native import InvalidArgumentError, _config_capabilities
-from .capabilities import BackendCapabilities
+from ._native import (
+    InvalidArgumentError,
+    _config_capabilities,
+    _config_inspect_capabilities,
+    _list_backends,
+)
+from .capabilities import BackendCapabilities, BackendDescriptor, FullCapabilities
 
 
 def _invalid(message: str) -> InvalidArgumentError:
@@ -122,6 +127,10 @@ class BackendConfig(_Data):
     def capabilities(self) -> BackendCapabilities:
         """Describe entrances and bindings without constructing clients or probing targets."""
         return _config_capabilities(_source(self))
+
+    def inspect_capabilities(self) -> FullCapabilities:
+        """Return aggregated zero-I/O static capabilities across all three OpenSOL layers."""
+        return _config_inspect_capabilities(_source(self))
 
 
 @dataclass(frozen=True)
@@ -276,6 +285,9 @@ class _RuntimeBackend:
     def capabilities(self) -> BackendCapabilities:
         return self._native.capabilities()
 
+    def inspect_capabilities(self) -> FullCapabilities:
+        return self._native.inspect_capabilities()
+
 
 class _RuntimeConnection:
     def __init__(self, native) -> None:
@@ -312,4 +324,12 @@ def _spec(spec: SandboxSpec) -> str:
     return spec.to_json()
 
 
-__all__ = ["BackendConfig", "SandboxSpec", *[item.__name__ for item in _CONFIGS + _SPECS]]
+def list_backends() -> list[BackendDescriptor]:
+    """Return descriptors and static capabilities for all compiled-in OpenSOL backends."""
+    return _list_backends()
+
+
+__all__ = [
+    "BackendConfig", "SandboxSpec", "list_backends",
+    *[item.__name__ for item in _CONFIGS + _SPECS],
+]

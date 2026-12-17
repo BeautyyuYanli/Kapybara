@@ -438,8 +438,11 @@ class KalyHTTPClient:
         )
 
     # ------------------------------------------------------------------
-    # Machine & Snapshot (/v3/machines, /v3/resource-groups/*/machines, /v3/snapshots)
+    # Machine & Snapshot (/v3/machine-backends, /v3/machines, /v3/snapshots)
     # ------------------------------------------------------------------
+
+    async def list_machine_backends(self) -> Any:
+        return await self._request_json("GET", "/v3/machine-backends")
 
     async def create_machine(self, group_id: str, payload: Mapping[str, Any]) -> Any:
         return await self._request_json(
@@ -456,6 +459,15 @@ class KalyHTTPClient:
 
     async def get_machine(self, machine_id: str) -> Any:
         return await self._request_json("GET", f"/v3/machines/{_seg(machine_id)}")
+
+    async def fork_machine(
+        self, machine_id: str, payload: Mapping[str, Any] | None = None
+    ) -> Any:
+        return await self._request_json(
+            "POST",
+            f"/v3/machines/{_seg(machine_id)}/fork",
+            json_body=payload,
+        )
 
     async def exec_machine(self, machine_id: str, payload: Mapping[str, Any]) -> Any:
         return await self._request_json(
@@ -544,8 +556,17 @@ class KalyHTTPClient:
             json_body=payload,
         )
 
-    async def delete_snapshot(self, snapshot_id: str) -> Any:
-        return await self._request_json("DELETE", f"/v3/snapshots/{_seg(snapshot_id)}")
+    async def delete_snapshot(
+        self, snapshot_id: str, *, backend_type: str | None = None
+    ) -> Any:
+        params: list[tuple[str, str]] | None = (
+            [("backend_type", backend_type)] if backend_type else None
+        )
+        return await self._request_json(
+            "DELETE",
+            f"/v3/snapshots/{_seg(snapshot_id)}",
+            params=params,
+        )
 
     async def retire_machine(
         self, machine_id: str, payload: Mapping[str, Any] | None = None

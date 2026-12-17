@@ -102,7 +102,7 @@ class AdmissionResult:
     """
 
     config_hash: str
-    runtime_config: Mapping[str, Any]
+    runtime_config: Mapping[str, Any] = field(repr=False)
     ephemeral_credentials: Mapping[str, Any] = field(default_factory=dict, repr=False)
     expires_at_epoch: float | None = None
     snapshot_ref: str | None = None

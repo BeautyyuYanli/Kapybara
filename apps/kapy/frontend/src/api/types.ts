@@ -9,7 +9,9 @@
  * PATCH invariants (enforced by `kapy-backend` Pydantic models):
  * - Omitted properties leave stored values unchanged.
  * - Explicit `null` is valid ONLY on nullable fields (`ProviderUpdate.base_url`,
- *   `ProviderUpdate.api_key_ref`, `AgentUpdate.machine_profile_id`). Explicit
+ *   `ProviderUpdate.api_key_ref`, `AgentUpdate.machine_profile_id`,
+ *   `MachineProfileUpdate.opensol_connection_config_json`,
+ *   `MachineProfileUpdate.opensol_process_manager_config_json`). Explicit
  *   `null` on any other PATCH field fails validation with HTTP `422`.
  */
 
@@ -17,41 +19,53 @@
 // 1. Kapy-Owned Config CRUD (schemas.py)
 // ---------------------------------------------------------------------------
 
-export type MachineBackend =
-  | "local"
-  | "docker"
-  | "e2b"
-  | "openshell"
-  | "agent-sandbox"
-  | "ssh";
+export type OwnershipMode = "managed" | "attached";
 
-export const MACHINE_BACKENDS: readonly MachineBackend[] = [
-  "local",
-  "docker",
-  "e2b",
-  "openshell",
-  "agent-sandbox",
-  "ssh",
-] as const;
+export const OWNERSHIP_MODES: readonly OwnershipMode[] = ["managed", "attached"] as const;
 
-export type TransportDialMode =
+export type DaemonDialMode =
   | "none"
   | "local_uds"
-  | "docker_net"
-  | "e2b_port"
-  | "openshell_expose"
-  | "k8s_service"
+  | "direct_http"
+  | "opensol_expose"
   | "ssh_forward";
 
-export const TRANSPORT_DIAL_MODES: readonly TransportDialMode[] = [
+export const DAEMON_DIAL_MODES: readonly DaemonDialMode[] = [
   "none",
   "local_uds",
-  "docker_net",
-  "e2b_port",
-  "openshell_expose",
-  "k8s_service",
+  "direct_http",
+  "opensol_expose",
   "ssh_forward",
 ] as const;
+
+export interface DaemonDialConfig {
+  mode: DaemonDialMode;
+  port?: number | null;
+  control_token?: string | null;
+  endpoint_template?: string | null;
+  ssh_host?: string | null;
+  ssh_user?: string | null;
+  ssh_port?: number | null;
+  daemon_binary?: string | null;
+  daemon_args?: string[];
+  oar_sessions_root?: string | null;
+  oar_runner_cmd?: string | null;
+  enable_files?: boolean;
+  files_mode?: "rw" | "ro";
+  enable_oar?: boolean;
+  tls_ca?: string | null;
+  extra_headers?: Record<string, string>;
+}
+
+export interface OpenSolBackendDescriptor {
+  backend: string;
+  capabilities?: Record<string, unknown>;
+  sandbox_manager?: Record<string, unknown> | null;
+  connection?: Record<string, unknown> | null;
+  process_manager?: Record<string, unknown> | null;
+  custom?: boolean;
+  [key: string]: unknown;
+}
 
 export type AgentHarness = "pydantic_ai" | "oar";
 
@@ -92,34 +106,43 @@ export interface ProviderResponse {
 export interface MachineProfileCreate {
   id?: string | null;
   name: string;
-  backend: MachineBackend;
-  config_json?: Record<string, unknown>;
-  default_spec_json?: Record<string, unknown>;
+  backend: string;
+  ownership_mode?: OwnershipMode;
+  opensol_config_json?: Record<string, unknown>;
+  default_sandbox_spec_json?: Record<string, unknown>;
+  opensol_connection_config_json?: Record<string, unknown> | null;
+  opensol_process_manager_config_json?: Record<string, unknown> | null;
+  daemon_dial_json?: DaemonDialConfig;
   idle_stop_ttl_seconds?: number;
   max_keep_awake_seconds?: number;
-  transport_dial_mode?: TransportDialMode;
 }
 
-/** All fields are non-nullable on PATCH; omit properties to keep them unchanged. */
+/** Omit fields to keep them unchanged; explicit `null` allowed on nullable composition configs. */
 export interface MachineProfileUpdate {
   name?: string;
-  backend?: MachineBackend;
-  config_json?: Record<string, unknown>;
-  default_spec_json?: Record<string, unknown>;
+  backend?: string;
+  ownership_mode?: OwnershipMode;
+  opensol_config_json?: Record<string, unknown>;
+  default_sandbox_spec_json?: Record<string, unknown>;
+  opensol_connection_config_json?: Record<string, unknown> | null;
+  opensol_process_manager_config_json?: Record<string, unknown> | null;
+  daemon_dial_json?: DaemonDialConfig;
   idle_stop_ttl_seconds?: number;
   max_keep_awake_seconds?: number;
-  transport_dial_mode?: TransportDialMode;
 }
 
 export interface MachineProfileResponse {
   id: string;
   name: string;
-  backend: MachineBackend | string;
-  config_json: Record<string, unknown>;
-  default_spec_json: Record<string, unknown>;
+  backend: string;
+  ownership_mode: OwnershipMode | string;
+  opensol_config_json: Record<string, unknown>;
+  default_sandbox_spec_json: Record<string, unknown>;
+  opensol_connection_config_json: Record<string, unknown> | null;
+  opensol_process_manager_config_json: Record<string, unknown> | null;
+  daemon_dial_json: DaemonDialConfig;
   idle_stop_ttl_seconds: number;
   max_keep_awake_seconds: number;
-  transport_dial_mode: TransportDialMode | string;
   updated_at: string;
 }
 
@@ -465,39 +488,116 @@ export interface ActionDecisionRequest {
   reason?: string;
 }
 
-export type MachineStatus = "active" | "retired" | "destroyed";
-export type MachineSleepBehavior = "none" | "freeze_memory" | "terminate_processes";
+export type MachineStatus = "active" | "retired" | "destroyed" | "detached";
+export type MachineSleepBehavior = "never" | "ephemeral" | "hibernate_on_idle";
 export type MachineAccessMode = "concurrent" | "exclusive_shell";
+export type ForkFidelity = "memory_and_fs" | "filesystem_only" | "none";
+export type RequestedForkFidelity = "auto" | "memory_and_fs" | "filesystem_only";
+
+export interface MachineExecCapabilities {
+  supports_stdin: boolean;
+  cancellation: string;
+  supports_timeout: boolean;
+}
+
+export interface MachineFilesCapabilities {
+  enabled: boolean;
+  mode: "rw" | "ro" | null;
+  supports_list: boolean;
+  via: "machine_daemon" | "opensol_transfer" | "none" | string;
+}
+
+export interface MachineDaemonCapabilities {
+  enabled: boolean;
+  supports_reverse_tunnel: boolean;
+  supports_oar: boolean;
+  app_name?: string | null;
+  extra_capabilities?: Record<string, unknown>;
+}
+
+export interface MachineCapabilities {
+  ownership_mode: OwnershipMode | string;
+  sleep_behavior: MachineSleepBehavior;
+  supports_keep_awake: boolean;
+  default_idle_sleep_seconds?: number | null;
+  max_keep_awake_seconds: number;
+  fork_fidelity: ForkFidelity;
+  snapshot_fidelity: ForkFidelity;
+  exec: MachineExecCapabilities;
+  files: MachineFilesCapabilities;
+  processes: { enabled?: boolean; [key: string]: unknown };
+  daemon: MachineDaemonCapabilities;
+  opensol_raw?: Record<string, unknown>;
+}
+
+export type MachineSource =
+  | {
+      kind: "machine";
+      machine_id: string;
+      fidelity?: RequestedForkFidelity;
+    }
+  | {
+      kind: "snapshot";
+      snapshot_id: string;
+    };
 
 /**
- * Purely logical managed Machine view (LD-7).
- * Exposes logical lifecycle `status` and static backend capability `sleep_behavior`
- * only; underlying physical online/sleep state is transparent and never surfaced.
+ * Purely logical Machine view (LD-7).
+ * Exposes `ownership_mode`, 4 honest states (`active | retired | destroyed | detached`),
+ * and immutable static `capabilities` projected from OpenSOL; never exposes fake physical
+ * pause/resume or sleep toggles.
  */
 export interface Machine {
   machine_id: string;
   resource_group_id: string;
-  backend_type: MachineBackend | string;
-  status: MachineStatus;
-  sleep_behavior?: MachineSleepBehavior;
-  supports_keep_awake?: boolean;
-  max_keep_awake_seconds?: number;
+  namespace?: string;
+  backend_type: string;
+  ownership_mode: OwnershipMode | string;
+  parent_machine_id: string | null;
   base_snapshot_id: string | null;
+  status: MachineStatus;
   access_mode: MachineAccessMode;
   allow_cross_group_mount: boolean;
   last_used_at: string | null;
   awake_until: string | null;
   mounted_thread_ids?: string[];
+  capabilities?: MachineCapabilities;
+  actual_fidelity?: ForkFidelity;
+  created_at?: string;
+  updated_at?: string;
+  retired_at?: string | null;
+  destroyed_at?: string | null;
+  detached_at?: string | null;
 }
 
 export interface MachineCreateRequest {
-  backend_type: MachineBackend | string;
-  snapshot_ref?: string | null;
+  backend_type: string;
+  ownership_mode?: OwnershipMode;
+  source?: MachineSource | null;
   access_mode?: MachineAccessMode;
   allow_cross_group_mount?: boolean;
   keep_awake_seconds?: number;
   machine_id?: string;
   options?: Record<string, unknown>;
+}
+
+export interface MachineForkRequest {
+  fidelity?: RequestedForkFidelity;
+  target_resource_group_id?: string | null;
+  allow_cross_group_mount?: boolean;
+  keep_awake_seconds?: number;
+  machine_id?: string;
+}
+
+export interface MachineRetireResponse {
+  machine_id: string;
+  resource_group_id: string;
+  ownership_mode: OwnershipMode | string;
+  status: Machine["status"];
+  retired_at?: string | null;
+  detached_at?: string | null;
+  detached_thread_ids: string[];
+  invalidated_checkpoint_count: number;
 }
 
 export interface MachineFileEntry {
@@ -528,7 +628,7 @@ export interface MachineFileReadResponse {
 export interface MachineFileWriteRequest {
   path: string;
   content: string;
-  encoding?: string;
+  create_dirs?: boolean;
 }
 
 export interface MachineFileUploadOptions {
@@ -582,15 +682,18 @@ export interface MachineKeepAwakeResponse {
 }
 
 export interface SnapshotCreateRequest {
+  fidelity?: RequestedForkFidelity;
   label?: string;
   metadata?: Record<string, unknown>;
 }
 
 export interface SnapshotResponse {
   snapshot_id: string;
-  snapshot_ref?: string;
-  machine_id?: string;
-  label?: string;
+  source_machine_id?: string | null;
+  backend_type?: string;
+  actual_fidelity?: ForkFidelity;
+  label?: string | null;
+  metadata?: Record<string, unknown>;
   created_at?: string;
   [key: string]: unknown;
 }

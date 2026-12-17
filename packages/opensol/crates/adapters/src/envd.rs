@@ -7,19 +7,26 @@
 //! Exec tolerates input NotFound only with a valid native End event. Reconciliation without it is
 //! bounded by the control-request timeout; other input failures remain errors alongside completion.
 
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::{Buf, BytesMut};
 use futures::{Stream, StreamExt};
 use opensol_core::{
-    CompletionKind, Connection, ConnectionCapabilities, Error, ErrorKind, EventStream, ExecRequest,
-    ExecResult, ExitStatus, InputConstraints, KillEffect, ManagerInfo, OutputCapabilities,
-    OutputChannel, OutputSubscription, ProcessCapabilities, ProcessEvent, ProcessInfo,
-    ProcessInputCapabilities, ProcessManager, ProcessManagerCapabilities, ProcessOutcome,
-    ProcessRef, ProcessState, PtySize, Result, Signal, SpawnMode, SpawnRequest,
-    SubscriptionDelivery, SubscriptionSources,
+    BoundedOutput, CompletionKind, Connection, ConnectionCapabilities, Error, ErrorKind,
+    EventStream, ExecRequest, ExecResult, ExitStatus, InputConstraints, KillEffect, ManagerInfo,
+    OutputCapabilities, OutputChannel, OutputSubscription, ProcessCapabilities, ProcessEvent,
+    ProcessInfo, ProcessInputCapabilities, ProcessManager, ProcessManagerCapabilities,
+    ProcessOutcome, ProcessRef, ProcessState, PtySize, Result, Signal, SpawnMode, SpawnRequest,
+    SubscriptionDelivery, SubscriptionSources, TransferCapabilities,
     raw::{ConnectionAccess, OutputAccess, ProcessManagerAccess, SpawnedProcess},
     wait_events,
 };
@@ -34,6 +41,16 @@ use crate::{http, secret::Secret, util::deadline};
 /// Generated verbatim from the pinned upstream schema; not the portable SDK model.
 pub mod protocol {
     include!(concat!(env!("OUT_DIR"), "/process.rs"));
+}
+
+fn next_multipart_boundary() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("----opensol-envd-{nanos:016x}-{seq:016x}")
 }
 
 /// Explicit envd endpoint, sandbox proxy identity and optional authentication.
@@ -472,49 +489,66 @@ fn output_capabilities(initial: bool) -> OutputCapabilities {
     }
 }
 
+pub(crate) fn envd_process_manager_capabilities() -> ProcessManagerCapabilities {
+    ProcessManagerCapabilities {
+        probe: true,
+        list: true,
+        spawn_modes: vec![
+            SpawnMode {
+                pty: false,
+                stdin: false,
+            },
+            SpawnMode {
+                pty: false,
+                stdin: true,
+            },
+            SpawnMode {
+                pty: true,
+                stdin: false,
+            },
+            SpawnMode {
+                pty: true,
+                stdin: true,
+            },
+        ],
+        process: ProcessCapabilities {
+            kill: Some(KillEffect::RequestTermination),
+            input: Some(ProcessInputCapabilities {
+                constraints: InputConstraints::BYTES,
+                close: true,
+            }),
+            resize: true,
+            supported_signals: vec![Signal::Kill, Signal::Terminate],
+            detached: true,
+            reconnect: true,
+            completion: CompletionKind::OsExit,
+            ..Default::default()
+        },
+        output: output_capabilities(true),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn envd_connection_capabilities() -> ConnectionCapabilities {
+    ConnectionCapabilities {
+        stdin: Some(InputConstraints::BYTES),
+        timeout: true,
+        separate_stderr: true,
+        cancellation: opensol_core::ExecCancellation::NoTargetTerminationGuarantee,
+        transfer: Some(TransferCapabilities {
+            file: true,
+            archive: false,
+        }),
+    }
+}
+
 #[async_trait]
 impl ProcessManagerAccess for Envd {
     fn backend(&self) -> &'static str {
         "envd"
     }
     fn capabilities(&self) -> ProcessManagerCapabilities {
-        ProcessManagerCapabilities {
-            probe: true,
-            list: true,
-            spawn_modes: vec![
-                SpawnMode {
-                    pty: false,
-                    stdin: false,
-                },
-                SpawnMode {
-                    pty: false,
-                    stdin: true,
-                },
-                SpawnMode {
-                    pty: true,
-                    stdin: false,
-                },
-                SpawnMode {
-                    pty: true,
-                    stdin: true,
-                },
-            ],
-            process: ProcessCapabilities {
-                kill: Some(KillEffect::RequestTermination),
-                input: Some(ProcessInputCapabilities {
-                    constraints: InputConstraints::BYTES,
-                    close: true,
-                }),
-                resize: true,
-                supported_signals: vec![Signal::Kill, Signal::Terminate],
-                detached: true,
-                reconnect: true,
-                completion: CompletionKind::OsExit,
-                ..Default::default()
-            },
-            output: output_capabilities(true),
-            ..Default::default()
-        }
+        envd_process_manager_capabilities()
     }
 
     fn process_capabilities(&self, process: &ProcessRef) -> ProcessCapabilities {
@@ -721,12 +755,7 @@ impl ConnectionAccess for Envd {
         "envd"
     }
     fn capabilities(&self) -> ConnectionCapabilities {
-        ConnectionCapabilities {
-            stdin: Some(InputConstraints::BYTES),
-            timeout: true,
-            separate_stderr: true,
-            cancellation: opensol_core::ExecCancellation::NoTargetTerminationGuarantee,
-        }
+        envd_connection_capabilities()
     }
 
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult> {
@@ -741,27 +770,23 @@ impl ConnectionAccess for Envd {
                 }
                 Ok::<_, Error>(())
             };
+            let max_output_bytes = request.max_output_bytes;
             let read = async {
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
+                let mut capture = BoundedOutput::new(max_output_bytes);
                 while let Some(event) = events.next().await {
                     match event? {
                         ProcessEvent::Output {
                             channel: OutputChannel::Stdout,
                             data,
-                        } => stdout.extend(data),
+                        } => capture.push_stdout(&data),
                         ProcessEvent::Output {
                             channel: OutputChannel::Stderr,
                             data,
-                        } => stderr.extend(data),
+                        } => capture.push_stderr(&data),
                         ProcessEvent::Completed(ProcessOutcome {
                             exit: Some(exit), ..
                         }) => {
-                            return Ok(ExecResult {
-                                stdout,
-                                stderr,
-                                exit,
-                            });
+                            return Ok(capture.into_result(exit));
                         }
                         _ => return Err(protocol_error("exec")),
                     }
@@ -798,5 +823,70 @@ impl ConnectionAccess for Envd {
             }
         })
         .await
+    }
+
+    async fn download_file(&self, path: &str) -> Result<Vec<u8>> {
+        let transport = self.transport().await?;
+        let mut headers = transport.headers.clone();
+        headers.remove("connect-protocol-version");
+        let response = transport
+            .client
+            .get(http::url(&transport.endpoint, &["files"]))
+            .headers(headers)
+            .query(&[("path", path)])
+            .timeout(self.request_timeout)
+            .send()
+            .await
+            .map_err(|error| http::transport(error, "envd", "download_file"))?;
+        let response = http::check(response, "envd", "download_file")?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| http::transport(error, "envd", "download_file"))?;
+        Ok(bytes.to_vec())
+    }
+
+    async fn upload_file(&self, path: &str, data: Vec<u8>) -> Result<()> {
+        let transport = self.transport().await?;
+        let mut headers = transport.headers.clone();
+        headers.remove("connect-protocol-version");
+        let mut boundary = next_multipart_boundary();
+        while data
+            .windows(boundary.len())
+            .any(|window| window == boundary.as_bytes())
+        {
+            boundary = next_multipart_boundary();
+        }
+        let filename = path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("file")
+            .replace(['\\', '"', '\r', '\n'], "_");
+        let mut body = Vec::with_capacity(data.len() + 256);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&data);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let response = transport
+            .client
+            .post(http::url(&transport.endpoint, &["files"]))
+            .headers(headers)
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .query(&[("path", path)])
+            .timeout(self.request_timeout)
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| http::transport(error, "envd", "upload_file"))?;
+        http::check(response, "envd", "upload_file")?;
+        Ok(())
     }
 }

@@ -3,13 +3,13 @@
 //! Authentication is explicit endpoint/TLS/bearer configuration, not implicit CLI login discovery.
 //! Main-process connect/replay is intentionally not offered as arbitrary exec reconnect or history.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use async_trait::async_trait;
 use opensol_core::{
-    Connection, ConnectionCapabilities, CreateOptions, Error, ErrorKind, ExecRequest, ExecResult,
-    ExitStatus, Result, SandboxInfo, SandboxManager, SandboxManagerCapabilities, SandboxRef,
-    SandboxSpec, SandboxState,
+    BoundedOutput, Connection, ConnectionCapabilities, CreateOptions, Error, ErrorKind,
+    ExecRequest, ExecResult, ExitStatus, ExposedEndpoint, Result, SandboxInfo, SandboxManager,
+    SandboxManagerCapabilities, SandboxRef, SandboxSpec, SandboxState,
     raw::{ConnectionAccess, SandboxManagerAccess},
 };
 use tonic::transport::Channel;
@@ -206,7 +206,29 @@ fn sandbox_info(sandbox: native::Sandbox, operation: &str) -> Result<SandboxInfo
         labels: metadata.labels.into_iter().collect(),
         state,
         native_state: native.as_str_name().into(),
+        expires_at: None,
+        idle_timeout_seconds: None,
     })
+}
+
+pub(crate) fn openshell_sandbox_manager_capabilities() -> SandboxManagerCapabilities {
+    SandboxManagerCapabilities {
+        sandbox: opensol_core::SandboxCapabilities {
+            port_exposure: true,
+            ..SandboxManagerCapabilities::BASIC.sandbox
+        },
+        ..SandboxManagerCapabilities::BASIC
+    }
+}
+
+pub(crate) fn openshell_connection_capabilities() -> ConnectionCapabilities {
+    ConnectionCapabilities {
+        stdin: Some(opensol_core::InputConstraints::BYTES),
+        timeout: true,
+        separate_stderr: true,
+        cancellation: opensol_core::ExecCancellation::NoTargetTerminationGuarantee,
+        transfer: None,
+    }
 }
 
 #[async_trait]
@@ -215,7 +237,7 @@ impl SandboxManagerAccess for OpenShellSandboxManager {
         "openshell"
     }
     fn capabilities(&self) -> SandboxManagerCapabilities {
-        SandboxManagerCapabilities::BASIC
+        openshell_sandbox_manager_capabilities()
     }
 
     async fn list(&self) -> Result<Vec<SandboxInfo>> {
@@ -360,6 +382,43 @@ impl SandboxManagerAccess for OpenShellSandboxManager {
             .map_err(|error| grpc::status(error, "openshell", "delete"))?;
         Ok(())
     }
+
+    async fn expose_port(&self, resource: &SandboxRef, port: u16) -> Result<ExposedEndpoint> {
+        let response = self
+            .client
+            .clone()
+            .expose_service(self.config.request(
+                native::ExposeServiceRequest {
+                    workspace_scope: self.scope(),
+                    sandbox: resource.id.clone(),
+                    name: format!("port-{port}"),
+                    target_port: u32::from(port),
+                    domain: false,
+                    request_id: String::new(),
+                    authorization_mode: native::ServiceAuthorizationMode::BearerPassthrough as i32,
+                },
+                "openshell",
+            )?)
+            .await
+            .map_err(|error| grpc::status(error, "openshell", "expose_port"))?
+            .into_inner();
+        if response.url.is_empty() {
+            return Err(response_error("expose_port"));
+        }
+        let is_https = response.url.starts_with("https://");
+        Ok(ExposedEndpoint {
+            url: response.url,
+            headers: BTreeMap::new(),
+            tls_ca: if is_https {
+                self.config
+                    .ca_certificate
+                    .as_ref()
+                    .map(|cert| cert.expose().to_owned())
+            } else {
+                None
+            },
+        })
+    }
 }
 
 /// Completed exec in an existing workspace/name, independent of resource creation.
@@ -401,12 +460,7 @@ impl ConnectionAccess for OpenShellConnection {
         "openshell"
     }
     fn capabilities(&self) -> ConnectionCapabilities {
-        ConnectionCapabilities {
-            stdin: Some(opensol_core::InputConstraints::BYTES),
-            timeout: true,
-            separate_stderr: true,
-            cancellation: opensol_core::ExecCancellation::NoTargetTerminationGuarantee,
-        }
+        openshell_connection_capabilities()
     }
 
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult> {
@@ -470,8 +524,7 @@ impl ConnectionAccess for OpenShellConnection {
                 .await
                 .map_err(|error| grpc::status(error, "openshell", "exec"))?
                 .into_inner();
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
+            let mut capture = BoundedOutput::new(request.max_output_bytes);
             while let Some(event) = stream
                 .message()
                 .await
@@ -479,17 +532,13 @@ impl ConnectionAccess for OpenShellConnection {
             {
                 match event.payload {
                     Some(native::exec_sandbox_event::Payload::Stdout(event)) => {
-                        stdout.extend(event.data)
+                        capture.push_stdout(&event.data)
                     }
                     Some(native::exec_sandbox_event::Payload::Stderr(event)) => {
-                        stderr.extend(event.data)
+                        capture.push_stderr(&event.data)
                     }
                     Some(native::exec_sandbox_event::Payload::Exit(event)) => {
-                        return Ok(ExecResult {
-                            stdout,
-                            stderr,
-                            exit: ExitStatus::code(event.exit_code),
-                        });
+                        return Ok(capture.into_result(ExitStatus::code(event.exit_code)));
                     }
                     None => return Err(response_error("exec")),
                 }

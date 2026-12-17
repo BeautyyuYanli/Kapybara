@@ -8,8 +8,8 @@ use std::{any::Any, sync::Arc};
 use async_trait::async_trait;
 
 use crate::{
-    BackendCapabilities, Connection, CreateOptions, Error, ProcessManager, Result, SandboxManager,
-    SandboxRef,
+    BackendCapabilities, Connection, CreateOptions, Error, FullCapabilities, ProcessManager,
+    Result, SandboxManager, SandboxRef,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +87,11 @@ impl Backend {
         self.access.capabilities()
     }
 
+    /// Aggregated zero-I/O static capabilities across all layers supported by this backend.
+    pub fn inspect_capabilities(&self) -> FullCapabilities {
+        self.access.inspect_capabilities().normalized()
+    }
+
     pub(crate) fn sandboxes(&self) -> Result<SandboxManager> {
         let mut client = self.access.sandboxes()?;
         client.owner = Some(self.clone());
@@ -119,6 +124,15 @@ pub trait BackendConfig: Send + Sync {
 pub trait BackendAccess: Send + Sync {
     fn backend(&self) -> &'static str;
     fn capabilities(&self) -> BackendCapabilities;
+    fn inspect_capabilities(&self) -> FullCapabilities {
+        FullCapabilities {
+            backend_name: self.backend().into(),
+            backend: self.capabilities(),
+            sandbox_manager: None,
+            connection: None,
+            process_manager: None,
+        }
+    }
     fn validate_open(&self, api: Api, target: Option<&SandboxRef>) -> Result<()>;
     fn sandboxes(&self) -> Result<SandboxManager> {
         Err(Error::unsupported(self.backend(), "open_sandboxes"))

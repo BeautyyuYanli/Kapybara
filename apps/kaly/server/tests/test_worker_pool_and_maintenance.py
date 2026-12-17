@@ -37,14 +37,14 @@ from kaly.loop.runner import ThreadLoopRunner
 from kaly.loop.tools import KalyRuntimeToolExecutor
 from kaly.machine.backend import (
     ControlEndpoint,
+    DaemonDialMode,
     ExecResult,
-    MachineBackendCapabilities,
+    MachineCapabilities,
     MachineCreateSpec,
     MachineHandle,
     MachineInspectResult,
     MachineLostError,
     MachineUnavailableError,
-    TransportDialMode,
 )
 from kaly.machine.keepalive import KeepAwakeManager
 from kaly.machine.registry import MachineBackendRegistry
@@ -102,12 +102,23 @@ class FakeEphemeralBackend:
         self.fail_destroy_ids: set[str] = set()
         self.lost_on_idle_stop_ids: set[str] = set()
 
-    def capabilities(self) -> MachineBackendCapabilities:
-        return MachineBackendCapabilities(
-            backend_type=self.backend_type,
+    def capabilities(
+        self,
+        *,
+        profile: Any = None,
+        ownership_mode: Any = None,
+    ) -> MachineCapabilities:
+        del profile, ownership_mode
+        opensol_raw: dict[str, Any] = (
+            {"sandbox_manager": {"sandbox": {"set_timeout": True}}}
+            if self._native_idle_ttl
+            else {}
+        )
+        return MachineCapabilities(
+            ownership_mode="managed",
             sleep_behavior=self._sleep_behavior,  # type: ignore[arg-type]
-            supported_dial_modes=("none",),
-            native_idle_ttl=self._native_idle_ttl,
+            supports_keep_awake=self._sleep_behavior != "never",
+            opensol_raw=opensol_raw,
         )
 
     async def create(self, spec: MachineCreateSpec) -> MachineHandle:
@@ -141,7 +152,7 @@ class FakeEphemeralBackend:
         )
 
     async def get_control_endpoint(
-        self, handle: MachineHandle, *, dial_mode: TransportDialMode | None = None
+        self, handle: MachineHandle, *, dial_mode: DaemonDialMode | None = None
     ) -> ControlEndpoint:
         raise MachineUnavailableError("not supported")
 
@@ -873,9 +884,356 @@ async def test_leader_election_reaper_stage2_stage3_gc_and_idle_stopper(
         # Verify exact Prometheus metric sample values.
         idle_labels = {"backend_type": "fake_docker", "machine_owner_rg_id": rg.resource_group_id}
         assert _metric_sample(metrics, "kaly_machine_idle_stops_total", idle_labels) == 2.0
-        # mc_lost_1 triggered MachineLostError on each of the 3 idle stopper sweeps.
-        assert _metric_sample(metrics, "kaly_machine_lost_total", idle_labels) == 3.0
+        # P1-11: mc_lost_1 is watermarked after its first MachineLostError (no loop on retries).
+        assert _metric_sample(metrics, "kaly_machine_lost_total", idle_labels) == 1.0
     finally:
         await leader_1.stop()
         await leader_2.stop()
+        await keep_awake.aclose()
+
+
+@pytest.mark.asyncio
+async def test_idle_stopper_pagination_failover_watermark_attached_and_per_profile_ttl(
+    pg_database: Database,
+    redis_client: RedisClient,
+) -> None:
+    """Verify P1-11: >50 pagination, failover watermark, managed-vs-attached, per-profile TTL."""
+    from kaly.machine.backend import DaemonDialConfig, MachineBackendProfile
+    from kaly.machine.opensol_runtime import OpenSolMachineRuntime
+
+    class _FlexibleBackend(FakeEphemeralBackend):
+        def __init__(self) -> None:
+            super().__init__(backend_type="flex_ephemeral", sleep_behavior="ephemeral")
+            self.already_stopped_ids: set[str] = set()
+            self.stop_calls: list[str] = []
+
+        def capabilities(
+            self,
+            *,
+            profile: Any = None,
+            ownership_mode: Any = None,
+        ) -> MachineCapabilities:
+            # Default profile is attached (sleep=never), whereas managed machines are ephemeral!
+            eff_mode = ownership_mode or (
+                profile.ownership_mode if profile is not None else "attached"
+            )
+            return MachineCapabilities(
+                ownership_mode=eff_mode,
+                sleep_behavior="never" if eff_mode == "attached" else "ephemeral",
+                supports_keep_awake=eff_mode == "managed",
+            )
+
+        async def stop_idle(self, handle: MachineHandle) -> bool:
+            self.stop_calls.append(handle.machine_id)
+            if handle.machine_id in self.already_stopped_ids:
+                return False
+            self.idle_stopped.append(handle.machine_id)
+            return True
+
+    short_prof = MachineBackendProfile(
+        profile_id="prof_short",
+        backend="flex_ephemeral",
+        ownership_mode="managed",
+        daemon_dial=DaemonDialConfig(mode="none"),
+        idle_stop_ttl_seconds=30,
+    )
+    long_prof = MachineBackendProfile(
+        profile_id="prof_long",
+        backend="flex_ephemeral",
+        ownership_mode="managed",
+        daemon_dial=DaemonDialConfig(mode="none"),
+        idle_stop_ttl_seconds=600,
+    )
+    os_runtime = OpenSolMachineRuntime()
+    os_runtime.register_profile(short_prof, default_for_backend=False)
+    os_runtime.register_profile(long_prof, default_for_backend=False)
+
+    flex = _FlexibleBackend()
+    registry = MachineBackendRegistry(opensol_runtime=os_runtime)
+    registry.register(flex)
+    keep_awake = KeepAwakeManager()
+    leader = LeaderMaintenanceRunner(
+        database=pg_database,
+        registry=registry,
+        keep_awake_manager=keep_awake,
+        redis=redis_client,
+        artifact_store=RecordingPurgeArtifactStore(),
+        idle_stop_ttl_seconds=120,
+    )
+    assert await leader.try_acquire_leadership() is True
+
+    try:
+        now = datetime.now(UTC)
+        old_ts = now - timedelta(seconds=300)
+        recent_for_global_but_idle_for_short_profile = now - timedelta(seconds=60)
+        idle_for_global_but_fresh_for_long_profile = now - timedelta(seconds=200)
+
+        async with pg_database.session() as s:
+            rg = await repositories.create_resource_group(s, namespace="ns_pag")
+            # 1. 55 idle managed machines (exceeds page size 50!)
+            for idx in range(55):
+                mid = f"mc_pag_{idx:03d}"
+                h = MachineHandle(
+                    machine_id=mid,
+                    backend_type="flex_ephemeral",
+                    namespace="ns_pag",
+                    resource_group_id=rg.resource_group_id,
+                    ownership_mode="managed",
+                    sandbox_id=f"sbx_{idx}",
+                )
+                row = await repositories.create_machine(
+                    s,
+                    resource_group_id=rg.resource_group_id,
+                    backend_type="flex_ephemeral",
+                    ownership_mode="managed",
+                    machine_ref=h.to_machine_ref(),
+                    machine_id=mid,
+                )
+                row.last_used_at = old_ts + timedelta(milliseconds=idx)
+
+            # 2. Already-stopped machine (failover: stop_idle returns False -> watermarked).
+            h_done = MachineHandle(
+                machine_id="mc_already_stopped",
+                backend_type="flex_ephemeral",
+                namespace="ns_pag",
+                resource_group_id=rg.resource_group_id,
+                ownership_mode="managed",
+                sandbox_id="sbx_done",
+            )
+            row_done = await repositories.create_machine(
+                s,
+                resource_group_id=rg.resource_group_id,
+                backend_type="flex_ephemeral",
+                ownership_mode="managed",
+                machine_ref=h_done.to_machine_ref(),
+                machine_id="mc_already_stopped",
+            )
+            row_done.last_used_at = old_ts
+            flex.already_stopped_ids.add("mc_already_stopped")
+
+            # 3. Per-profile TTL override: short (30s) stops at 60s; long (600s) skips at 200s.
+            h_short = MachineHandle(
+                machine_id="mc_short_ttl",
+                backend_type="flex_ephemeral",
+                namespace="ns_pag",
+                resource_group_id=rg.resource_group_id,
+                ownership_mode="managed",
+                profile_id=short_prof.profile_id,
+                sandbox_id="sbx_short",
+            )
+            h_long = MachineHandle(
+                machine_id="mc_long_ttl",
+                backend_type="flex_ephemeral",
+                namespace="ns_pag",
+                resource_group_id=rg.resource_group_id,
+                ownership_mode="managed",
+                profile_id=long_prof.profile_id,
+                sandbox_id="sbx_long",
+            )
+            r_short = await repositories.create_machine(
+                s,
+                resource_group_id=rg.resource_group_id,
+                backend_type="flex_ephemeral",
+                ownership_mode="managed",
+                machine_ref=h_short.to_machine_ref(),
+                machine_id="mc_short_ttl",
+            )
+            r_short.last_used_at = recent_for_global_but_idle_for_short_profile
+            r_long = await repositories.create_machine(
+                s,
+                resource_group_id=rg.resource_group_id,
+                backend_type="flex_ephemeral",
+                ownership_mode="managed",
+                machine_ref=h_long.to_machine_ref(),
+                machine_id="mc_long_ttl",
+            )
+            r_long.last_used_at = idle_for_global_but_fresh_for_long_profile
+            await s.commit()
+
+        # Sweep stops all 55 + mc_short_ttl (despite default attached) and skips mc_long_ttl!
+        stopped_all: list[str] = []
+        for _ in range(3):
+            stopped_all.extend(await leader.run_idle_stopper_once(now=now))
+        for idx in range(55):
+            assert f"mc_pag_{idx:03d}" in stopped_all
+        assert "mc_short_ttl" in stopped_all
+        assert "mc_long_ttl" not in stopped_all
+        assert "mc_already_stopped" not in stopped_all
+        # Already-stopped machine was probed ONCE, then watermarked (zero failover inspect storm!).
+        assert flex.stop_calls.count("mc_already_stopped") == 1
+    finally:
+        await leader.stop()
+        await keep_awake.aclose()
+        await os_runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_active_lease_pending_attached_stage3_detach_and_lease_heartbeat(
+    pg_database: Database,
+    redis_client: RedisClient,
+    tmp_path: Path,
+) -> None:
+    """P2-5: active-lease/pending skip, attached exclusion, Stage-3 detach & heartbeat."""
+    from kaly.app import create_worker_runtime
+    from kaly.config import KalySettings
+    from kaly.machine.backend import DaemonDialConfig, MachineBackendProfile
+    from kaly.machine.opensol_runtime import OpenSolMachineRuntime
+
+    class _StatusAwareBackend(FakeEphemeralBackend):
+        def __init__(self) -> None:
+            super().__init__(backend_type="status_ephemeral", sleep_behavior="ephemeral")
+            self.active_leases: set[str] = set()
+            self.pending_ids: set[str] = set()
+            self.detached_ids: list[str] = []
+
+        def has_active_lease(self, machine_id: str) -> bool:
+            return machine_id in self.active_leases
+
+        async def stop_idle_status(self, handle: MachineHandle) -> str:
+            if handle.machine_id in self.pending_ids:
+                return "pending"
+            if handle.machine_id in self.active_leases:
+                return "busy"
+            self.idle_stopped.append(handle.machine_id)
+            return "stopped"
+
+        async def detach(self, handle: MachineHandle) -> None:
+            self.detached_ids.append(handle.machine_id)
+
+    backend = _StatusAwareBackend()
+    registry = MachineBackendRegistry()
+    registry.register(backend)
+    keep_awake = KeepAwakeManager()
+    art_store = RecordingPurgeArtifactStore()
+    leader = LeaderMaintenanceRunner(
+        database=pg_database,
+        registry=registry,
+        keep_awake_manager=keep_awake,
+        redis=redis_client,
+        artifact_store=art_store,
+        idle_stop_ttl_seconds=60,
+    )
+    assert await leader.try_acquire_leadership() is True
+
+    try:
+        now = datetime.now(UTC)
+        old_ts = now - timedelta(seconds=300)
+
+        async with pg_database.session() as s:
+            rg = await repositories.create_resource_group(s, namespace="ns_maint_p25")
+            rg_tomb = await repositories.create_resource_group(s, namespace="ns_maint_tomb")
+            for mid, omode in (
+                ("mc_leased", "managed"),
+                ("mc_pending", "managed"),
+                ("mc_attached_idle", "attached"),
+            ):
+                h = MachineHandle(
+                    machine_id=mid,
+                    backend_type="status_ephemeral",
+                    namespace="ns_maint_p25",
+                    resource_group_id=rg.resource_group_id,
+                    ownership_mode=omode,  # type: ignore[arg-type]
+                    sandbox_id=f"sbx_{mid}",
+                )
+                row = await repositories.create_machine(
+                    s,
+                    resource_group_id=rg.resource_group_id,
+                    backend_type="status_ephemeral",
+                    ownership_mode=omode,  # type: ignore[arg-type]
+                    machine_ref=h.to_machine_ref(),
+                    machine_id=mid,
+                )
+                row.last_used_at = old_ts
+
+            # Attached machine inside a tombstoned RG -> Stage-3 GC MUST detach, NEVER destroy!
+            h_tomb_att = MachineHandle(
+                machine_id="mc_tomb_attached",
+                backend_type="status_ephemeral",
+                namespace="ns_maint_tomb",
+                resource_group_id=rg_tomb.resource_group_id,
+                ownership_mode="attached",
+                sandbox_id="sbx_tomb_att",
+            )
+            await repositories.create_machine(
+                s,
+                resource_group_id=rg_tomb.resource_group_id,
+                backend_type="status_ephemeral",
+                ownership_mode="attached",
+                machine_ref=h_tomb_att.to_machine_ref(),
+                machine_id=h_tomb_att.machine_id,
+            )
+            await repositories.create_tombstone(
+                s,
+                scope_type="resource_group",
+                scope_id=rg_tomb.resource_group_id,
+            )
+            await s.commit()
+
+        backend.active_leases.add("mc_leased")
+        backend.pending_ids.add("mc_pending")
+
+        # Sweep 1: leased & pending & attached are ALL skipped; NONE watermarked!
+        assert await leader.run_idle_stopper_once(now=now) == []
+        assert backend.idle_stopped == []
+
+        # Release lease & settle pending -> BOTH now stop cleanly on next sweep!
+        backend.active_leases.clear()
+        backend.pending_ids.clear()
+        stopped = await leader.run_idle_stopper_once(now=now)
+        assert sorted(stopped) == ["mc_leased", "mc_pending"]
+        assert "mc_attached_idle" not in stopped
+
+        # Stage-3 GC detaches mc_tomb_attached (NEVER destroys it) and purges tombstone!
+        gc = await leader.run_machine_and_tombstone_gc_once(now=now)
+        assert "mc_tomb_attached" in backend.detached_ids
+        assert "mc_tomb_attached" not in backend.destroyed
+        assert ("resource_group", rg_tomb.resource_group_id) in gc.purged_tombstones
+
+        # Verify create_worker_runtime wires _touch_machine_on_lease_heartbeat updating PG!
+        local_root = tmp_path / "hb_local"
+        rt = OpenSolMachineRuntime(
+            profiles={
+                "local": MachineBackendProfile(
+                    profile_id="hb_local",
+                    backend="local",
+                    ownership_mode="managed",
+                    opensol_config={},
+                    local_root=str(local_root),
+                    daemon_dial=DaemonDialConfig(mode="none"),
+                )
+            },
+            default_local_root=str(local_root),
+        )
+        reg_hb = MachineBackendRegistry(opensol_runtime=rt)
+        settings = KalySettings(mode="worker", machine_local_root=str(local_root))
+        worker_rt = create_worker_runtime(
+            settings,
+            database=pg_database,
+            redis=redis_client,
+            registry=reg_hb,
+            enable_machine_rpc=False,
+        )
+        try:
+            async with pg_database.session() as s:
+                rg_hb = await repositories.create_resource_group(s, namespace="ns_hb")
+                m_hb = await repositories.create_machine(
+                    s,
+                    resource_group_id=rg_hb.resource_group_id,
+                    backend_type="local",
+                    machine_ref="opensol://local/hb",
+                    machine_id="mc_hb_touch",
+                )
+                m_hb.last_used_at = old_ts
+                await s.commit()
+
+            assert rt._on_lease_heartbeat is not None
+            await rt._on_lease_heartbeat("mc_hb_touch")
+            async with pg_database.session() as s:
+                refreshed = await repositories.get_machine(s, "mc_hb_touch")
+                assert refreshed is not None
+                assert refreshed.last_used_at > old_ts
+        finally:
+            await worker_rt.stop()
+    finally:
+        await leader.stop()
         await keep_awake.aclose()

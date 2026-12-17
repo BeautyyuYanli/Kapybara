@@ -99,20 +99,7 @@ impl Pueue {
     }
 
     fn output_capabilities(&self) -> OutputCapabilities {
-        let readable = self.config.pueue_directory.is_some();
-        OutputCapabilities {
-            read: readable,
-            tail: readable,
-            read_channels: if readable {
-                vec![OutputChannel::Combined]
-            } else {
-                vec![]
-            },
-            subscribe: SubscriptionSources {
-                initial: None,
-                reconnect: Some(subscription_delivery()),
-            },
-        }
+        pueue_output_capabilities(self.config.pueue_directory.is_some())
     }
 
     fn command(&self, args: Vec<String>) -> Command {
@@ -139,6 +126,7 @@ impl Pueue {
                 command: self.command(args),
                 stdin: Vec::new(),
                 timeout,
+                max_output_bytes: None,
             })
             .await
             .map_err(|mut error| {
@@ -389,6 +377,60 @@ fn subscription_delivery() -> SubscriptionDelivery {
     }
 }
 
+fn pueue_output_capabilities(readable: bool) -> OutputCapabilities {
+    OutputCapabilities {
+        read: readable,
+        tail: readable,
+        read_channels: if readable {
+            vec![OutputChannel::Combined]
+        } else {
+            vec![]
+        },
+        subscribe: SubscriptionSources {
+            initial: None,
+            reconnect: Some(subscription_delivery()),
+        },
+    }
+}
+
+pub(crate) fn pueue_process_manager_capabilities(readable: bool) -> ProcessManagerCapabilities {
+    ProcessManagerCapabilities {
+        probe: true,
+        list: true,
+        spawn_modes: vec![
+            SpawnMode {
+                pty: false,
+                stdin: false,
+            },
+            SpawnMode {
+                pty: false,
+                stdin: true,
+            },
+        ],
+        process: ProcessCapabilities {
+            pause: true,
+            start: true,
+            restart: true,
+            kill: Some(KillEffect::RequestTermination),
+            remove: true,
+            input: Some(ProcessInputCapabilities {
+                constraints: InputConstraints {
+                    content: InputContent::Utf8WithoutNul,
+                    max_bytes: None,
+                },
+                close: false,
+            }),
+            supported_signals: vec![Signal::Interrupt, Signal::Kill, Signal::Terminate],
+            detached: true,
+            reconnect: true,
+            completion: CompletionKind::NativeTask,
+            ..Default::default()
+        },
+        output: pueue_output_capabilities(readable),
+        ..Default::default()
+    }
+}
+
 #[async_trait]
 impl ProcessManagerAccess for Pueue {
     fn backend(&self) -> &'static str {
@@ -396,41 +438,7 @@ impl ProcessManagerAccess for Pueue {
     }
 
     fn capabilities(&self) -> ProcessManagerCapabilities {
-        ProcessManagerCapabilities {
-            probe: true,
-            list: true,
-            spawn_modes: vec![
-                SpawnMode {
-                    pty: false,
-                    stdin: false,
-                },
-                SpawnMode {
-                    pty: false,
-                    stdin: true,
-                },
-            ],
-            process: ProcessCapabilities {
-                pause: true,
-                start: true,
-                restart: true,
-                kill: Some(KillEffect::RequestTermination),
-                remove: true,
-                input: Some(ProcessInputCapabilities {
-                    constraints: InputConstraints {
-                        content: InputContent::Utf8WithoutNul,
-                        max_bytes: None,
-                    },
-                    close: false,
-                }),
-                supported_signals: vec![Signal::Interrupt, Signal::Kill, Signal::Terminate],
-                detached: true,
-                reconnect: true,
-                completion: CompletionKind::NativeTask,
-                ..Default::default()
-            },
-            output: self.output_capabilities(),
-            ..Default::default()
-        }
+        pueue_process_manager_capabilities(self.config.pueue_directory.is_some())
     }
 
     fn output_access(&self) -> Option<Arc<dyn OutputAccess>> {
@@ -547,6 +555,7 @@ impl ProcessManagerAccess for Pueue {
                 command: self.command(args),
                 stdin: Vec::new(),
                 timeout: Some(self.config.request_timeout),
+                max_output_bytes: None,
             })
             .await
             .map_err(|mut error| {

@@ -7,16 +7,18 @@ All schemas reflect Design 05 §1 and maintain 100% wire compatibility with
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kaly.egress.router import ActorRef, MessageContent
+from kaly.machine.backend import RequestedForkFidelity
 from kaly.storage.models import (
     ChannelDispatchPolicy,
     ChannelMemberRole,
     DeliveryWhen,
     MachineAccessMode,
+    MachineOwnershipMode,
     MessageKind,
     MessageOrigin,
     MountPermissions,
@@ -286,22 +288,60 @@ class ResolvePendingActionRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class MachineSourceFromMachineInput(BaseModel):
+    """Unified creation source deriving directly from an existing Machine."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["machine"]
+    machine_id: str = Field(min_length=1)
+    fidelity: RequestedForkFidelity = "auto"
+
+
+class MachineSourceFromSnapshotInput(BaseModel):
+    """Unified creation source deriving from an immutable logical Snapshot."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["snapshot"]
+    snapshot_id: str = Field(min_length=1)
+
+
+MachineSourceInput = Annotated[
+    MachineSourceFromMachineInput | MachineSourceFromSnapshotInput,
+    Field(discriminator="kind"),
+]
+
+
 class CreateMachineRequest(BaseModel):
     """Request payload for ``POST /v3/resource-groups/{group_id}/machines``.
 
     Uses ``extra="forbid"`` to reject removed legacy fields (such as
-    ``existing_workspace_ref``; Design 05 §1.2) with HTTP ``422``.
+    ``snapshot_ref`` or ``existing_workspace_ref``) with HTTP ``422``.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     backend_type: str = Field(min_length=1)
-    snapshot_ref: str | None = None
+    ownership_mode: MachineOwnershipMode = "managed"
+    source: MachineSourceInput | None = None
     access_mode: MachineAccessMode = "concurrent"
     allow_cross_group_mount: bool = False
     keep_awake_seconds: int | None = Field(default=None, ge=0)
     machine_id: str | None = None
     options: dict[str, Any] | None = None
+
+
+class ForkMachineRequest(BaseModel):
+    """Request payload for ``POST /v3/machines/{machine_id}/fork``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fidelity: RequestedForkFidelity = "auto"
+    target_resource_group_id: str | None = None
+    keep_awake_seconds: int | None = Field(default=None, ge=0)
+    machine_id: str | None = None
+    allow_cross_group_mount: bool = False
 
 
 class ExecMachineRequest(BaseModel):
@@ -345,6 +385,9 @@ class MachineFilesWriteRequest(BaseModel):
 class CreateSnapshotRequest(BaseModel):
     """Optional request payload for ``POST /v3/machines/{machine_id}/snapshots``."""
 
+    model_config = ConfigDict(extra="forbid")
+
+    fidelity: RequestedForkFidelity = "auto"
     label: str | None = None
     metadata: dict[str, Any] | None = None
 
@@ -404,10 +447,14 @@ __all__ = [
     "DeleteChannelMemberRequest",
     "DeliverMessageRequest",
     "ExecMachineRequest",
+    "ForkMachineRequest",
     "KeepAwakeMachineRequest",
     "MachineFilesListRequest",
     "MachineFilesReadRequest",
     "MachineFilesWriteRequest",
+    "MachineSourceFromMachineInput",
+    "MachineSourceFromSnapshotInput",
+    "MachineSourceInput",
     "MessageContentInput",
     "MountMachineRequest",
     "PatchChannelRequest",

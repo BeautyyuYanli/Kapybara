@@ -204,6 +204,20 @@ class KapyArtifactStore(ArtifactStore):
             artifact_uri=artifact_uri,
         )
 
+    async def delete_blob(
+        self,
+        *,
+        namespace: str,
+        artifact_uri: str,
+        resource_group_id: str | None = None,
+    ) -> bool:
+        """Delete a single artifact blob scoped to ``namespace`` (delegates to local_fs or s3)."""
+        return await self._store.delete_blob(
+            namespace=namespace,
+            artifact_uri=artifact_uri,
+            resource_group_id=resource_group_id,
+        )
+
     async def purge_scope(self, *, scope_type: TombstoneScopeType, scope_id: str) -> None:
         """Physically purge all blobs matching a Stage 3 tombstone scope."""
         await self._store.purge_scope(scope_type=scope_type, scope_id=scope_id)

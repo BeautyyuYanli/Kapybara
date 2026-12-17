@@ -46,9 +46,11 @@ _STRICT_ALLOWED_JSON_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/v3/threads/th_1/actions/act_1/deny"),
         ("POST", "/v3/threads/th_1/actions/act_1/cancel"),
         ("POST", "/v3/threads/th_1/archive"),
+        ("GET", "/v3/machine-backends"),
         ("POST", "/v3/resource-groups/rg_1/machines"),
         ("GET", "/v3/resource-groups/rg_1/machines"),
         ("GET", "/v3/machines/m_1"),
+        ("POST", "/v3/machines/m_1/fork"),
         ("POST", "/v3/machines/m_1/exec"),
         ("POST", "/v3/machines/m_1/keep-awake"),
         ("POST", "/v3/machines/m_1/files/list"),
@@ -439,14 +441,33 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             json_body={"cascade_channel": False},
         )
 
-        # Machines & Snapshots
+        # Machines, Backends & Snapshots
+        _assert_proxied(
+            client,
+            calls,
+            method="GET",
+            api_path="/api/machine-backends",
+            expected_v3_path="/v3/machine-backends",
+        )
         _assert_proxied(
             client,
             calls,
             method="POST",
             api_path="/api/resource-groups/rg_1/machines",
             expected_v3_path="/v3/resource-groups/rg_1/machines",
-            json_body={"backend_type": "docker"},
+            json_body={
+                "backend_type": "docker",
+                "ownership_mode": "managed",
+                "source": {"kind": "snapshot", "snapshot_id": "snap_1"},
+            },
+        )
+        _assert_proxied(
+            client,
+            calls,
+            method="POST",
+            api_path="/api/machines/m_1/fork",
+            expected_v3_path="/v3/machines/m_1/fork",
+            json_body={"fidelity": "filesystem_only"},
         )
         _assert_proxied(
             client,
@@ -542,6 +563,14 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             method="DELETE",
             api_path="/api/snapshots/snap_1",
             expected_v3_path="/v3/snapshots/snap_1",
+        )
+        _assert_proxied(
+            client,
+            calls,
+            method="DELETE",
+            api_path="/api/snapshots/snap_1",
+            expected_v3_path="/v3/snapshots/snap_1",
+            params=[("backend_type", "docker")],
         )
         snap_204 = client.delete("/api/snapshots/snap_204")
         assert snap_204.status_code == 200

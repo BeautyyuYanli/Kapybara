@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import re
@@ -31,6 +33,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import anyio
 import httpx
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
@@ -40,7 +43,7 @@ from prometheus_client import (
     generate_latest,
 )
 
-from kaly.storage.ids import new_id
+from kaly.storage.ids import new_artifact_uri, new_id
 
 from .protocols import (
     AdmissionDeniedError,
@@ -48,6 +51,7 @@ from .protocols import (
     AdmissionRequest,
     AdmissionResult,
     AdmissionTransientError,
+    ArtifactStore,
 )
 
 logger = logging.getLogger(__name__)
@@ -71,9 +75,11 @@ class ManagedAsyncClient:
         *,
         client: httpx.AsyncClient | None = None,
         timeout: httpx.Timeout,
+        verify: Any = True,
     ) -> None:
         self._external_client = client
         self._timeout = timeout
+        self._verify = verify
         self._owned_client: httpx.AsyncClient | None = None
 
     def get(self) -> httpx.AsyncClient:
@@ -81,7 +87,7 @@ class ManagedAsyncClient:
         if self._external_client is not None:
             return self._external_client
         if self._owned_client is None:
-            self._owned_client = httpx.AsyncClient(timeout=self._timeout)
+            self._owned_client = httpx.AsyncClient(timeout=self._timeout, verify=self._verify)
         return self._owned_client
 
     async def aclose(self) -> None:
@@ -89,6 +95,129 @@ class ManagedAsyncClient:
         if self._owned_client is not None:
             await self._owned_client.aclose()
             self._owned_client = None
+
+
+_LOCAL_FS_MISSING = object()
+
+
+def _get_local_blob_io(artifact_store: ArtifactStore, attr: str) -> Callable[..., Any] | None:
+    """Return local direct blob I/O method only when the store is actually backed by local FS.
+
+    Wrappers such as ``KapyArtifactStore`` expose ``write_blob``/``read_blob`` methods on the
+    class even when configured for ``s3``, while exposing ``local_fs_store = None``. Skipping
+    the local fast path when ``local_fs_store is None`` routes S3 wrappers cleanly through
+    ``issue_upload_url`` / ``issue_download_url``.
+    """
+    if getattr(artifact_store, "local_fs_store", _LOCAL_FS_MISSING) is None:
+        return None
+    fn = getattr(artifact_store, attr, None)
+    return fn if callable(fn) else None
+
+
+async def write_artifact_blob(
+    artifact_store: ArtifactStore,
+    *,
+    namespace: str,
+    resource_group_id: str,
+    data: bytes,
+    filename: str,
+    mime: str,
+    http_client: httpx.AsyncClient,
+) -> str:
+    """Persist ``data`` to ``artifact_store`` (local direct I/O or presigned URL upload)."""
+    local_writer = _get_local_blob_io(artifact_store, "write_blob")
+    if local_writer is not None:
+        artifact_uri = new_artifact_uri()
+        artifact_id = artifact_uri.removeprefix("artifact://")
+        await anyio.to_thread.run_sync(
+            functools.partial(
+                local_writer,
+                namespace=namespace,
+                resource_group_id=resource_group_id,
+                artifact_id=artifact_id,
+                data=data,
+                filename=filename,
+                mime=mime,
+            )
+        )
+        return artifact_uri
+
+    descriptor = await artifact_store.issue_upload_url(
+        namespace=namespace,
+        resource_group_id=resource_group_id,
+        filename=filename,
+        mime=mime,
+    )
+    artifact_uri = descriptor["artifact_uri"]
+    upload_url = descriptor["upload_url"]
+    method = descriptor.get("method", "PUT").upper()
+    resp = await http_client.request(
+        method,
+        upload_url,
+        content=data,
+        headers={"Content-Type": mime},
+    )
+    resp.raise_for_status()
+    return artifact_uri
+
+
+async def read_artifact_blob(
+    artifact_store: ArtifactStore,
+    *,
+    namespace: str,
+    artifact_uri: str,
+    http_client: httpx.AsyncClient,
+) -> tuple[bytes, dict[str, Any]]:
+    """Read ``artifact_uri`` from ``artifact_store`` scoped strictly to ``namespace``."""
+    local_reader = _get_local_blob_io(artifact_store, "read_blob")
+    if local_reader is not None:
+        raw = await anyio.to_thread.run_sync(
+            functools.partial(
+                local_reader,
+                namespace=namespace,
+                artifact_uri=artifact_uri,
+            )
+        )
+        data_bytes, meta = raw  # type: ignore[misc]
+        return bytes(data_bytes), dict(meta) if isinstance(meta, Mapping) else {}
+
+    download_url = await artifact_store.issue_download_url(
+        namespace=namespace,
+        artifact_uri=artifact_uri,
+    )
+    resp = await http_client.get(download_url)
+    if resp.status_code == 404:
+        raise FileNotFoundError(f"Artifact '{artifact_uri}' not found in namespace '{namespace}'")
+    resp.raise_for_status()
+    return resp.content, {"mime": resp.headers.get("content-type", "application/octet-stream")}
+
+
+async def delete_artifact_blob(
+    artifact_store: ArtifactStore,
+    *,
+    namespace: str,
+    artifact_uri: str,
+    resource_group_id: str | None = None,
+) -> bool | None:
+    """Delete a single artifact blob when supported by ``artifact_store``.
+
+    Returns ``True`` if deleted, ``False`` if already absent, or ``None`` if the store
+    does not implement single-artifact deletion (or raises ``NotImplementedError``).
+    """
+    deleter = getattr(artifact_store, "delete_blob", None)
+    if not callable(deleter):
+        return None
+    try:
+        res = deleter(
+            namespace=namespace,
+            artifact_uri=artifact_uri,
+            resource_group_id=resource_group_id,
+        )
+        if inspect.isawaitable(res):
+            return bool(await res)
+        return bool(res)
+    except NotImplementedError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -911,10 +1040,13 @@ __all__ = [
     "ManagedAsyncClient",
     "KalyMetrics",
     "compute_backoff_seconds",
+    "delete_artifact_blob",
     "is_sensitive_key",
+    "read_artifact_blob",
     "render_prometheus_metrics",
     "sanitize_history_for_provider_switch",
     "scrub_telemetry_attributes",
     "sign_webhook_payload",
     "verify_webhook_signature",
+    "write_artifact_blob",
 ]

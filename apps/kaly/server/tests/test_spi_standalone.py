@@ -1006,6 +1006,145 @@ async def test_s3_artifact_store_independent_sigv4_vectors_multi_prefix_purge_an
         )
 
 
+@pytest.mark.asyncio
+async def test_s3_delete_blob_and_delete_artifact_blob_plumbing() -> None:
+    """P1-2: S3ArtifactStore.delete_blob (cache/fallback/RG/missing) & delete_artifact_blob."""
+    from kaly.spi.plumbing import delete_artifact_blob
+
+    s3_objects: set[str] = {
+        "org/artifacts/ns_a/rg_1/01900000-0000-7000-8000-000000000010",
+        "org/artifacts/ns_a/rg_2/01900000-0000-7000-8000-000000000020",
+    }
+    list_prefixes: list[str] = []
+    deleted_keys: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.params.get("list-type") == "2":
+            pref = request.url.params.get("prefix", "")
+            list_prefixes.append(pref)
+            items = "".join(
+                f"<Contents><Key>{k}</Key></Contents>"
+                for k in sorted(s3_objects)
+                if k.startswith(pref)
+            )
+            return httpx.Response(
+                200,
+                text=f"<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>",
+            )
+        if request.method == "DELETE" and request.url.path.startswith("/kaly-del/"):
+            key = request.url.path.removeprefix("/kaly-del/")
+            deleted_keys.append(key)
+            s3_objects.discard(key)
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        store = S3ArtifactStore(
+            bucket="kaly-del",
+            region="us-east-1",
+            access_key_id="AKIADEL",
+            secret_access_key="secret-del",
+            endpoint_url="http://minio.local:9000",
+            prefix="org/artifacts",
+            client=client,
+        )
+
+        # 1. Cache-hit delete (no ListObjectsV2 call!) + cache eviction afterwards
+        up = await store.issue_upload_url(
+            namespace="ns_a", resource_group_id="rg_1", filename="c.bin", mime="application/zstd"
+        )
+        s3_objects.add(up["key"])
+        # RG mismatch against cached key falls back to rg_other prefix -> returns False!
+        assert (
+            await store.delete_blob(
+                namespace="ns_a", artifact_uri=up["artifact_uri"], resource_group_id="rg_other"
+            )
+            is False
+        )
+        assert up["key"] in s3_objects
+        list_prefixes.clear()
+
+        assert (
+            await store.delete_blob(
+                namespace="ns_a", artifact_uri=up["artifact_uri"], resource_group_id="rg_1"
+            )
+            is True
+        )
+        assert list_prefixes == []
+        assert deleted_keys == [up["key"]]
+        # Key evicted from cache -> issue_download_url now raises FileNotFoundError
+        with pytest.raises(FileNotFoundError):
+            await store.issue_download_url(namespace="ns_a", artifact_uri=up["artifact_uri"])
+
+        # 2. Uncached prefix-list fallback deletes target & leaves sibling RG intact
+        uncached_uri = "artifact://01900000-0000-7000-8000-000000000010"
+        assert (
+            await store.delete_blob(
+                namespace="ns_a", artifact_uri=uncached_uri, resource_group_id="rg_1"
+            )
+            is True
+        )
+        assert "org/artifacts/ns_a/rg_1/" in list_prefixes
+        assert "org/artifacts/ns_a/rg_2/01900000-0000-7000-8000-000000000020" in s3_objects
+
+        # 3. Missing key returns False
+        assert (
+            await store.delete_blob(
+                namespace="ns_a",
+                artifact_uri="artifact://01900000-0000-7000-8000-000000009999",
+                resource_group_id="rg_1",
+            )
+            is False
+        )
+
+    # 4. delete_artifact_blob plumbing branches: sync, coroutine, custom Awaitable,
+    #    NotImplementedError, and missing method.
+    class _SyncStore:
+        def delete_blob(self, **_kw: Any) -> bool:
+            return True
+
+    class _CoroStore:
+        async def delete_blob(self, **_kw: Any) -> bool:
+            return False
+
+    class _CustomAwaitable:
+        def __await__(self) -> Any:
+            async def _go() -> bool:
+                return True
+
+            return _go().__await__()
+
+    class _AwaitableStore:
+        def delete_blob(self, **_kw: Any) -> _CustomAwaitable:
+            return _CustomAwaitable()
+
+    class _NotImplSyncStore:
+        def delete_blob(self, **_kw: Any) -> bool:
+            raise NotImplementedError
+
+    class _NotImplAsyncStore:
+        async def delete_blob(self, **_kw: Any) -> bool:
+            raise NotImplementedError
+
+    class _MissingMethodStore:
+        pass
+
+    for store_obj, expected in (
+        (_SyncStore(), True),
+        (_CoroStore(), False),
+        (_AwaitableStore(), True),
+        (_NotImplSyncStore(), None),
+        (_NotImplAsyncStore(), None),
+        (_MissingMethodStore(), None),
+    ):
+        res = await delete_artifact_blob(
+            store_obj,  # type: ignore[arg-type]
+            namespace="n",
+            artifact_uri="artifact://a",
+        )
+        assert res is expected
+
+
 async def test_webhook_sink_delivery_and_otel_telemetry_sink_observability(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

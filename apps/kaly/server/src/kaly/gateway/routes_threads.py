@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from kaly.egress.router import serialize_thread_event
+from kaly.machine.registry import extract_static_machine_capabilities
 from kaly.storage import repositories
 from kaly.storage.errors import ConflictError, NotFoundError
 from kaly.storage.models import (
@@ -45,6 +46,7 @@ from .deps import (
     GatewayDepsDep,
     best_effort_retire_machines,
     publish_cancel_nudges,
+    publish_keep_awake_cancel,
     publish_subscription_control,
     safe_publish_json,
 )
@@ -107,6 +109,8 @@ def serialize_thread_mount(mount: ThreadMachine, machine: Machine | None) -> dic
     }
     if machine is not None:
         data["backend_type"] = machine.backend_type
+        data["ownership_mode"] = machine.ownership_mode
+        data["parent_machine_id"] = machine.parent_machine_id
         data["base_snapshot_id"] = machine.base_snapshot_id
         data["status"] = machine.status
         data["access_mode"] = machine.access_mode
@@ -115,6 +119,7 @@ def serialize_thread_mount(mount: ThreadMachine, machine: Machine | None) -> dic
         data["awake_until"] = (
             machine.awake_until.isoformat() if machine.awake_until is not None else None
         )
+        data["capabilities"] = extract_static_machine_capabilities(machine)
     return data
 
 
@@ -291,13 +296,7 @@ async def unmount_thread_machine(
     session: DbSessionDep,
 ) -> dict[str, Any]:
     """Detach a ``Machine`` mount from a ``Thread`` without destroying the Machine."""
-    exists = (
-        await session.execute(
-            select(col(Thread.thread_id)).where(col(Thread.thread_id) == thread_id)
-        )
-    ).scalar_one_or_none()
-    if exists is None:
-        raise NotFoundError(f"Thread '{thread_id}' not found", details={"thread_id": thread_id})
+    await _require_thread_guard(session, thread_id, reject_archived=False)
     removed = await repositories.unmount_machine(
         session, thread_id=thread_id, machine_id=machine_id
     )
@@ -504,6 +503,10 @@ async def archive_thread(
             channel_ids=(thread.channel_id,),
         )
     await best_effort_retire_machines(deps.machine_dispatcher, retired_machines)
+    if retired_machines:
+        await publish_keep_awake_cancel(
+            deps.redis, [m.machine_id for m in retired_machines]
+        )
 
     return {
         "thread_id": thread.thread_id,

@@ -134,6 +134,34 @@ fn output_response(program: &str, pty: bool, completion: Option<Arc<Notify>>) ->
     let mut bytes = process_event(protocol::process_event::Event::Start(
         protocol::process_event::StartEvent { pid: 42 },
     ));
+    if program == "stderr-first" {
+        bytes.extend(process_event(protocol::process_event::Event::Data(
+            protocol::process_event::DataEvent {
+                output: Some(protocol::process_event::data_event::Output::Stderr(
+                    b"ERR!".to_vec(),
+                )),
+            },
+        )));
+        bytes.extend(process_event(protocol::process_event::Event::Data(
+            protocol::process_event::DataEvent {
+                output: Some(protocol::process_event::data_event::Output::Stdout(
+                    b"0123456789ab".to_vec(),
+                )),
+            },
+        )));
+        bytes.extend(process_event(protocol::process_event::Event::End(
+            protocol::process_event::EndEvent {
+                exit_code: 0,
+                exited: true,
+                status: "exited".into(),
+                error: None,
+            },
+        )));
+        return Response::builder()
+            .header("content-type", "application/connect+proto")
+            .body(Body::from(bytes))
+            .unwrap();
+    }
     if program == "bad-first" {
         bytes.clear();
     }
@@ -713,41 +741,63 @@ async fn envd_native_framing_bytes_and_finite_stdin() {
             command,
             stdin: vec![0, 0xff, 7],
             timeout: Some(Duration::from_secs(2)),
+            max_output_bytes: None,
         })
         .await
         .unwrap();
     assert_eq!(result.stdout, [0xff, 0, b'O']);
     assert_eq!(result.stderr, b"error");
     assert_eq!(result.exit.code, Some(7));
-    let records = fixture.records.lock().unwrap();
-    let start = records
-        .iter()
-        .find(|record| record.path.ends_with("/Start"))
+    {
+        let records = fixture.records.lock().unwrap();
+        let start = records
+            .iter()
+            .find(|record| record.path.ends_with("/Start"))
+            .unwrap();
+        let message = protocol::StartRequest::decode(&start.body[5..]).unwrap();
+        let config = message.process.unwrap();
+        assert_eq!(config.cmd, "program");
+        assert_eq!(config.args, ["' $()", ""]);
+        assert_eq!(config.cwd.as_deref(), Some("/work"));
+        assert_eq!(config.envs["KEY"], "value");
+        assert_eq!(message.stdin, Some(true));
+        assert_eq!(start.headers["authorization"], "Basic dXNlcjo=");
+        let input = records
+            .iter()
+            .find(|record| record.path.ends_with("/SendInput"))
+            .unwrap();
+        let input = protocol::SendInputRequest::decode(input.body.as_slice()).unwrap();
+        assert_selector(input.process);
+        assert_eq!(
+            input.input.unwrap().input,
+            Some(protocol::process_input::Input::Stdin(vec![0, 0xff, 7]))
+        );
+        let close = records
+            .iter()
+            .find(|record| record.path.ends_with("/CloseStdin"))
+            .unwrap();
+        let close = protocol::CloseStdinRequest::decode(close.body.as_slice()).unwrap();
+        assert_selector(close.process);
+    }
+
+    // Bounded max_output_bytes truncation across stdout + stderr on envd exec.
+    // Emit stderr BEFORE stdout so streaming adapter BoundedOutput is discriminated from core's
+    // stdout-first post-hoc limit (4B stderr + 12B stdout under limit 6 -> stderr=b"ERR!", stdout=b"01").
+    let bounded = envd
+        .connection()
+        .exec(ExecRequest {
+            command: Command::new("stderr-first", [] as [&str; 0]),
+            stdin: Vec::new(),
+            timeout: Some(Duration::from_secs(2)),
+            max_output_bytes: Some(6),
+        })
+        .await
         .unwrap();
-    let message = protocol::StartRequest::decode(&start.body[5..]).unwrap();
-    let config = message.process.unwrap();
-    assert_eq!(config.cmd, "program");
-    assert_eq!(config.args, ["' $()", ""]);
-    assert_eq!(config.cwd.as_deref(), Some("/work"));
-    assert_eq!(config.envs["KEY"], "value");
-    assert_eq!(message.stdin, Some(true));
-    assert_eq!(start.headers["authorization"], "Basic dXNlcjo=");
-    let input = records
-        .iter()
-        .find(|record| record.path.ends_with("/SendInput"))
-        .unwrap();
-    let input = protocol::SendInputRequest::decode(input.body.as_slice()).unwrap();
-    assert_selector(input.process);
-    assert_eq!(
-        input.input.unwrap().input,
-        Some(protocol::process_input::Input::Stdin(vec![0, 0xff, 7]))
-    );
-    let close = records
-        .iter()
-        .find(|record| record.path.ends_with("/CloseStdin"))
-        .unwrap();
-    let close = protocol::CloseStdinRequest::decode(close.body.as_slice()).unwrap();
-    assert_selector(close.process);
+    assert!(bounded.truncated);
+    assert_eq!(bounded.stderr, b"ERR!");
+    assert_eq!(bounded.stdout, b"01");
+    assert_eq!(bounded.stdout.len() + bounded.stderr.len(), 6);
+    assert!(bounded.exit.success());
 }
 
 #[tokio::test]
@@ -1025,6 +1075,7 @@ async fn envd_exec_preserves_native_exit_when_input_target_has_expired() {
                 command: Command::new("program", Vec::<String>::new()),
                 stdin: vec![0, 0xff, 7],
                 timeout: Some(Duration::from_secs(2)),
+                max_output_bytes: None,
             })
             .await
             .unwrap();
@@ -1048,6 +1099,7 @@ async fn envd_input_not_found_requires_valid_bounded_completion() {
                 command: Command::new(program, Vec::<String>::new()),
                 stdin: vec![0, 0xff],
                 timeout: Some(Duration::from_secs(2)),
+                max_output_bytes: None,
             })
             .await
             .unwrap_err();
@@ -1063,6 +1115,7 @@ async fn envd_input_not_found_requires_valid_bounded_completion() {
             command: Command::new("never", Vec::<String>::new()),
             stdin: vec![0, 0xff],
             timeout: None,
+            max_output_bytes: None,
         }),
     )
     .await
@@ -1085,6 +1138,7 @@ async fn envd_exec_does_not_hide_other_unary_input_failures_behind_exit() {
                 command: Command::new("program", Vec::<String>::new()),
                 stdin: vec![0, 0xff],
                 timeout: Some(Duration::from_secs(2)),
+                max_output_bytes: None,
             })
             .await
             .unwrap_err();
@@ -1112,6 +1166,7 @@ async fn envd_errors_do_not_become_success_or_implicit_kills() {
                 command: Command::new(program, Vec::<String>::new()),
                 stdin: Vec::new(),
                 timeout: Some(Duration::from_millis(120)),
+                max_output_bytes: None,
             })
             .await
             .unwrap_err();

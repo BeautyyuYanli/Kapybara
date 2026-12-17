@@ -19,21 +19,21 @@ maturin develop --manifest-path bindings/python/Cargo.toml
 
 异步类型采用 `AsyncSandboxManager`、`AsyncConnection`、`AsyncProcessManager`，并返回 `AsyncSandbox`、`AsyncProcess`、`AsyncOutput`、`AsyncTerminal` 和 `AsyncOutputSubscription`。下文无前缀名称表示共同的业务职责；同步视图使用这些无前缀类型。
 
-- `SandboxManager`：`create/get/list`。create 返回 Sandbox；get(SandboxRef) 本地绑定，list 返回 SandboxInfo 列表。单个 Sandbox 提供 ref、inspect/start/stop/delete/fork，fork 返回子 Sandbox。`SandboxRef(backend, id)` 可保存并重建，不包含凭据；SandboxInfo.sandbox 为该引用。
-- `Connection`：`exec(argv, cwd=..., env=..., stdin=b"", timeout=...)`、显式 `.shell(script)`。返回 `ExecResult`，不返回后台任务 ID。
+- `SandboxManager`：`create/get/list`。create 返回 Sandbox；get(SandboxRef) 本地绑定，list 返回 SandboxInfo 列表（含可选 `expires_at` 与 `idle_timeout_seconds`）。单个 Sandbox 提供 ref、inspect/start/stop/delete/fork、原生超时延长 `set_timeout(timeout)` 与端口暴露 `expose_port(port) -> ExposedEndpoint`，fork 返回子 Sandbox。`SandboxRef(backend, id)` 可保存并重建，不包含凭据；SandboxInfo.sandbox 为该引用。
+- `Connection`：`exec(argv, cwd=..., env=..., stdin=b"", timeout=..., max_output_bytes=...)`、显式 `.shell(script, ..., max_output_bytes=...)`，以及按能力开放的 `download_file`/`upload_file`/`export_archive`/`import_archive`（目录归档均为相对内容，不提供通用目录列举/stat 接口）。`exec` 返回带 `truncated: bool` 的 `ExecResult`，不返回后台任务 ID。
 - `ProcessManager`：除构造、backend 和 capabilities 外，只提供 `probe/list/get/spawn`。`get(ProcessRef(backend, id, pty=None))` 本地绑定轻量 Process 资源，单任务操作经由该资源执行；存在性与权限由后续 I/O 检查。
 
-每层都提供 `.backend` 和 `.capabilities()`；配置、Backend、单对象、视图和订阅的能力方法始终同步，不需要事件循环或目标 I/O。结果是独立的普通 dict/list，与 Rust serde 一致：None、bool、整数、snake_case 枚举、列表和嵌套对象。所有能力 TypedDict 与 Literal 均从 opensol 顶层导出。查询不证明目标存在、权限、原生版本、状态、开放输入或日志仍保留。
+每层都提供 `.backend` 和 `.capabilities()`；顶层 `opensol.list_backends()` 列出所有已编译后端的静态能力描述符，`config.inspect_capabilities()` 与 `backend.inspect_capabilities()` 返回聚合的 `FullCapabilities`。配置、Backend、单对象、视图和订阅的能力方法始终同步，不需要事件循环或目标 I/O。结果是独立的普通 dict/list，与 Rust serde 一致：None、bool、整数、snake_case 枚举、列表和嵌套对象。所有能力 TypedDict 与 Literal 均从 opensol 顶层导出。查询不证明目标存在、权限、原生版本、状态、开放输入或日志仍保留。
 
 `config.capabilities()` 与 `backend.capabilities()` 返回 BackendCapabilities：sandboxes/connection/processes 为 None（无入口）、`"forbidden"`（不接受 target）或 `"required"`（需要本后端作用域的 SandboxRef）；connection_dependency 描述配置构造时是否必须注入 Connection，已有 Backend 不接受替换。配置查询不构造客户端、不读文件、不握手，内置构造验证共用该描述。各后端绑定见下表。
 
-沙盒管理器返回 `{"list": bool, "create": bool, "sandbox": SandboxCapabilities}`；单个 Sandbox 只返回 sandbox 投影，包含 inspect/start/stop/delete/fork。stop 为 None 时不支持，否则 `stop["preserves_memory"]` 仅在 E2B 为 true；其他生命周期后端为 false。
+沙盒管理器返回 `{"list": bool, "create": bool, "sandbox": SandboxCapabilities}`；单个 Sandbox 只返回 sandbox 投影，包含 inspect/start/stop/delete/fork/set_timeout/port_exposure。stop 为 None 时不支持，否则 `stop["preserves_memory"]` 仅在 E2B 为 true；其他生命周期后端为 false。fork 为 None 时不支持，否则为 `{"preserves_memory": bool, "supports_immutable_point": bool}`（E2B 为 `{"preserves_memory": True, "supports_immutable_point": False}`）。`set_timeout` 在 E2B 为 true，`port_exposure` 在 Docker/E2B/OpenShell 为 true。
 
 进程管理器返回 probe/list、spawn_modes 和 process/output/terminal 三种配置上限。spawn_modes 是合法的 `{"pty": bool, "stdin": bool}` 组合列表，按该顺序排序去重：Pueue 为无 PTY 的两种输入选择，envd 为四种，Tmux 必须 PTY 且 stdin=true 需要底层支持控制脚本。第三层的 spawn/inspect/wait 是必需操作，不另设支持位。`process.capabilities()` 只返回 ProcessCapabilities：可选控制、input、supported_signals（编号 2/9/15）、detached/reconnect/daemon_restart_recovery、completion。不包含管理器或视图字段；output/terminal 自行查询。公共 guard 先校验参数和引用，再按同一裁剪能力检查操作、组合与输入约束。
 
 input 为 None 时不支持 send_input/close_stdin；存在时形如 `{"constraints": {"content": "bytes", "max_bytes": 8192}, "close": False}`。content 为 bytes 或 utf8_without_nul；max_bytes 为单次公开输入的 SDK 正整数上限，None 表示未声明额外固定上限，不是无限容量，也不覆盖 OS、协议或服务端限制。内容域不支持报 UnsupportedError，超限报 InvalidArgumentError，不自动分块或重试不确定输入。kill 为 None、request_termination（Pueue/envd）或 remove_task（Tmux）；completion 为 os_exit（envd）或 native_task（Pueue/Tmux）。NativeTask 完成不证明 OS 已退出，实际成功看 ProcessOutcome；reconnect/detached 不代表 daemon 重启恢复。
 
-Connection 的 exec 是必需方法，能力描述 stdin（可选 InputConstraints）、timeout、separate_stderr 与 cancellation。sandboxd 的 stdin=None，其他内置连接为 bytes、无固定上限；空输入均合法，没有 close_stdin 位。所有内置连接支持 timeout 与分离 stderr。Local cancellation=request_target_termination，取消时请求清理目标；其余为 no_target_termination_guarantee，均不保证撤销副作用。Pueue/Tmux 构造时要求注入连接支持 timeout 与 separate_stderr，否则本地返回 UnsupportedError。Pueue 文本输入走 argv，即使连接没有 stdin 仍支持。
+Connection 的 exec 是必需方法，能力描述 stdin（可选 InputConstraints）、timeout、separate_stderr、cancellation 与 transfer（可选 `{"file": bool, "archive": bool}`）。sandboxd 的 stdin=None，其他内置连接为 bytes、无固定上限；空输入均合法，没有 close_stdin 位。所有内置连接支持 timeout 与分离 stderr；传入 `max_output_bytes` 可限制单次 exec 输出缓冲并在超出时置 `ExecResult.truncated = True`。Local/SSH/Docker 支持 `file + archive` 传输，envd/E2B 支持 `file` 传输，OpenShell/sandboxd 为 None。Local cancellation=request_target_termination，取消时请求清理目标；其余为 no_target_termination_guarantee，均不保证撤销副作用。Pueue/Tmux 构造时要求注入连接支持 timeout 与 separate_stderr，否则本地返回 UnsupportedError。Pueue 文本输入走 argv，即使连接没有 stdin 仍支持。
 
 ## 统一构造与数据对象
 

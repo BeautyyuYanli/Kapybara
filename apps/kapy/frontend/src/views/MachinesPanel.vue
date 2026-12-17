@@ -1,30 +1,35 @@
 <script setup lang="ts">
 /**
- * Managed OpenSOL Machines Panel (`/channels/:channelId/machines`).
+ * OpenSOL Managed & Attached Machines Panel (`/channels/:channelId/machines`).
  *
- * Strictly obeys LD-7:
- * - Surfaces logical `status` (`active | retired | destroyed`), static
- *   `sleep_behavior` capability, `awake_until`, `last_used_at`, `base_snapshot_id`,
- *   `access_mode`, and `allow_cross_group_mount` — never exposes fake physical
- *   pause/resume or sleep-state toggles.
- * - Coordinates machine creation (prefilled from Kapy Machine Profiles), M:N Thread
- *   mount/unmount (forcing `rw` when `is_execution_host` is enabled), bounded
- *   `keep-awake` (honestly surfacing `supported: false`), Snapshots create/delete,
- *   single-machine `retire`, and mounts `MachineFilesBrowser` + `MachineExecConsole`
- *   keyed by `selectedMachine.machine_id` so per-machine state resets automatically.
+ * Strictly obeys LD-7 & Machine + OpenSOL unification:
+ * - Surfaces `ownership_mode` (`managed | attached`), 4 honest states
+ *   (`active | retired | destroyed | detached`), immutable static `capabilities`
+ *   projected from OpenSOL (`sleep_behavior: never | ephemeral | hibernate_on_idle`,
+ *   `fork_fidelity`, `snapshot_fidelity`, `files.supports_list`, `processes.enabled`),
+ *   `parent_machine_id`, `base_snapshot_id`, `awake_until`, and `last_used_at` —
+ *   never exposes fake physical pause/resume/sleep/suspend toggles.
+ * - Supports dynamic OpenSOL backend discovery (`GET /api/machine-backends`),
+ *   unified `source` (`none | snapshot | machine`) on machine creation,
+ *   live `Fork` (`POST /api/machines/{id}/fork`) and logical `Snapshot` with
+ *   explicit `fidelity` & `actual_fidelity`, M:N Thread mounts, bounded
+ *   `keep-awake`, and single-machine `retire` / `detach`.
  */
 import { computed, onMounted, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import { authRevision } from "../api/auth";
 import { formatApiError, kapyApi } from "../api/http";
 import {
-  MACHINE_BACKENDS,
+  OWNERSHIP_MODES,
   type Machine,
   type MachineAccessMode,
-  type MachineBackend,
   type MachineKeepAwakeResponse,
   type MachineProfileResponse,
+  type MachineSource,
   type MountPermissions,
+  type OpenSolBackendDescriptor,
+  type OwnershipMode,
+  type RequestedForkFidelity,
   type SnapshotResponse,
   type Thread,
 } from "../api/types";
@@ -32,6 +37,7 @@ import MachineExecConsole from "../components/MachineExecConsole.vue";
 import MachineFilesBrowser from "../components/MachineFilesBrowser.vue";
 import ModalDialog from "../components/ModalDialog.vue";
 import {
+  collectBackendOptions,
   hydrateChannelThreads,
   parseOptionalNonNegInt,
   parseRequiredNonNegInt,
@@ -50,6 +56,7 @@ const selectedMachineId = ref<string | null>(null);
 const selectedMachine = ref<Machine | null>(null);
 const channelThreads = ref<Thread[]>([]);
 const machineProfiles = ref<MachineProfileResponse[]>([]);
+const availableBackends = ref<OpenSolBackendDescriptor[]>([]);
 
 let loadAllSeq = 0;
 let machineDetailSeq = 0;
@@ -58,11 +65,16 @@ const loading = ref(false);
 const pageError = ref<string | null>(null);
 const infoNotice = ref<string | null>(null);
 
-// Create Machine Modal
+// Create Machine Modal (unified source + ownership_mode + dynamic backends)
 const showCreateModal = ref(false);
 const selectedProfileId = ref("");
-const createBackendType = ref<MachineBackend>("local");
-const createSnapshotRef = ref("");
+const createBackendType = ref<string>("local");
+const createBackendTouched = ref(false);
+const createOwnershipMode = ref<OwnershipMode>("managed");
+const createSourceKind = ref<"none" | "snapshot" | "machine">("none");
+const createSourceSnapshotId = ref("");
+const createSourceMachineId = ref("");
+const createSourceFidelity = ref<RequestedForkFidelity>("auto");
 const createAccessMode = ref<MachineAccessMode>("concurrent");
 const createAllowCrossGroup = ref(false);
 const createKeepAwake = ref("");
@@ -82,21 +94,42 @@ const keepAwakeSeconds = ref("300");
 const keepAwakeResult = ref<MachineKeepAwakeResponse | null>(null);
 const runningKeepAwake = ref(false);
 
-// Kaly API v3 exposes create/delete snapshot endpoints without a list
-// endpoint, so snapshots created in this browser session are tracked locally
-// alongside the manual delete-by-snapshot_id input.
+// Live Fork Controls
+const forkFidelity = ref<RequestedForkFidelity>("auto");
+const forking = ref(false);
+
+// Logical Snapshots (immutable fork points)
 const snapshotLabel = ref("");
+const snapshotFidelity = ref<RequestedForkFidelity>("auto");
 const sessionSnapshots = ref<SnapshotResponse[]>([]);
 const manualSnapshotId = ref("");
 const snapshotBusy = ref(false);
 
-// Retire Machine Confirmation
+// Retire / Detach Machine Confirmation
 const showRetireConfirm = ref(false);
 const retiring = ref(false);
+
+const backendOptions = computed<string[]>(() =>
+  collectBackendOptions(availableBackends.value, machineProfiles.value, createBackendType.value),
+);
+
+watch(availableBackends, (next) => {
+  if (!selectedProfileId.value && !createBackendTouched.value && next.length > 0 && next[0]?.backend) {
+    createBackendType.value = next[0].backend;
+  }
+});
 
 watch(mountIsExecutionHost, (isHost) => {
   if (isHost) {
     mountPermissions.value = "rw";
+  }
+});
+
+watch(createOwnershipMode, (mode) => {
+  if (mode === "attached") {
+    createSourceKind.value = "none";
+    createSourceSnapshotId.value = "";
+    createSourceMachineId.value = "";
   }
 });
 
@@ -108,11 +141,11 @@ function applyMachineProfilePrefill(profileId: string): void {
   if (!profile) {
     return;
   }
-  if (MACHINE_BACKENDS.includes(profile.backend as MachineBackend)) {
-    createBackendType.value = profile.backend as MachineBackend;
-  }
-  const specSnap = profile.default_spec_json?.snapshot_ref;
-  createSnapshotRef.value = typeof specSnap === "string" ? specSnap : "";
+  createBackendType.value = profile.backend || "local";
+  createOwnershipMode.value = profile.ownership_mode === "attached" ? "attached" : "managed";
+  createSourceKind.value = "none";
+  createSourceSnapshotId.value = "";
+  createSourceMachineId.value = "";
 }
 
 watch(selectedProfileId, (profileId) => {
@@ -121,6 +154,28 @@ watch(selectedProfileId, (profileId) => {
 
 const activeMachineReadOnly = computed(
   () => !selectedMachine.value || selectedMachine.value.status !== "active",
+);
+
+const isSelectedAttached = computed(
+  () => selectedMachine.value?.ownership_mode === "attached",
+);
+
+const selectedCapabilities = computed(() => selectedMachine.value?.capabilities ?? null);
+
+const forkDisabled = computed(
+  () =>
+    activeMachineReadOnly.value ||
+    forking.value ||
+    isSelectedAttached.value ||
+    (selectedCapabilities.value?.fork_fidelity ?? "none") === "none",
+);
+
+const snapshotDisabled = computed(
+  () =>
+    activeMachineReadOnly.value ||
+    snapshotBusy.value ||
+    isSelectedAttached.value ||
+    (selectedCapabilities.value?.snapshot_fidelity ?? "none") === "none",
 );
 
 const mountedThreadsForSelected = computed(() => {
@@ -153,6 +208,8 @@ function machineStatusClass(status: Machine["status"]): string {
       return "badge-ok";
     case "retired":
       return "badge-warn";
+    case "detached":
+      return "badge-info";
     case "destroyed":
       return "badge-danger";
   }
@@ -161,6 +218,8 @@ function machineStatusClass(status: Machine["status"]): string {
 function resetMachineTransientState(): void {
   keepAwakeResult.value = null;
   showRetireConfirm.value = false;
+  forkFidelity.value = "auto";
+  snapshotFidelity.value = "auto";
 }
 
 function resetChannelPanelState(): void {
@@ -199,7 +258,6 @@ async function hydrateChannelAndThreads(targetChannelId: string, reqId: number):
     if (reqId !== loadAllSeq || channelId.value !== targetChannelId) {
       return;
     }
-    // Fallback to thin bookmark for resource_group_id if channel lookup fails.
     try {
       const bm = await kapyApi.getBookmark(targetChannelId);
       if (reqId !== loadAllSeq || channelId.value !== targetChannelId) {
@@ -249,14 +307,16 @@ async function loadAll(preferredMachineId?: string): Promise<void> {
   loading.value = true;
   pageError.value = null;
   try {
-    const [, profiles] = await Promise.all([
+    const [, profiles, backends] = await Promise.all([
       hydrateChannelAndThreads(targetChannelId, reqId),
       kapyApi.listMachineProfiles().catch(() => [] as MachineProfileResponse[]),
+      kapyApi.listMachineBackends().catch(() => [] as OpenSolBackendDescriptor[]),
     ]);
     if (reqId !== loadAllSeq || channelId.value !== targetChannelId) {
       return;
     }
     machineProfiles.value = profiles;
+    availableBackends.value = backends;
 
     if (resourceGroupId.value) {
       const list = await kapyApi.listMachines(resourceGroupId.value);
@@ -307,20 +367,25 @@ watch(authRevision, () => {
 });
 
 // ---------------------------------------------------------------------------
-// Create Machine
+// Create Machine (unified source & ownership_mode)
 // ---------------------------------------------------------------------------
 
 function openCreateModal(): void {
   createError.value = null;
+  createBackendTouched.value = false;
   selectedProfileId.value = machineProfiles.value[0]?.id ?? "";
   createAccessMode.value = "concurrent";
   createAllowCrossGroup.value = false;
   createKeepAwake.value = "";
+  createSourceMachineId.value = "";
+  createSourceFidelity.value = "auto";
   if (selectedProfileId.value) {
     applyMachineProfilePrefill(selectedProfileId.value);
   } else {
-    createBackendType.value = "local";
-    createSnapshotRef.value = "";
+    createBackendType.value = availableBackends.value[0]?.backend ?? "local";
+    createOwnershipMode.value = "managed";
+    createSourceKind.value = "none";
+    createSourceSnapshotId.value = "";
   }
   showCreateModal.value = true;
 }
@@ -328,6 +393,11 @@ function openCreateModal(): void {
 async function submitCreateMachine(): Promise<void> {
   if (!resourceGroupId.value) {
     createError.value = "ResourceGroup ID is unavailable for this channel.";
+    return;
+  }
+  const backendTypeTrimmed = createBackendType.value.trim();
+  if (!backendTypeTrimmed) {
+    createError.value = "backend_type is required.";
     return;
   }
   createError.value = null;
@@ -339,31 +409,55 @@ async function submitCreateMachine(): Promise<void> {
     return;
   }
 
+  let source: MachineSource | null = null;
+  if (createSourceKind.value === "snapshot") {
+    const sid = createSourceSnapshotId.value.trim();
+    if (!sid) {
+      createError.value = "snapshot_id is required when source kind is snapshot.";
+      return;
+    }
+    source = { kind: "snapshot", snapshot_id: sid };
+  } else if (createSourceKind.value === "machine") {
+    const mid = createSourceMachineId.value.trim();
+    if (!mid) {
+      createError.value = "source machine_id is required when source kind is machine.";
+      return;
+    }
+    source = { kind: "machine", machine_id: mid, fidelity: createSourceFidelity.value };
+  }
+
   creatingMachine.value = true;
   try {
     const selectedProfile = machineProfiles.value.find(
       (p) => p.id === selectedProfileId.value,
     );
-    // Kaly CreateMachineRequest uses `extra="forbid"`; map Machine Profile
-    // settings into allowed `options` rather than sending unsupported top-level keys.
-    let mergedOptions: Record<string, unknown> | undefined;
+    let createOptions: Record<string, unknown> | undefined;
     if (selectedProfile) {
-      const { snapshot_ref: _ignoredSnap, ...restSpec } = selectedProfile.default_spec_json ?? {};
-      const combined: Record<string, unknown> = {
-        ...(selectedProfile.config_json ?? {}),
-        ...restSpec,
+      createOptions = {
+        machine_profile: {
+          profile_id: selectedProfile.id,
+          name: selectedProfile.name,
+          backend: backendTypeTrimmed || selectedProfile.backend,
+          ownership_mode: createOwnershipMode.value,
+          opensol_config: { ...(selectedProfile.opensol_config_json ?? {}) },
+          default_sandbox_spec: { ...(selectedProfile.default_sandbox_spec_json ?? {}) },
+          opensol_connection_config: selectedProfile.opensol_connection_config_json ?? null,
+          opensol_process_manager_config:
+            selectedProfile.opensol_process_manager_config_json ?? null,
+          daemon_dial: { ...(selectedProfile.daemon_dial_json ?? { mode: "none" }) },
+          idle_stop_ttl_seconds: selectedProfile.idle_stop_ttl_seconds,
+          max_keep_awake_seconds: selectedProfile.max_keep_awake_seconds,
+        },
       };
-      if (Object.keys(combined).length > 0) {
-        mergedOptions = combined;
-      }
     }
     const created = await kapyApi.createMachine(resourceGroupId.value, {
-      backend_type: createBackendType.value,
-      snapshot_ref: createSnapshotRef.value.trim() || null,
+      backend_type: backendTypeTrimmed,
+      ownership_mode: createOwnershipMode.value,
+      ...(source ? { source } : {}),
       access_mode: createAccessMode.value,
       allow_cross_group_mount: createAllowCrossGroup.value,
       ...(keepAwakeVal !== null ? { keep_awake_seconds: keepAwakeVal } : {}),
-      ...(mergedOptions ? { options: mergedOptions } : {}),
+      ...(createOptions ? { options: createOptions } : {}),
     });
     showCreateModal.value = false;
     await loadAll(created.machine_id);
@@ -420,7 +514,7 @@ async function handleUnmountThread(threadId: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Keep-Awake, Snapshots, Retire
+// Keep-Awake, Live Fork, Logical Snapshots, Retire / Detach
 // ---------------------------------------------------------------------------
 
 async function handleKeepAwake(): Promise<void> {
@@ -450,6 +544,26 @@ async function handleKeepAwake(): Promise<void> {
   }
 }
 
+async function handleForkMachine(): Promise<void> {
+  if (!selectedMachine.value) {
+    return;
+  }
+  forking.value = true;
+  pageError.value = null;
+  infoNotice.value = null;
+  try {
+    const forked = await kapyApi.forkMachine(selectedMachine.value.machine_id, {
+      fidelity: forkFidelity.value,
+    });
+    infoNotice.value = `Forked ${selectedMachine.value.machine_id} -> ${forked.machine_id} (actual_fidelity=${forked.actual_fidelity ?? "unknown"}).`;
+    await loadAll(forked.machine_id);
+  } catch (err) {
+    pageError.value = formatApiError(err, "Failed to fork machine");
+  } finally {
+    forking.value = false;
+  }
+}
+
 async function handleCreateSnapshot(): Promise<void> {
   if (!selectedMachine.value) {
     return;
@@ -457,10 +571,13 @@ async function handleCreateSnapshot(): Promise<void> {
   snapshotBusy.value = true;
   pageError.value = null;
   try {
-    const snap = await kapyApi.createMachineSnapshot(
-      selectedMachine.value.machine_id,
-      snapshotLabel.value.trim() ? { label: snapshotLabel.value.trim() } : undefined,
-    );
+    const payload: { label?: string; fidelity: RequestedForkFidelity } = {
+      fidelity: snapshotFidelity.value,
+    };
+    if (snapshotLabel.value.trim()) {
+      payload.label = snapshotLabel.value.trim();
+    }
+    const snap = await kapyApi.createMachineSnapshot(selectedMachine.value.machine_id, payload);
     sessionSnapshots.value = [snap, ...sessionSnapshots.value];
     snapshotLabel.value = "";
   } catch (err) {
@@ -475,23 +592,12 @@ async function handleDeleteSnapshot(snapshotId: string): Promise<void> {
   if (!raw) {
     return;
   }
-  // Kaly returns `artifact://<id>` in `snapshot_id`/`snapshot_ref`, while
-  // `DELETE /api/snapshots/{snapshot_id}` matches a single path segment without the scheme.
-  const normalizedId = raw.replace(/^artifact:\/\//, "");
   snapshotBusy.value = true;
   pageError.value = null;
   try {
-    await kapyApi.deleteSnapshot(normalizedId);
-    sessionSnapshots.value = sessionSnapshots.value.filter(
-      (s) =>
-        s.snapshot_id !== raw &&
-        s.snapshot_id.replace(/^artifact:\/\//, "") !== normalizedId &&
-        s.snapshot_ref !== raw,
-    );
-    if (
-      manualSnapshotId.value.trim() === raw ||
-      manualSnapshotId.value.trim().replace(/^artifact:\/\//, "") === normalizedId
-    ) {
+    await kapyApi.deleteSnapshot(raw);
+    sessionSnapshots.value = sessionSnapshots.value.filter((s) => s.snapshot_id !== raw);
+    if (manualSnapshotId.value.trim() === raw) {
       manualSnapshotId.value = "";
     }
   } catch (err) {
@@ -531,7 +637,7 @@ async function confirmRetireMachine(): Promise<void> {
         >
           &larr; Back to Channel
         </RouterLink>
-        <h1>Managed Machines (OpenSOL)</h1>
+        <h1>Machines (OpenSOL)</h1>
         <span v-if="resourceGroupId" class="badge badge-info" data-testid="machines-rg-badge">
           RG={{ resourceGroupId }}
         </span>
@@ -559,7 +665,7 @@ async function confirmRetireMachine(): Promise<void> {
       <button type="button" class="btn btn-sm" @click="pageError = null">Dismiss</button>
     </div>
 
-    <div v-if="infoNotice" class="banner banner-info">
+    <div v-if="infoNotice" class="banner banner-info" data-testid="machines-notice">
       <span>{{ infoNotice }}</span>
       <button type="button" class="btn btn-sm" @click="infoNotice = null">Dismiss</button>
     </div>
@@ -592,15 +698,16 @@ async function confirmRetireMachine(): Promise<void> {
             </div>
             <div class="row-wrap">
               <span class="badge">{{ machine.backend_type }}</span>
+              <span class="badge badge-info">{{ machine.ownership_mode }}</span>
               <span class="badge">{{ machine.access_mode }}</span>
               <span v-if="machine.allow_cross_group_mount" class="badge badge-info">
                 cross-group
               </span>
             </div>
             <div class="bookmark-meta">
-              sleep_behavior={{ machine.sleep_behavior ?? "unknown" }} · mounts={{
-                machine.mounted_thread_ids?.length ?? 0
-              }}
+              sleep={{ machine.capabilities?.sleep_behavior ?? "never" }} · fork={{
+                machine.capabilities?.fork_fidelity ?? "none"
+              }} · mounts={{ machine.mounted_thread_ids?.length ?? 0 }}
             </div>
           </div>
         </div>
@@ -608,7 +715,7 @@ async function confirmRetireMachine(): Promise<void> {
 
       <!-- Selected Machine Detail & Operations -->
       <section v-if="selectedMachine" class="col" data-testid="machine-detail">
-        <!-- Logical State & Metadata (LD-7) -->
+        <!-- Logical State & Static Capabilities (LD-7) -->
         <div class="panel">
           <div class="panel-header">
             <div class="row-wrap">
@@ -620,6 +727,9 @@ async function confirmRetireMachine(): Promise<void> {
               >
                 {{ selectedMachine.status }}
               </span>
+              <span class="badge badge-info" data-testid="machine-ownership-badge">
+                {{ selectedMachine.ownership_mode }}
+              </span>
               <span class="badge">{{ selectedMachine.backend_type }}</span>
             </div>
             <button
@@ -629,16 +739,21 @@ async function confirmRetireMachine(): Promise<void> {
               data-testid="retire-machine-btn"
               @click="showRetireConfirm = true"
             >
-              Retire Machine
+              {{ isSelectedAttached ? "Detach Machine" : "Retire Machine" }}
             </button>
           </div>
 
           <div class="panel-body col">
             <div v-if="showRetireConfirm" class="banner banner-warn">
-              <span>
+              <span v-if="isSelectedAttached">
+                Detach <code class="mono">{{ selectedMachine.machine_id }}</code>? Unbinds all
+                thread mounts and transitions status to <code>detached</code> without destroying
+                the external physical host.
+              </span>
+              <span v-else>
                 Retire <code class="mono">{{ selectedMachine.machine_id }}</code>? Destroys this
-                machine and force-detaches all thread mounts without affecting peer machines or
-                channel history.
+                managed machine and force-detaches all thread mounts without affecting peer
+                machines or channel history.
               </span>
               <div class="row">
                 <button type="button" class="btn btn-sm" @click="showRetireConfirm = false">
@@ -651,29 +766,56 @@ async function confirmRetireMachine(): Promise<void> {
                   data-testid="retire-machine-confirm-btn"
                   @click="confirmRetireMachine"
                 >
-                  Confirm Retire
+                  {{ isSelectedAttached ? "Confirm Detach" : "Confirm Retire" }}
                 </button>
               </div>
             </div>
 
             <div class="form-grid" style="font-size: 12.5px">
               <div>
-                <span class="muted">sleep_behavior (static):</span>
-                <code class="mono" data-testid="machine-sleep-behavior">
-                  {{ selectedMachine.sleep_behavior ?? "unknown" }}
+                <span class="muted">ownership_mode:</span>
+                <code class="mono" data-testid="machine-ownership-mode">
+                  {{ selectedMachine.ownership_mode }}
                 </code>
               </div>
               <div>
-                <span class="muted">access_mode:</span>
-                <code class="mono">{{ selectedMachine.access_mode }}</code>
+                <span class="muted">sleep_behavior (static):</span>
+                <code class="mono" data-testid="machine-sleep-behavior">
+                  {{ selectedCapabilities?.sleep_behavior ?? "never" }}
+                </code>
+              </div>
+              <div>
+                <span class="muted">fork_fidelity / snapshot_fidelity:</span>
+                <code class="mono" data-testid="machine-derivation-fidelity">
+                  {{ selectedCapabilities?.fork_fidelity ?? "none" }} /
+                  {{ selectedCapabilities?.snapshot_fidelity ?? "none" }}
+                </code>
+              </div>
+              <div>
+                <span class="muted">files / processes / daemon:</span>
+                <code class="mono" data-testid="machine-capabilities-facets">
+                  files={{ selectedCapabilities?.files?.via ?? "none" }}(list={{
+                    String(selectedCapabilities?.files?.supports_list ?? false)
+                  }}) · procs={{
+                    selectedCapabilities?.processes?.enabled ? "on" : "off"
+                  }} · daemon={{ selectedCapabilities?.daemon?.enabled ? "on" : "off" }}
+                </code>
+              </div>
+              <div>
+                <span class="muted">parent_machine_id:</span>
+                <code class="mono" data-testid="machine-parent-id">
+                  {{ selectedMachine.parent_machine_id ?? "(none)" }}
+                </code>
               </div>
               <div>
                 <span class="muted">base_snapshot_id:</span>
                 <code class="mono">{{ selectedMachine.base_snapshot_id ?? "(none)" }}</code>
               </div>
               <div>
-                <span class="muted">allow_cross_group_mount:</span>
-                <code class="mono">{{ String(selectedMachine.allow_cross_group_mount) }}</code>
+                <span class="muted">access_mode / cross_group:</span>
+                <code class="mono">
+                  {{ selectedMachine.access_mode }} / {{ String(selectedMachine.allow_cross_group_mount) }}
+                </code>
               </div>
               <div>
                 <span class="muted">awake_until:</span>
@@ -685,7 +827,7 @@ async function confirmRetireMachine(): Promise<void> {
               </div>
             </div>
 
-            <!-- Keep-Awake -->
+            <!-- Layer-1 Keep-Awake -->
             <form
               class="row-wrap"
               style="padding-top: 8px; border-top: 1px solid var(--border)"
@@ -710,8 +852,10 @@ async function confirmRetireMachine(): Promise<void> {
               >
                 Apply Keep-Awake
               </button>
-              <span v-if="selectedMachine.max_keep_awake_seconds !== undefined" class="muted mono">
-                max={{ selectedMachine.max_keep_awake_seconds }}s
+              <span v-if="selectedCapabilities" class="muted mono">
+                supported={{ String(selectedCapabilities.supports_keep_awake) }} · max={{
+                  selectedCapabilities.max_keep_awake_seconds
+                }}s
               </span>
             </form>
 
@@ -724,7 +868,7 @@ async function confirmRetireMachine(): Promise<void> {
                 <strong>Keep-Awake Unsupported (<code>supported: false</code>):</strong>
                 {{
                   keepAwakeResult.reason ||
-                  "This machine backend does not support bounded keep-awake."
+                  "This machine backend or ownership mode does not support bounded keep-awake."
                 }}
               </span>
             </div>
@@ -739,6 +883,38 @@ async function confirmRetireMachine(): Promise<void> {
                 }}
               </span>
             </div>
+
+            <!-- Live Fork -->
+            <form
+              class="row-wrap"
+              style="padding-top: 8px; border-top: 1px solid var(--border)"
+              data-testid="fork-machine-form"
+              @submit.prevent="handleForkMachine"
+            >
+              <strong style="font-size: 12px">Live Fork:</strong>
+              <select
+                v-model="forkFidelity"
+                class="select mono"
+                style="width: 170px"
+                :disabled="forkDisabled"
+                data-testid="fork-fidelity-select"
+              >
+                <option value="auto">fidelity: auto</option>
+                <option value="memory_and_fs">memory_and_fs</option>
+                <option value="filesystem_only">filesystem_only</option>
+              </select>
+              <button
+                type="submit"
+                class="btn btn-sm btn-primary"
+                :disabled="forkDisabled"
+                data-testid="fork-machine-btn"
+              >
+                {{ forking ? "Forking..." : "Fork Machine" }}
+              </button>
+              <span class="muted mono">
+                capability={{ selectedCapabilities?.fork_fidelity ?? "none" }}
+              </span>
+            </form>
           </div>
         </div>
 
@@ -857,10 +1033,13 @@ async function confirmRetireMachine(): Promise<void> {
           </div>
         </div>
 
-        <!-- Snapshots -->
+        <!-- Logical Snapshots (Immutable Fork Points) -->
         <div class="panel">
           <div class="panel-header">
-            <strong>Snapshots</strong>
+            <strong>Logical Snapshots (Immutable Fork Points)</strong>
+            <span class="muted mono">
+              capability={{ selectedCapabilities?.snapshot_fidelity ?? "none" }}
+            </span>
           </div>
           <div class="panel-body col">
             <form
@@ -872,15 +1051,26 @@ async function confirmRetireMachine(): Promise<void> {
                 v-model="snapshotLabel"
                 type="text"
                 class="input"
-                style="max-width: 240px"
+                style="max-width: 220px"
                 placeholder="Snapshot label (optional)"
-                :disabled="activeMachineReadOnly || snapshotBusy"
+                :disabled="snapshotDisabled"
                 data-testid="snapshot-label-input"
               />
+              <select
+                v-model="snapshotFidelity"
+                class="select mono"
+                style="width: 170px"
+                :disabled="snapshotDisabled"
+                data-testid="snapshot-fidelity-select"
+              >
+                <option value="auto">fidelity: auto</option>
+                <option value="memory_and_fs">memory_and_fs</option>
+                <option value="filesystem_only">filesystem_only</option>
+              </select>
               <button
                 type="submit"
                 class="btn btn-sm btn-primary"
-                :disabled="activeMachineReadOnly || snapshotBusy"
+                :disabled="snapshotDisabled"
                 data-testid="create-snapshot-btn"
               >
                 Capture Snapshot
@@ -897,6 +1087,7 @@ async function confirmRetireMachine(): Promise<void> {
               >
                 <span class="mono">
                   {{ snap.snapshot_id }}
+                  <template v-if="snap.actual_fidelity"> [{{ snap.actual_fidelity }}]</template>
                   <template v-if="snap.label"> ({{ snap.label }})</template>
                 </span>
                 <button
@@ -934,11 +1125,12 @@ async function confirmRetireMachine(): Promise<void> {
           </div>
         </div>
 
-        <!-- Keyed Direct Files Browser & Direct Exec Console (auto-reset on machine switch) -->
+        <!-- Keyed Direct Files Browser (capability-adapted) & Direct Exec Console -->
         <MachineFilesBrowser
           :key="`files:${selectedMachine.machine_id}`"
           :machine-id="selectedMachine.machine_id"
           :read-only="activeMachineReadOnly"
+          :files-capabilities="selectedCapabilities?.files"
           @notice="(msg) => (infoNotice = msg)"
         />
 
@@ -957,7 +1149,7 @@ async function confirmRetireMachine(): Promise<void> {
     <!-- Create Machine Modal -->
     <ModalDialog
       v-if="showCreateModal"
-      title="Create Managed Machine"
+      title="Create or Attach Machine"
       title-id="create-machine-title"
       test-id="create-machine-modal"
       as-form
@@ -975,21 +1167,38 @@ async function confirmRetireMachine(): Promise<void> {
         >
           <option value="">(Manual backend settings)</option>
           <option v-for="prof in machineProfiles" :key="prof.id" :value="prof.id">
-            {{ prof.name }} ({{ prof.backend }})
+            {{ prof.name }} ({{ prof.backend }} · {{ prof.ownership_mode }})
           </option>
         </select>
       </div>
 
       <div class="form-grid">
         <div class="field">
-          <label for="create-machine-backend">backend_type</label>
-          <select
+          <label for="create-machine-backend">backend_type (OpenSOL or custom)</label>
+          <input
             id="create-machine-backend"
             v-model="createBackendType"
+            type="text"
+            list="create-machine-backend-options"
+            class="input mono"
+            placeholder="e.g., local, docker, e2b, ssh"
+            data-testid="create-machine-backend-input"
+            @input="createBackendTouched = true"
+          />
+          <datalist id="create-machine-backend-options" data-testid="create-machine-backend-options">
+            <option v-for="b in backendOptions" :key="b" :value="b">{{ b }}</option>
+          </datalist>
+        </div>
+
+        <div class="field">
+          <label for="create-machine-ownership">ownership_mode</label>
+          <select
+            id="create-machine-ownership"
+            v-model="createOwnershipMode"
             class="select mono"
-            data-testid="create-machine-backend-select"
+            data-testid="create-machine-ownership-select"
           >
-            <option v-for="b in MACHINE_BACKENDS" :key="b" :value="b">{{ b }}</option>
+            <option v-for="m in OWNERSHIP_MODES" :key="m" :value="m">{{ m }}</option>
           </select>
         </div>
 
@@ -1006,16 +1215,58 @@ async function confirmRetireMachine(): Promise<void> {
         </div>
 
         <div class="field">
-          <label for="create-machine-snap">snapshot_ref (optional)</label>
+          <label for="create-machine-source-kind">source (unified derivation)</label>
+          <select
+            id="create-machine-source-kind"
+            v-model="createSourceKind"
+            class="select mono"
+            :disabled="createOwnershipMode === 'attached'"
+            data-testid="create-machine-source-kind"
+          >
+            <option value="none">none (fresh)</option>
+            <option value="snapshot">snapshot (immutable fork point)</option>
+            <option value="machine">machine (live fork)</option>
+          </select>
+        </div>
+
+        <div v-if="createSourceKind === 'snapshot'" class="field">
+          <label for="create-machine-snap">source.snapshot_id</label>
           <input
             id="create-machine-snap"
-            v-model="createSnapshotRef"
+            v-model="createSourceSnapshotId"
             type="text"
             class="input mono"
             placeholder="snap_..."
             data-testid="create-machine-snapshot-input"
           />
         </div>
+
+        <template v-if="createSourceKind === 'machine'">
+          <div class="field">
+            <label for="create-machine-src-mid">source.machine_id</label>
+            <input
+              id="create-machine-src-mid"
+              v-model="createSourceMachineId"
+              type="text"
+              class="input mono"
+              placeholder="mc_..."
+              data-testid="create-machine-source-machine-input"
+            />
+          </div>
+          <div class="field">
+            <label for="create-machine-src-fid">source.fidelity</label>
+            <select
+              id="create-machine-src-fid"
+              v-model="createSourceFidelity"
+              class="select mono"
+              data-testid="create-machine-source-fidelity"
+            >
+              <option value="auto">auto</option>
+              <option value="memory_and_fs">memory_and_fs</option>
+              <option value="filesystem_only">filesystem_only</option>
+            </select>
+          </div>
+        </template>
 
         <div class="field">
           <label for="create-machine-ka">initial keep_awake_seconds (optional)</label>

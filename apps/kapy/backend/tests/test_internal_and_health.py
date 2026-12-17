@@ -126,11 +126,14 @@ def test_wake_admission_full_decision_matrix(
             json={
                 "name": "local-box",
                 "backend": "local",
-                "config_json": {"root": "/tmp/box"},
-                "default_spec_json": {"snapshot_ref": "snap_v1"},
+                "ownership_mode": "managed",
+                "opensol_config_json": {"root": "/tmp/box"},
+                "default_sandbox_spec_json": {"snapshot_ref": "snap_v1"},
+                "opensol_connection_config_json": None,
+                "opensol_process_manager_config_json": {"backend": "pueue"},
+                "daemon_dial_json": {"mode": "local_uds", "port": 0},
                 "idle_stop_ttl_seconds": 300,
                 "max_keep_awake_seconds": 1200,
-                "transport_dial_mode": "local_uds",
             },
         ).json()
         agent = client.post(
@@ -188,13 +191,17 @@ def test_wake_admission_full_decision_matrix(
             },
             "machine_profile": {
                 "id": mp["id"],
+                "profile_id": mp["id"],
                 "name": "local-box",
                 "backend": "local",
-                "config": {"root": "/tmp/box"},
-                "default_spec": {"snapshot_ref": "snap_v1"},
+                "ownership_mode": "managed",
+                "opensol_config": {"root": "/tmp/box"},
+                "default_sandbox_spec": {},
+                "opensol_connection_config": None,
+                "opensol_process_manager_config": {"backend": "pueue"},
+                "daemon_dial": mp["daemon_dial_json"],
                 "idle_stop_ttl_seconds": 300,
                 "max_keep_awake_seconds": 1200,
-                "transport_dial_mode": "local_uds",
             },
         }
         assert data["ephemeral_credentials"] == {

@@ -115,6 +115,9 @@ impl PyBackend {
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         capabilities(py, self.inner.capabilities())
     }
+    fn inspect_capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        capabilities(py, self.inner.inspect_capabilities())
+    }
     #[getter]
     fn backend(&self) -> &'static str {
         self.inner.backend()
@@ -148,6 +151,27 @@ impl BackendSource for Source {
 #[pyfunction]
 fn _config_capabilities<'py>(py: Python<'py>, value: &str) -> PyResult<Bound<'py, PyDict>> {
     capabilities(py, config(value)?.capabilities())
+}
+
+#[pyfunction]
+fn _config_inspect_capabilities<'py>(py: Python<'py>, value: &str) -> PyResult<Bound<'py, PyDict>> {
+    capabilities(py, config(value)?.inspect_capabilities())
+}
+
+#[pyfunction]
+fn _list_backends<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+    let descriptors = opensol_adapters::list_backends();
+    let value = serde_json::to_value(descriptors).map_err(|_| {
+        exception(Error::new(
+            ErrorKind::Backend,
+            "python",
+            "list_backends",
+            "backend descriptor conversion failed",
+        ))
+    })?;
+    json_value(py, &value)?
+        .cast_into::<PyList>()
+        .map_err(Into::into)
 }
 
 #[pyfunction]
@@ -209,6 +233,8 @@ fn _new_processes(
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyBackend>()?;
     module.add_function(wrap_pyfunction!(_config_capabilities, module)?)?;
+    module.add_function(wrap_pyfunction!(_config_inspect_capabilities, module)?)?;
+    module.add_function(wrap_pyfunction!(_list_backends, module)?)?;
     module.add_function(wrap_pyfunction!(_new_backend, module)?)?;
     module.add_function(wrap_pyfunction!(_new_sandboxes, module)?)?;
     module.add_function(wrap_pyfunction!(_new_connection, module)?)?;

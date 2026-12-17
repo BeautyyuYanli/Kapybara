@@ -17,6 +17,7 @@ from redis.asyncio import Redis
 logger = logging.getLogger(__name__)
 
 WAKE_CHANNEL = "kaly:wake"
+MACHINE_REVOCATIONS_CHANNEL = "kaly:machine:revocations"
 
 
 def channel_stream_key(channel_id: str) -> str:
@@ -92,6 +93,10 @@ class RedisClient:
         """Publish a steer/cancel/revocation nudge to a leased Thread's control topic."""
         return await self.publish_json(thread_control_key(thread_id), payload)
 
+    async def publish_machine_revocation(self, payload: Mapping[str, Any]) -> int:
+        """Publish a credential/pool revocation notice to all active Workers."""
+        return await self.publish_json(MACHINE_REVOCATIONS_CHANNEL, payload)
+
     async def subscribe_json(self, *channels: str) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """Yield ``(channel, decoded_payload)`` pairs from one or more Pub/Sub channels.
 
@@ -142,6 +147,7 @@ class RedisClient:
 
 
 __all__ = [
+    "MACHINE_REVOCATIONS_CHANNEL",
     "WAKE_CHANNEL",
     "RedisClient",
     "channel_stream_key",

@@ -29,8 +29,8 @@ npm run preview        # Preview production dist/ bundle locally
 | --- | --- | --- |
 | `/` | Redirect -> `/channels` | Default landing route (unknown paths also redirect to `/channels`) |
 | `/channels/:channelId?` | `src/views/ChannelsView.vue` | ResourceGroup filter & bookmarks, quick search, `ResourceGroupBar`, `MessageTimeline`, inline `ActionCard` / `ExecutionSteps`, multi-agent `@mention` composer (`steer`, `withdraw`, `cancel`), `ThreadInspector` |
-| `/channels/:channelId/machines` | `src/views/MachinesPanel.vue` | Logical OpenSOL `Machine` management (LD-7), M:N thread mounts, bounded `keep-awake`, snapshots, single-machine retire, Direct Files (raw upload/blob download), Direct Exec |
-| `/settings` | `src/views/SettingsView.vue` | Kapy independent config CRUD: Providers (redacted keys), OpenSOL Machine Profiles, Agents (`active_snapshot_hash`) |
+| `/channels/:channelId/machines` | `src/views/MachinesPanel.vue` | OpenSOL `managed`/`attached` Machine management (LD-7, 4 honest states, projected static capabilities), dynamic OpenSOL backend discovery (`GET /api/machine-backends`), unified derivation (`source`), live Fork & logical Snapshots with explicit fidelity, M:N thread mounts, bounded `keep-awake`, single-machine retire/detach, capability-adapted Direct Files, Direct Exec |
+| `/settings` | `src/views/SettingsView.vue` | Kapy independent config CRUD: Providers (redacted keys), three-part orthogonal OpenSOL Machine Profiles (`GET /api/machine-backends` discovery + `daemon_dial_json`), Agents (`active_snapshot_hash`) |
 
 ```text
 src/
@@ -52,10 +52,10 @@ src/
 │   ├── ThreadInspector.vue          # Right drawer: Thread 4-state badges, LD-9 drift, mounts, actions
 │   ├── ChannelCreateModal.vue       # Unified "+ New Channel" RG/channel/thread creation modal
 │   ├── AddMemberModal.vue           # "+ Add Agent Member" multi-agent thread modal
-│   ├── MachineFilesBrowser.vue      # Keyed Direct Files browser (list/read/write/upload/download)
+│   ├── MachineFilesBrowser.vue      # Capability-adapted Direct Files browser (daemon list vs daemonless opensol_transfer)
 │   ├── MachineExecConsole.vue       # Keyed Direct Exec console (command/cwd/stdout/stderr)
 │   ├── SettingsProvidersTab.vue     # Providers CRUD tab (redacted keys & PATCH secret preservation)
-│   ├── SettingsMachineProfilesTab.vue # OpenSOL Machine Profiles CRUD tab
+│   ├── SettingsMachineProfilesTab.vue # Orthogonal OpenSOL Machine Profiles CRUD tab (`GET /api/machine-backends`)
 │   └── SettingsAgentsTab.vue        # Agents CRUD tab (`active_snapshot_hash` & profile unbind)
 ├── views/                           # ChannelsView, MachinesPanel, SettingsView
 └── __tests__/                       # test-helpers.ts, http.spec.ts, stream.spec.ts, views.spec.ts

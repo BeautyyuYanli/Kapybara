@@ -54,9 +54,9 @@ from kaly.loop.checkpoint import (
 from kaly.loop.pending_actions import PendingActionGate
 from kaly.loop.runner import ThreadLoopRunner
 from kaly.loop.tools import KalyRuntimeToolExecutor
-from kaly.machine.backend import MachineBackendProfile
+from kaly.machine.backend import DaemonDialConfig, MachineBackendProfile
 from kaly.machine.keepalive import KeepAwakeManager
-from kaly.machine.opensol_backend import OpenSolMachineBackend
+from kaly.machine.opensol_runtime import OpenSolMachineRuntime
 from kaly.machine.registry import MachineBackendRegistry
 from kaly.machine.snapshots import PortableSnapshotBackend
 from kaly.spi.plumbing import AdmissionGuard
@@ -796,8 +796,9 @@ async def test_interruption_recovery_config_change_and_provider_sanitization(
     sent_payload = gateway.calls[0]["payload"]
     serialized = json.dumps(sent_payload)
     assert "[system:recovery]" in serialized
-    assert "[system:machine_detached]" in serialized
-    assert "mc_detached_1" in serialized
+    assert "<machine_state_update" in serialized
+    assert "Removed since last turn:" in serialized
+    assert 'alias=\\"dev\\"' in serialized
     # Verify actual paired role="tool" synthetic ToolReturnPart in OpenAI payload!
     tool_msgs = [m for m in sent_payload["messages"] if m.get("role") == "tool"]
     assert len(tool_msgs) == 1
@@ -2138,7 +2139,7 @@ async def test_runtime_tool_permissions_and_machine_lost_handling(
         fencing_token = claimed[0].fencing_token
 
     class LostMachineDispatcher(UnconfiguredMachineCommandDispatcher):
-        async def list_files(self, **_kwargs: Any) -> dict[str, Any]:
+        async def read_file(self, **_kwargs: Any) -> dict[str, Any]:
             raise GatewayHTTPError(410, "machine_lost", "container vanished")
 
     router = MessageRouter(redis_client)
@@ -2194,8 +2195,14 @@ async def test_runtime_tool_permissions_and_machine_lost_handling(
         with pytest.raises(ForbiddenError, match="cannot retire Machine"):
             await executor.call_tool(ctx, "retire_machine", {"machine_id": mc_borrowed.machine_id})
 
-        lost_res = await executor.call_tool(
+        # Daemonless local mount honestly rejects files_list before backend I/O.
+        unsup_ls = await executor.call_tool(
             ctx, "machine_files_list", {"machine": "readonly_box", "path": "."}
+        )
+        assert unsup_ls["error"] == "capability_unsupported"
+
+        lost_res = await executor.call_tool(
+            ctx, "machine_files_read", {"machine": "readonly_box", "path": "a.txt"}
         )
         assert lost_res["error"] == "machine_lost"
         assert lost_res["machine_id"] == mc_ro.machine_id
@@ -2252,17 +2259,21 @@ async def test_all_runtime_tools_end_to_end(
         tok = claimed[0].fencing_token
 
     artifact_store = LocalFsArtifactStore(data_dir=tmp_path / "artifacts")
+    snapshot_backend = PortableSnapshotBackend(artifact_store)
     profile = MachineBackendProfile(
         profile_id="local-tools",
         backend="local",
-        transport_dial_mode="none",
+        ownership_mode="managed",
+        daemon_dial=DaemonDialConfig(mode="none"),
         local_root=str(tmp_path / "machines"),
     )
-    backend = OpenSolMachineBackend("local", default_profile=profile, prefer_opensol=False)
-    registry = MachineBackendRegistry()
-    registry.register(backend)
+    runtime = OpenSolMachineRuntime(
+        profiles={"local": profile},
+        snapshot_backend=snapshot_backend,
+        artifact_store=artifact_store,
+    )
+    registry = MachineBackendRegistry(opensol_runtime=runtime)
     keep_awake = KeepAwakeManager(max_keep_awake_seconds=3600)
-    snapshot_backend = PortableSnapshotBackend(artifact_store)
     dispatcher = LocalMachineCommandDispatcher(
         registry=registry,
         keep_awake_manager=keep_awake,
@@ -2321,14 +2332,15 @@ async def test_all_runtime_tools_end_to_end(
             ctx, "machine_files_read", {"path": "notes/hi.txt", "offset": 6, "limit": 5}
         )
         assert rd["content"] == "world"
+        # Daemonless local profile honestly fails closed on machine_files_list.
         ls = await executor.call_tool(ctx, "machine_files_list", {"path": "notes"})
-        assert any(e["name"] == "hi.txt" for e in ls["entries"])
+        assert ls["error"] == "capability_unsupported"
 
         ka_res = await executor.call_tool(ctx, "machine_keep_awake", {"duration_seconds": 60})
-        assert "supported" in ka_res
+        assert ka_res["supported"] is False
 
-        # Also exercise machine_keep_awake with a supported=True dispatcher verifying
-        # max_keep_awake_seconds clamping + PG Machine.awake_until persistence + clear on 0.
+        # Also exercise machine_keep_awake on an ephemeral machine (supports_keep_awake=True)
+        # verifying max_keep_awake_seconds clamping + PG Machine.awake_until persistence + clear.
         ka_calls: list[int] = []
 
         class _SupportedKeepAwakeDispatcher:
@@ -2338,9 +2350,10 @@ async def test_all_runtime_tools_end_to_end(
                 machine_id: str,
                 machine_ref: str,
                 backend_type: str,
+                ownership_mode: str = "managed",
                 duration_seconds: int,
             ) -> dict[str, Any]:
-                del machine_id, machine_ref, backend_type
+                del machine_id, machine_ref, backend_type, ownership_mode
                 ka_calls.append(duration_seconds)
                 if duration_seconds <= 0:
                     return {
@@ -2355,6 +2368,36 @@ async def test_all_runtime_tools_end_to_end(
                     "effective_ttl_seconds": duration_seconds,
                 }
 
+        ephemeral_ref = json.dumps(
+            {
+                "v": 1,
+                "backend_type": "docker",
+                "ownership_mode": "managed",
+                "sandbox_id": "sb_ka_test",
+                "capabilities": {
+                    "ownership_mode": "managed",
+                    "sleep_behavior": "ephemeral",
+                    "supports_keep_awake": True,
+                    "max_keep_awake_seconds": 3600,
+                },
+            }
+        )
+        async with pg_database.session() as session:
+            ka_mc = await repositories.create_machine(
+                session,
+                resource_group_id=rg_id,
+                backend_type="docker",
+                machine_ref=ephemeral_ref,
+            )
+            await repositories.mount_machine(
+                session,
+                thread_id=th_id,
+                machine_id=ka_mc.machine_id,
+                alias="ka_box",
+                permissions="rw",
+            )
+            await session.commit()
+
         ka_executor = KalyRuntimeToolExecutor(
             database=pg_database,
             egress_gate=egress,
@@ -2365,34 +2408,40 @@ async def test_all_runtime_tools_end_to_end(
         )
         try:
             ka_clamped = await ka_executor.call_tool(
-                ctx, "machine_keep_awake", {"duration_seconds": 9999}
+                ctx, "machine_keep_awake", {"machine": "ka_box", "duration_seconds": 9999}
             )
             assert ka_clamped["supported"] is True
             assert ka_clamped["duration_seconds"] == 300
             assert ka_clamped["awake_until"] is not None
             assert ka_calls == [300]
             async with pg_database.session() as session:
-                mc_ka = await repositories.get_machine(session, mc_id)
+                mc_ka = await repositories.get_machine(session, ka_mc.machine_id)
                 assert mc_ka is not None and mc_ka.awake_until is not None
 
             ka_cleared = await ka_executor.call_tool(
-                ctx, "machine_keep_awake", {"duration_seconds": 0}
+                ctx, "machine_keep_awake", {"machine": "ka_box", "duration_seconds": 0}
             )
             assert ka_cleared["supported"] is True
             assert ka_cleared["duration_seconds"] == 0
             assert ka_cleared["awake_until"] is None
             assert ka_calls == [300, 0]
             async with pg_database.session() as session:
-                mc_ka2 = await repositories.get_machine(session, mc_id)
+                mc_ka2 = await repositories.get_machine(session, ka_mc.machine_id)
                 assert mc_ka2 is not None and mc_ka2.awake_until is None
         finally:
             await ka_executor.aclose()
+            async with pg_database.session() as session:
+                await repositories.unmount_machine(
+                    session, thread_id=th_id, machine_id=ka_mc.machine_id
+                )
+                await session.commit()
 
         snap = await executor.call_tool(
-            ctx, "create_snapshot", {"labels": {"version": "v1"}}
+            ctx, "machine_snapshot", {"label": "v1"}
         )
-        assert snap["snapshot_ref"].startswith("artifact://")
-        assert snap["labels"] == {"version": "v1"}
+        assert snap["snapshot_id"].startswith("snap_")
+        assert snap["actual_fidelity"] == "filesystem_only"
+        assert snap["label"] == "v1"
 
         # 3. detach_machine -> attach_machine -> same-RG retire_machine!
         det = await executor.call_tool(ctx, "detach_machine", {"machine_id": mc_id})
@@ -2881,3 +2930,198 @@ async def test_approved_action_request_user_approval_and_tool_exception_safety(
             and e.payload_json.get("status") == "failed"
             for e in evs
         )
+
+
+@pytest.mark.asyncio
+async def test_multiturn_frozen_tools_and_machine_state_update_delta_pg(
+    pg_database: Database,
+    redis_client: RedisClient,
+    tmp_path: Path,
+) -> None:
+    """Verify P1-13: byte-identical frozen tools JSON & accurate <machine_state_update> deltas."""
+    from kaly.machine.backend import FilesCapabilitiesProjection, MachineCapabilities, MachineHandle
+
+    gateway = ScriptedStreamingGateway(
+        [_text_step("ack-1"), _text_step("ack-2"), _text_step("ack-3"), _text_step("ack-4")]
+    )
+    admission = ScriptedAdmissionProvider(
+        lambda _req: AdmissionResult(
+            config_hash="cfg_delta_v1",
+            runtime_config={
+                "model": "gpt-5",
+                "provider": {"type": "openai", "model": "gpt-5"},
+                "enabled_capability_families": ["processes"],
+            },
+            ephemeral_credentials={"api_key": "sk-test"},
+        )
+    )
+    router = MessageRouter(redis_client)
+    egress = EgressGate(router=router, redis=redis_client)
+    pending_gate = PendingActionGate(database=pg_database, router=router)
+    tool_executor = KalyRuntimeToolExecutor(
+        database=pg_database,
+        egress_gate=egress,
+        pending_action_gate=pending_gate,
+        machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
+        artifact_store=LocalFsArtifactStore(data_dir=tmp_path / "art"),
+    )
+    runner = ThreadLoopRunner(
+        database=pg_database,
+        redis=redis_client,
+        admission_guard=AdmissionGuard(admission),
+        model_gateway=gateway,
+        egress_gate=egress,
+        tool_executor=tool_executor,
+        pending_action_gate=pending_gate,
+    )
+
+    caps_a = MachineCapabilities(
+        ownership_mode="managed",
+        sleep_behavior="ephemeral",
+        supports_keep_awake=True,
+        fork_fidelity="filesystem_only",
+        snapshot_fidelity="filesystem_only",
+        files=FilesCapabilitiesProjection(
+            enabled=True, mode="rw", supports_list=True, via="machine_daemon"
+        ),
+    )
+
+    async with pg_database.session() as s:
+        rg = await repositories.create_resource_group(s, namespace="ns_delta")
+        ch = await repositories.create_channel(
+            s,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[("user", "u1", "chat_user")],
+        )
+        th = await repositories.create_thread(
+            s,
+            resource_group_id=rg.resource_group_id,
+            channel_id=ch.channel_id,
+            channel_role="member",
+            addressing_mode="implicit_default_recipient",
+        )
+        m1_h = MachineHandle(
+            machine_id="mc_d1",
+            backend_type="docker",
+            namespace="ns_delta",
+            resource_group_id=rg.resource_group_id,
+            ownership_mode="managed",
+            capabilities=caps_a,
+        )
+        m2_h = MachineHandle(
+            machine_id="mc_d2",
+            backend_type="docker",
+            namespace="ns_delta",
+            resource_group_id=rg.resource_group_id,
+            ownership_mode="managed",
+            capabilities=caps_a,
+        )
+        m3_h = MachineHandle(
+            machine_id="mc_d3",
+            backend_type="docker",
+            namespace="ns_delta",
+            resource_group_id=rg.resource_group_id,
+            ownership_mode="managed",
+            capabilities=caps_a,
+        )
+        for h in (m1_h, m2_h, m3_h):
+            await repositories.create_machine(
+                s,
+                resource_group_id=rg.resource_group_id,
+                backend_type="docker",
+                machine_ref=h.to_machine_ref(),
+                machine_id=h.machine_id,
+            )
+        await repositories.mount_machine(
+            s,
+            thread_id=th.thread_id,
+            machine_id="mc_d1",
+            alias="work",
+            is_default=True,
+            permissions="rw",
+        )
+        await repositories.mount_machine(
+            s, thread_id=th.thread_id, machine_id="mc_d2", alias="aux", permissions="ro"
+        )
+        await s.commit()
+
+    async def _run_msg(text: str) -> None:
+        async with pg_database.session() as s:
+            await router.deliver(
+                s,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="external_actor", id="u1"),
+                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    content=MessageContent(text=text),
+                ),
+            )
+            await s.commit()
+        async with pg_database.session() as s:
+            claimed = await repositories.claim_pending_threads(
+                s, worker_id="wk_delta", batch_size=1, lease_ttl_seconds=30
+            )
+            await s.commit()
+        out = await runner.run_turn(th.thread_id, claimed[0].fencing_token)
+        assert out.status == "completed"
+
+    def _last_user_payload_text(call_idx: int) -> str:
+        msgs = gateway.calls[call_idx]["payload"]["messages"]
+        return str(msgs[-1]["content"])
+
+    # Turn 1: initial mounts inject <machine_state_update reason="initial_mounts"> & persist digest!
+    await _run_msg("turn-1")
+    t1_tool_names = {
+        str(t.get("function", {}).get("name") or t.get("name") or "")
+        for t in gateway.calls[0]["payload"]["tools"]
+    }
+    assert "machine_process_spawn" in t1_tool_names
+    t1_tools = json.dumps(gateway.calls[0]["payload"]["tools"], sort_keys=True)
+    assert '<machine_state_update reason="initial_mounts">' in _last_user_payload_text(0)
+    assert 'alias="work"' in _last_user_payload_text(0)
+    assert 'alias="aux"' in _last_user_payload_text(0)
+    async with pg_database.session() as s:
+        ck1 = await repositories.get_latest_checkpoint(s, th.thread_id)
+        assert ck1 is not None and ck1.last_machine_state_digest is not None
+        digest_1 = ck1.last_machine_state_digest
+
+    # Turn 2: unchanged mounts -> ZERO <machine_state_update> injected & tools JSON byte-identical!
+    await _run_msg("turn-2")
+    assert json.dumps(gateway.calls[1]["payload"]["tools"], sort_keys=True) == t1_tools
+    assert "<machine_state_update" not in _last_user_payload_text(1)
+
+    # Turn 3: unmount active mc_d2 -> Removed shows (unmounted), tools STILL byte-identical!
+    async with pg_database.session() as s:
+        await repositories.unmount_machine(s, thread_id=th.thread_id, machine_id="mc_d2")
+        await s.commit()
+    await _run_msg("turn-3")
+    assert json.dumps(gateway.calls[2]["payload"]["tools"], sort_keys=True) == t1_tools
+    t3_text = _last_user_payload_text(2)
+    assert '<machine_state_update reason="mount_changed">' in t3_text
+    assert "Removed since last turn:" in t3_text
+    assert '- alias="aux" (unmounted)' in t3_text
+    async with pg_database.session() as s:
+        ck3 = await repositories.get_latest_checkpoint(s, th.thread_id)
+        assert ck3 is not None and ck3.last_machine_state_digest != digest_1
+
+    # Turn 4: same-alias rebind (work: mc_d1 -> mc_d3) + retire mc_d1 -> Removed shows (retired)!
+    async with pg_database.session() as s:
+        await repositories.unmount_machine(s, thread_id=th.thread_id, machine_id="mc_d1")
+        row_d1 = await repositories.get_machine(s, "mc_d1")
+        assert row_d1 is not None
+        row_d1.status = "retired"
+        await repositories.mount_machine(
+            s,
+            thread_id=th.thread_id,
+            machine_id="mc_d3",
+            alias="work",
+            is_default=True,
+            permissions="rw",
+        )
+        await s.commit()
+    await _run_msg("turn-4")
+    assert json.dumps(gateway.calls[3]["payload"]["tools"], sort_keys=True) == t1_tools
+    t4_text = _last_user_payload_text(3)
+    assert "Removed since last turn:" in t4_text
+    assert '- alias="work" (retired)' in t4_text
+    assert '- alias="work" (default, rw, managed)' in t4_text

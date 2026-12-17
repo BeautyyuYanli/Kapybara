@@ -14,7 +14,8 @@ do not duplicate best-effort error handling.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import Depends
@@ -123,15 +124,39 @@ async def publish_subscription_control(
         )
 
 
+async def publish_keep_awake_cancel(
+    redis: RedisClient,
+    machine_ids: Sequence[str],
+    *,
+    replace_before: datetime | None = None,
+) -> None:
+    """Best-effort broadcast ``keep_awake_cancel`` across Workers for ``machine_ids``."""
+    ids = [mid for mid in dict.fromkeys(machine_ids) if mid]
+    if not ids:
+        return
+    payload: dict[str, Any] = {
+        "type": "keep_awake_cancel",
+        "machine_id": ids[0],
+        "machine_ids": ids,
+    }
+    if replace_before is not None:
+        payload["replace_before"] = replace_before.isoformat()
+    try:
+        await redis.publish_machine_revocation(payload)
+    except Exception:
+        logger.warning(
+            "Failed to publish keep_awake_cancel for %d machine(s)", len(ids), exc_info=True
+        )
+
+
 async def best_effort_retire_machines(
     dispatcher: MachineCommandDispatcher,
     machines: Sequence[Machine | tuple[str, str, str]],
 ) -> None:
-    """Best-effort dispatch physical ``retire_machine`` after PG retirement commit.
+    """Best-effort dispatch physical ``retire_machine`` or ``detach_machine`` after PG commit.
 
-    Failures (including ``503 machine_worker_unavailable`` or ``504`` timeouts)
-    are logged and suppressed because Worker GC guarantees idempotent physical
-    destruction for all ``status='retired'`` Machines.
+    - ``ownership_mode == "attached"`` -> calls ``detach_machine`` (NEVER destroys external host).
+    - ``ownership_mode == "managed"`` (or tuple) -> calls ``retire_machine`` (GC retries).
     """
     for item in machines:
         if isinstance(item, Machine):
@@ -140,24 +165,36 @@ async def best_effort_retire_machines(
                 item.machine_ref,
                 item.backend_type,
             )
+            ownership_mode = item.ownership_mode
         else:
             machine_id, machine_ref, backend_type = item
+            ownership_mode = "managed"
         try:
-            await dispatcher.retire_machine(
-                machine_id=machine_id,
-                machine_ref=machine_ref,
-                backend_type=backend_type,
-            )
+            if ownership_mode == "attached":
+                await dispatcher.detach_machine(
+                    machine_id=machine_id,
+                    machine_ref=machine_ref,
+                    backend_type=backend_type,
+                )
+            else:
+                await dispatcher.retire_machine(
+                    machine_id=machine_id,
+                    machine_ref=machine_ref,
+                    backend_type=backend_type,
+                    ownership_mode=ownership_mode,
+                )
         except GatewayHTTPError as exc:
             logger.info(
-                "Best-effort retire_machine for '%s' deferred to Worker GC (HTTP %d: %s)",
+                "Best-effort %s for '%s' deferred (HTTP %d: %s)",
+                "detach_machine" if ownership_mode == "attached" else "retire_machine",
                 machine_id,
                 exc.status_code,
                 exc.code,
             )
         except Exception:
             logger.warning(
-                "Best-effort retire_machine for '%s' failed; Worker GC will retry",
+                "Best-effort %s for '%s' failed",
+                "detach_machine" if ownership_mode == "attached" else "retire_machine",
                 machine_id,
                 exc_info=True,
             )
@@ -189,6 +226,7 @@ class GatewayDependencies:
         ws_sub_queue_size: int = 256,
         ws_conn_queue_size: int = 1024,
         ws_replay_batch_size: int = 200,
+        on_revocation: Callable[[Mapping[str, Any]], Awaitable[None] | None] | None = None,
     ) -> None:
         from .stream import GatewayStreamRegistry
 
@@ -217,6 +255,9 @@ class GatewayDependencies:
         self.ws_sub_queue_size: int = ws_sub_queue_size
         self.ws_conn_queue_size: int = ws_conn_queue_size
         self.ws_replay_batch_size: int = ws_replay_batch_size
+        self.on_revocation: Callable[[Mapping[str, Any]], Awaitable[None] | None] | None = (
+            on_revocation
+        )
 
 
 def get_gateway_deps(connection: HTTPConnection) -> GatewayDependencies:
@@ -256,6 +297,7 @@ __all__ = [
     "get_db_session",
     "get_gateway_deps",
     "publish_cancel_nudges",
+    "publish_keep_awake_cancel",
     "publish_subscription_control",
     "resource_group_control_key",
     "safe_publish_json",

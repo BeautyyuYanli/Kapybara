@@ -1,4 +1,4 @@
-"""Authoritative SQLModel definitions for all 14 ``kaly_*`` PostgreSQL tables.
+"""Authoritative SQLModel definitions for all 15 ``kaly_*`` PostgreSQL tables.
 
 Invariants enforced by this schema (LD-4 / LD-6 / LD-7 / LD-11 / LD-12):
 - All timestamps are UTC ``TIMESTAMPTZ`` and all structured blobs are ``JSONB``.
@@ -8,8 +8,12 @@ Invariants enforced by this schema (LD-4 / LD-6 / LD-7 / LD-11 / LD-12):
 - ``Channel`` is a single homogeneous scoped bus (no ``kind``, ``owner_thread_id``,
   or ``human_chat_enabled``); every ``Thread`` binds immutably to a same-group
   ``channel_id`` and registers an explicit role in ``kaly_channel_members``.
-- ``Machine`` stores logical lifecycle state only (``active | retired | destroyed``),
-  never underlying physical power/sleep state.
+- ``Machine`` stores immutable ``ownership_mode`` (``managed | attached``) and
+  honest 4-state logical lifecycle (``active | retired | destroyed | detached``),
+  never underlying physical power/sleep state, plus non-cascading provenance
+  (``parent_machine_id``, ``base_snapshot_id``) and open ``backend_type`` TEXT.
+- ``MachineSnapshot`` stores pure logical immutable fork point metadata
+  (implementation-agnostic) decoupled from source ``Machine`` lifetime.
 - ``kaly_channel_messages.search_vector`` is a PostgreSQL stored generated
   ``TSVECTOR`` column indexed with GIN for permission-scoped full-text search.
 
@@ -33,7 +37,9 @@ from sqlmodel import Field, SQLModel
 
 ResourceGroupStatus = Literal["active", "retired"]
 MachineAccessMode = Literal["concurrent", "exclusive_shell"]
-MachineStatus = Literal["active", "retired", "destroyed"]
+MachineOwnershipMode = Literal["managed", "attached"]
+MachineStatus = Literal["active", "retired", "destroyed", "detached"]
+SnapshotFidelity = Literal["memory_and_fs", "filesystem_only"]
 ChannelStatus = Literal["active", "archived"]
 ChannelDispatchPolicy = Literal["mention_only", "moderator", "broadcast"]
 ThreadStatus = Literal["idle", "running", "interrupted", "archived"]
@@ -71,6 +77,9 @@ def _in_check(column_sql: str, literal_type: Any, name: str) -> sa.CheckConstrai
 
 
 VALID_MACHINE_ACCESS_MODES: frozenset[str] = _literal_set(MachineAccessMode)
+VALID_MACHINE_OWNERSHIP_MODES: frozenset[str] = _literal_set(MachineOwnershipMode)
+VALID_MACHINE_STATUSES: frozenset[str] = _literal_set(MachineStatus)
+VALID_SNAPSHOT_FIDELITIES: frozenset[str] = _literal_set(SnapshotFidelity)
 VALID_CHANNEL_DISPATCH_POLICIES: frozenset[str] = _literal_set(ChannelDispatchPolicy)
 VALID_THREAD_ADDRESSING_MODES: frozenset[str] = _literal_set(ThreadAddressingMode)
 VALID_MOUNT_PERMISSIONS: frozenset[str] = _literal_set(MountPermissions)
@@ -166,6 +175,7 @@ class Machine(SQLModel, table=True):
 
     __tablename__ = "kaly_machines"  # type: ignore[assignment]
     __table_args__ = (
+        _in_check("ownership_mode", MachineOwnershipMode, "ck_kaly_machines_ownership_mode"),
         _in_check("access_mode", MachineAccessMode, "ck_kaly_machines_access_mode"),
         _in_check("status", MachineStatus, "ck_kaly_machines_status"),
         sa.CheckConstraint("gc_attempts >= 0", name="ck_kaly_machines_gc_attempts_nonneg"),
@@ -196,9 +206,17 @@ class Machine(SQLModel, table=True):
             nullable=False,
         )
     )
-    # Open backend identifier (local | docker | e2b | openshell | agent-sandbox | ssh | custom).
+    # Open backend identifier aligned with OpenSOL (never a closed enum).
     backend_type: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
+    ownership_mode: str = Field(
+        default="managed",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'managed'")),
+    )
     machine_ref: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
+    # Non-cascading provenance fields (destroying parent/snapshot never breaks derived machines).
+    parent_machine_id: str | None = Field(
+        default=None, sa_column=sa.Column(sa.Text, nullable=True)
+    )
     base_snapshot_id: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
     access_mode: str = Field(
         default="concurrent",
@@ -245,6 +263,9 @@ class Machine(SQLModel, table=True):
         default=None, sa_column=sa.Column(sa.DateTime(timezone=True), nullable=True)
     )
     destroyed_at: datetime | None = Field(
+        default=None, sa_column=sa.Column(sa.DateTime(timezone=True), nullable=True)
+    )
+    detached_at: datetime | None = Field(
         default=None, sa_column=sa.Column(sa.DateTime(timezone=True), nullable=True)
     )
 
@@ -828,6 +849,9 @@ class ThreadCheckpoint(SQLModel, table=True):
     invalidated_reason: str | None = Field(
         default=None, sa_column=sa.Column(sa.Text, nullable=True)
     )
+    last_machine_state_digest: str | None = Field(
+        default=None, sa_column=sa.Column(sa.Text, nullable=True)
+    )
     created_at: datetime = Field(
         default_factory=_utcnow,
         sa_column=sa.Column(
@@ -995,6 +1019,50 @@ class Tombstone(SQLModel, table=True):
     )
 
 
+# ---------------------------------------------------------------------------
+# 15. kaly_snapshots
+# ---------------------------------------------------------------------------
+
+
+class MachineSnapshot(SQLModel, table=True):
+    """Pure logical immutable fork point decoupled from source Machine lifetime."""
+
+    __tablename__ = "kaly_snapshots"  # type: ignore[assignment]
+    __table_args__ = (
+        _in_check("actual_fidelity", SnapshotFidelity, "ck_kaly_snapshots_fidelity"),
+        sa.Index("ix_kaly_snapshots_ns_rg", "namespace", "resource_group_id"),
+        sa.Index("ix_kaly_snapshots_source", "source_machine_id"),
+    )
+
+    snapshot_id: str = Field(sa_column=sa.Column(sa.Text, primary_key=True, nullable=False))
+    namespace: str = Field(
+        default="default",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'default'")),
+    )
+    resource_group_id: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
+    # Non-cascading provenance: destroying the source Machine never breaks the Snapshot.
+    source_machine_id: str | None = Field(
+        default=None, sa_column=sa.Column(sa.Text, nullable=True)
+    )
+    backend_type: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
+    snapshot_ref: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
+    actual_fidelity: str = Field(
+        default="filesystem_only",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'filesystem_only'")),
+    )
+    label: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
+    metadata_json: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=sa.Column(JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
+    )
+    created_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=sa.Column(
+            sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
+    )
+
+
 target_metadata = SQLModel.metadata
 
 __all__ = [
@@ -1007,10 +1075,13 @@ __all__ = [
     "VALID_DELIVERY_WHEN",
     "VALID_HARNESS_TYPES",
     "VALID_MACHINE_ACCESS_MODES",
+    "VALID_MACHINE_OWNERSHIP_MODES",
+    "VALID_MACHINE_STATUSES",
     "VALID_MESSAGE_KINDS",
     "VALID_MESSAGE_ORIGINS",
     "VALID_MOUNT_PERMISSIONS",
     "VALID_PENDING_ACTION_STATUSES",
+    "VALID_SNAPSHOT_FIDELITIES",
     "VALID_THREAD_ADDRESSING_MODES",
     "VALID_THREAD_CHANNEL_ROLES",
     "VALID_TOMBSTONE_SCOPE_TYPES",
@@ -1034,6 +1105,8 @@ __all__ = [
     "InboxDelivery",
     "Machine",
     "MachineAccessMode",
+    "MachineOwnershipMode",
+    "MachineSnapshot",
     "MachineStatus",
     "MessageKind",
     "MessageOrigin",
@@ -1042,6 +1115,7 @@ __all__ = [
     "PendingActionStatus",
     "ResourceGroup",
     "ResourceGroupStatus",
+    "SnapshotFidelity",
     "Thread",
     "ThreadAddressingMode",
     "ThreadChannelRole",

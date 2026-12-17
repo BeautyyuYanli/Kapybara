@@ -206,6 +206,7 @@ async fn local_preserves_bytes_argv_environment_cwd_and_nonzero_exit() {
             command,
             stdin: input.clone(),
             timeout: Some(Duration::from_secs(5)),
+            max_output_bytes: None,
         })
         .await
         .unwrap();
@@ -224,6 +225,7 @@ async fn local_timeout_cancels_the_process_group_and_classifies_missing_program(
             command: Command::shell(script),
             stdin: Vec::new(),
             timeout: Some(Duration::from_millis(60)),
+            max_output_bytes: None,
         })
         .await
         .unwrap_err();
@@ -290,6 +292,7 @@ async fn ssh_fixture() -> (Daemon, Connection, PathBuf) {
                 command: Command::new("true", Vec::<String>::new()),
                 stdin: Vec::new(),
                 timeout: Some(Duration::from_secs(2)),
+                max_output_bytes: None,
             })
             .await
             .is_ok()
@@ -328,6 +331,7 @@ async fn real_ssh_preserves_executable_arguments_input_and_host_verification() {
             command,
             stdin: input.clone(),
             timeout: Some(Duration::from_secs(5)),
+            max_output_bytes: None,
         })
         .await
         .unwrap();
@@ -1789,7 +1793,7 @@ async fn real_docker_lifecycle_exec_and_in_container_pueue() {
         resource.start().await?;
         assert!(lifecycle.list().await?.iter().any(|info| info.sandbox == *resource.reference() && info.state == SandboxState::Running));
         let connection = backend.connection(resource.reference())?;
-        let result = connection.exec(ExecRequest { command: Command::new("python3", ["-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.stderr.buffer.write(b'\\xff'); sys.exit(7)"]), stdin: b"\x00\xffinput".to_vec(), timeout: Some(Duration::from_secs(5)) }).await?;
+        let result = connection.exec(ExecRequest { command: Command::new("python3", ["-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.stderr.buffer.write(b'\\xff'); sys.exit(7)"]), stdin: b"\x00\xffinput".to_vec(), timeout: Some(Duration::from_secs(5)), max_output_bytes: None }).await?;
         assert_eq!(result.stdout, b"\x00\xffinput"); assert_eq!(result.stderr, b"\xff"); assert_eq!(result.exit.code, Some(7));
         for (command, stdout, code) in [
             (Command::new("true", Vec::<String>::new()), Vec::new(), 0),
@@ -1800,6 +1804,7 @@ async fn real_docker_lifecycle_exec_and_in_container_pueue() {
                 command,
                 stdin: vec![0xff; 10_000_000],
                 timeout: None,
+                max_output_bytes: None,
             })).await.expect("native exit must cancel unconsumed Docker stdin")?;
             assert_eq!(result.stdout, stdout);
             assert!(result.stderr.is_empty());
@@ -1809,7 +1814,7 @@ async fn real_docker_lifecycle_exec_and_in_container_pueue() {
         let config_path = format!("{directory}/pueue.yml");
         assert!(connection.exec(ExecRequest::new(Command::new("mkdir", ["-p", directory]))).await?.exit.success());
         let config = format!("shared:\n  pueue_directory: {directory}\n  runtime_directory: {directory}\nclient:\n  read_local_logs: true\n");
-        assert!(connection.exec(ExecRequest { command: Command::new("tee", [&config_path]), stdin: config.into_bytes(), timeout: Some(Duration::from_secs(5)) }).await?.exit.success());
+        assert!(connection.exec(ExecRequest { command: Command::new("tee", [&config_path]), stdin: config.into_bytes(), timeout: Some(Duration::from_secs(5)), max_output_bytes: None }).await?.exit.success());
         let daemon = connection.exec(ExecRequest::new(Command::new("pueued", ["--config", config_path.as_str(), "--daemonize"]))).await?;
         assert!(daemon.exit.success());
         for _attempt in 0..100 {

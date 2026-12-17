@@ -219,6 +219,7 @@ impl Pueue {
                 },
                 stdin: Vec::new(),
                 timeout: Some(self.config.request_timeout),
+                max_output_bytes: None,
             })
             .await
             .map_err(|mut error| {
