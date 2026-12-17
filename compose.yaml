@@ -6,6 +6,12 @@
 #   publishes :8080 (bound to 127.0.0.1 by default via KAPY_HTTP_BIND).
 # - kaly-worker binds zero inbound ports (ports and expose omitted) and uses
 #   a portless healthcheck probing /var/run/kaly/worker-healthy.
+# - The host Docker socket (${DOCKER_SOCK:-/var/run/docker.sock}) is mounted
+#   exclusively into kaly-worker (non-root UID 10001 with supplementary group
+#   DOCKER_GID) for OpenSOL `docker` managed machines, and kaly-worker joins
+#   the dedicated `managed-machines` bridge network so sibling managed containers
+#   are reachable via `opensol_expose` without publishing host ports or exposing
+#   internal data/control-plane networks.
 # - All 6 required secrets fail closed if unset or empty; run ./deploy/scripts/init-env.sh first.
 
 x-kaly-build: &kaly-build
@@ -184,14 +190,18 @@ services:
       KALY_MACHINE_OAR_SESSIONS_ROOT: /var/lib/kaly/harness-sessions
       KAPY_INTEGRATION_BASE_URL: http://kapy-backend:8001
       KAPY_INTEGRATION_INTERNAL_TOKEN: ${KAPY_INTERNAL_TOKEN:?Run ./deploy/scripts/init-env.sh first}
+    group_add:
+      - "${DOCKER_GID:-0}"
     volumes:
       - kaly_artifacts_data:/var/lib/kaly/artifacts
       - kaly_worker_machines_data:/var/lib/kaly/machines
       - kaly_worker_oar_data:/var/lib/kaly/harness-sessions
+      - "${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock"
     networks:
       - kaly-data
       - kapy-internal
       - worker-egress
+      - managed-machines
     healthcheck:
       test:
         [
@@ -275,6 +285,8 @@ networks:
   frontend-edge:
     internal: true
   worker-egress:
+    driver: bridge
+  managed-machines:
     driver: bridge
   public-edge:
     driver: bridge

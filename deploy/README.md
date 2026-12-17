@@ -14,7 +14,7 @@ Production-grade, non-root, multi-container Docker Compose deployment for the sp
 | `kaly-migrate` | `kaly-server.Dockerfile` | One-shot Alembic migration (`upgrade head`) | `kaly-data` | none |
 | `kapy-migrate` | `kapy-backend.Dockerfile` | One-shot Alembic migration (`upgrade head`) | `kapy-data` | none |
 | `kaly-gateway` | `kaly-server.Dockerfile` | Stateless Kaly API v3 + `WS /v3/stream` (`KALY_MODE=gateway`) | `kaly-data`, `app-edge` | none |
-| `kaly-worker` | `kaly-server.Dockerfile` | Portless background Worker (`KALY_MODE=worker`, zero inbound ports) | `kaly-data`, `kapy-internal`, `worker-egress` | none |
+| `kaly-worker` | `kaly-server.Dockerfile` | Portless background Worker (`KALY_MODE=worker`, zero inbound ports; mounts host Docker socket for managed `docker` machines) | `kaly-data`, `kapy-internal`, `worker-egress`, `managed-machines` | none |
 | `kapy-backend` | `kapy-backend.Dockerfile` | Isolated Kapy FastAPI backend (multi-worker Uvicorn) | `kapy-data`, `app-edge`, `kapy-internal`, `frontend-edge` | none |
 | `kapy-frontend` | `kapy-frontend.Dockerfile` | Unprivileged Nginx serving built Vue 3 SPA + `/api/*` & `WS /api/stream` proxy | `frontend-edge`, `public-edge` | `${KAPY_HTTP_BIND:-127.0.0.1}:${KAPY_HTTP_PORT:-8088}:8080` |
 
@@ -26,6 +26,7 @@ Production-grade, non-root, multi-container Docker Compose deployment for the sp
 - `kapy-internal` (`internal: true`): `kaly-worker` -> `kapy-backend` (`/internal/kaly/*`).
 - `frontend-edge` (`internal: true`): `kapy-frontend` -> `kapy-backend`.
 - `worker-egress` (`bridge`): outbound provider/sandbox access from `kaly-worker`.
+- `managed-machines` (`bridge`): dedicated sandbox bridge shared between `kaly-worker` and sibling managed Docker machines (set `host_config.NetworkMode` to `<compose-project>_managed-machines` when dialing `kapy daemon` over `opensol_expose` without publishing host ports).
 - `public-edge` (`bridge`): host port binding on `kapy-frontend` only.
 
 ### Persistent Named Volumes
@@ -36,6 +37,12 @@ Production-grade, non-root, multi-container Docker Compose deployment for the sp
 - `kaly_artifacts_data` -> shared between `kaly-gateway` and `kaly-worker` at `/var/lib/kaly/artifacts`
 - `kaly_worker_machines_data` -> `kaly-worker:/var/lib/kaly/machines`
 - `kaly_worker_oar_data` -> `kaly-worker:/var/lib/kaly/harness-sessions`
+
+### Managed Docker Machines (Host Docker Socket)
+
+- `kaly-worker` is the **only** service that mounts `${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock`; `kaly-gateway`, `kapy-backend`, `kapy-frontend`, migration jobs, and databases have zero Docker socket access.
+- `kaly-worker` remains strictly non-root (`UID 10001`) and receives supplementary group access via `group_add: ["${DOCKER_GID:-0}"]`. `./deploy/scripts/init-env.sh` automatically detects `DOCKER_GID` from the host socket (`stat -c '%g' /var/run/docker.sock`). If updating an existing `.env`, add `DOCKER_SOCK=/var/run/docker.sock` and `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)`.
+- Pure Layer-1/2 OpenSOL `docker` managed machines (`daemon_dial.mode="none"`) operate directly over `/var/run/docker.sock` with zero extra network configuration. For Tier-2 `kapy daemon` containers (`kapy-machine:local` with `daemon_dial.mode="opensol_expose"`), set `default_sandbox_spec.host_config.NetworkMode` to `<compose-project>_managed-machines` so `kaly-worker` reaches the sibling container's port `8780` over the dedicated `managed-machines` bridge without publishing host ports or exposing internal databases/control-plane networks.
 
 ## Bootstrapping Secrets
 

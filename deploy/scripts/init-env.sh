@@ -80,6 +80,25 @@ generate_secret() {
     fi
 }
 
+detect_docker_gid() {
+    local sock_path="$1"
+    local gid=""
+    if [[ -S "${sock_path}" || -e "${sock_path}" ]]; then
+        gid="$(stat -c '%g' "${sock_path}" 2>/dev/null || stat -f '%g' "${sock_path}" 2>/dev/null || true)"
+    fi
+    if [[ ! "${gid}" =~ ^[0-9]+$ ]] && command -v getent >/dev/null 2>&1; then
+        gid="$(getent group docker 2>/dev/null | cut -d: -f3 || true)"
+    fi
+    if [[ "${gid}" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "${gid}"
+    else
+        printf '0\n'
+    fi
+}
+
+DOCKER_SOCK="${DOCKER_SOCK:-/var/run/docker.sock}"
+DOCKER_GID="${DOCKER_GID:-$(detect_docker_gid "${DOCKER_SOCK}")}"
+
 KALY_POSTGRES_PASSWORD="$(generate_secret)"
 KAPY_POSTGRES_PASSWORD="$(generate_secret)"
 KALY_API_TOKEN="$(generate_secret)"
@@ -121,6 +140,9 @@ KAPY_WEB_TOKEN=${KAPY_WEB_TOKEN}
 
 KAPY_WEB_CONCURRENCY=2
 KALY_WORKER_CONCURRENCY=8
+
+DOCKER_SOCK=${DOCKER_SOCK}
+DOCKER_GID=${DOCKER_GID}
 EOF
 
 chmod 0600 "${TMP_FILE}"
