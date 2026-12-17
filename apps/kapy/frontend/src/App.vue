@@ -58,7 +58,7 @@ function openTokenModal(): void {
 <template>
   <div class="app-shell">
     <header class="app-header">
-      <div class="row">
+      <div class="app-header-left">
         <div class="app-brand">
           <span>Kapy</span>
           <span class="app-brand-tag">VoltAgent v3</span>
@@ -77,7 +77,7 @@ function openTokenModal(): void {
           data-testid="ws-status-badge"
         >
           <span class="status-dot" />
-          {{ wsStatusDisplay.label }}
+          <span class="ws-status-label">{{ wsStatusDisplay.label }}</span>
         </span>
         <button
           type="button"
@@ -85,7 +85,8 @@ function openTokenModal(): void {
           data-testid="open-token-modal-btn"
           @click="openTokenModal"
         >
-          {{ hasToken ? "Web Token: Set" : "Web Token" }}
+          <span class="hide-xs">{{ hasToken ? "Web Token: Set" : "Web Token" }}</span>
+          <span class="show-xs">{{ hasToken ? "Token ✓" : "Token" }}</span>
         </button>
       </div>
     </header>

@@ -28,6 +28,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   refresh: [];
+  close: [];
 }>();
 
 const busyThreadIds = reactive<Record<string, boolean>>({});
@@ -101,7 +102,7 @@ const threadRows = computed(() =>
       thread,
       agent,
       displayName: agent?.name || thread.profile_id || "Unbound Thread",
-      harnessLabel: formatHarnessLabel(thread.harness),
+      harnessLabel: formatHarnessLabel(thread.harness_config ?? thread.harness),
       statusClass: statusBadgeClass(thread.status),
       hasDrift,
       pendingCount,
@@ -168,15 +169,26 @@ async function toggleEvents(threadId: string): Promise<void> {
   <aside class="inspector-drawer" data-testid="thread-inspector">
     <div class="panel-header" style="border-radius: 0">
       <strong>Thread Inspector ({{ threadRows.length }})</strong>
-      <button
-        type="button"
-        class="btn btn-sm"
-        :disabled="loading"
-        data-testid="inspector-refresh-btn"
-        @click="emit('refresh')"
-      >
-        Refresh
-      </button>
+      <div class="row" style="gap: 6px">
+        <button
+          type="button"
+          class="btn btn-sm"
+          :disabled="loading"
+          data-testid="inspector-refresh-btn"
+          @click="emit('refresh')"
+        >
+          Refresh
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          aria-label="Close Thread Inspector"
+          data-testid="inspector-close-btn"
+          @click="emit('close')"
+        >
+          ×
+        </button>
+      </div>
     </div>
 
     <div class="inspector-scroll">

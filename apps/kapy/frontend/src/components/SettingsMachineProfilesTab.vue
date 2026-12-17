@@ -248,8 +248,8 @@ async function handleDeleteProfile(profile: MachineProfileResponse): Promise<voi
               <option v-for="m in TRANSPORT_DIAL_MODES" :key="m" :value="m">{{ m }}</option>
             </select>
           </div>
-          <div class="row">
-            <div class="field" style="flex: 1">
+          <div class="row-wrap">
+            <div class="field" style="flex: 1 1 130px">
               <label for="prof-ttl">idle_stop_ttl_seconds</label>
               <input
                 id="prof-ttl"
@@ -261,7 +261,7 @@ async function handleDeleteProfile(profile: MachineProfileResponse): Promise<voi
                 data-testid="profile-ttl-input"
               />
             </div>
-            <div class="field" style="flex: 1">
+            <div class="field" style="flex: 1 1 130px">
               <label for="prof-ka">max_keep_awake_seconds</label>
               <input
                 id="prof-ka"

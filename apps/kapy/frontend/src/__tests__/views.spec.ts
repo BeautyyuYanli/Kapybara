@@ -470,7 +470,7 @@ describe("Kapy Vue components and views", () => {
       });
     });
 
-    it("toggles auto_wake_paused with cascade_cancel when pausing and omits cascade_cancel when resuming", async () => {
+    it("toggles auto_wake_paused with cascade_cancel_running when pausing and omits it when resuming", async () => {
       const rg = makeRg({ resource_group_id: "rg_42", auto_wake_paused: false });
       const creditsSpy = vi
         .spyOn(kapyApi, "updateResourceGroupCredits")
@@ -482,7 +482,7 @@ describe("Kapy Vue components and views", () => {
       await flushPromises();
       expect(creditsSpy).toHaveBeenLastCalledWith("rg_42", {
         auto_wake_paused: true,
-        cascade_cancel: true,
+        cascade_cancel_running: true,
       });
 
       await wrapper.setProps({ resourceGroup: { ...rg, auto_wake_paused: true } });
@@ -1412,12 +1412,33 @@ describe("Kapy Vue components and views", () => {
       expect(createRgSpy).not.toHaveBeenCalled();
       expect(patchChSpy).not.toHaveBeenCalled();
       expect(createThSpy).toHaveBeenCalledTimes(3);
+      expect(createThSpy).toHaveBeenNthCalledWith(1, {
+        resource_group_id: "rg_new",
+        channel_id: "ch_single",
+        channel_role: "member",
+        profile_id: "agt_1",
+        harness_config: { type: "pydantic_ai" },
+      });
+      expect(createThSpy).toHaveBeenNthCalledWith(3, {
+        resource_group_id: "rg_new",
+        channel_id: "ch_multi",
+        channel_role: "member",
+        profile_id: "agt_2",
+        harness_config: { type: "oar" },
+      });
 
-      // Also verify "+ Add Agent Member" modal adds a member thread and closes cleanly.
+      // Also verify "+ Add Agent Member" modal adds a member thread with structured harness_config.
       await wrapper.find('[data-testid="add-member-btn"]').trigger("click");
       await wrapper.find('[data-testid="add-member-form"]').trigger("submit");
       await flushPromises();
       expect(createThSpy).toHaveBeenCalledTimes(4);
+      expect(createThSpy).toHaveBeenLastCalledWith({
+        resource_group_id: "rg_new",
+        channel_id: "ch_multi",
+        channel_role: "member",
+        profile_id: "agt_1",
+        harness_config: { type: "pydantic_ai" },
+      });
       expect(wrapper.find('[data-testid="add-member-modal"]').exists()).toBe(false);
     });
 
@@ -1535,14 +1556,12 @@ describe("Kapy Vue components and views", () => {
 
       await wrapper.find('[data-testid="create-machine-form"]').trigger("submit");
       await flushPromises();
-      expect(createMachineSpy).toHaveBeenCalledWith(
-        "rg_1",
-        expect.objectContaining({
-          backend_type: "e2b",
-          snapshot_ref: "snap_e2b_v1",
-          profile_id: "mp_e2b",
-        }),
-      );
+      expect(createMachineSpy).toHaveBeenCalledWith("rg_1", {
+        backend_type: "e2b",
+        snapshot_ref: "snap_e2b_v1",
+        access_mode: "concurrent",
+        allow_cross_group_mount: false,
+      });
       expect(getMachineSpy).toHaveBeenCalledTimes(1);
       expect(getMachineSpy).toHaveBeenCalledWith("m_2");
 
@@ -1570,7 +1589,11 @@ describe("Kapy Vue components and views", () => {
       });
       const createSnapSpy = vi
         .spyOn(kapyApi, "createMachineSnapshot")
-        .mockResolvedValue({ snapshot_id: "snap_99", label: "checkpoint-1" });
+        .mockResolvedValue({
+          snapshot_id: "artifact://snap_99",
+          snapshot_ref: "artifact://snap_99",
+          label: "checkpoint-1",
+        });
       const deleteSnapSpy = vi.spyOn(kapyApi, "deleteSnapshot").mockResolvedValue({});
       const retireSpy = vi.spyOn(kapyApi, "retireMachine").mockResolvedValue(mRetired);
 
@@ -1648,16 +1671,16 @@ describe("Kapy Vue components and views", () => {
       const listFilesSpy = vi
         .spyOn(kapyApi, "listMachineFiles")
         .mockResolvedValueOnce({
-          path: "/workspace",
+          path: ".",
           entries: [
-            { name: "src", path: "/workspace/src", is_dir: true },
-            { name: "README.md", path: "/workspace/README.md", is_dir: false, size: 12 },
+            { name: "src", path: "src", is_dir: true },
+            { name: "README.md", path: "README.md", is_dir: false, size: 12 },
           ],
         })
-        .mockResolvedValueOnce({ path: "/workspace/src", entries: [] })
-        .mockResolvedValue({ path: "/workspace", entries: [] });
+        .mockResolvedValueOnce({ path: "src", entries: [] })
+        .mockResolvedValue({ path: ".", entries: [] });
       const readFileSpy = vi.spyOn(kapyApi, "readMachineFile").mockResolvedValue({
-        path: "/workspace/README.md",
+        path: "README.md",
         content: "# Hello",
       });
       const writeFileSpy = vi.spyOn(kapyApi, "writeMachineFile").mockResolvedValue({});
@@ -1691,33 +1714,33 @@ describe("Kapy Vue components and views", () => {
       // List directory, read file, write file, download file, navigate dir & Up.
       await wrapper.find('[data-testid="files-list-form"]').trigger("submit");
       await flushPromises();
-      expect(listFilesSpy).toHaveBeenCalledWith("m_1", "/workspace");
+      expect(listFilesSpy).toHaveBeenCalledWith("m_1", ".");
 
       const entries = wrapper.findAll('[data-testid="file-entry"]');
       await entries[1].trigger("click");
       await flushPromises();
-      expect(readFileSpy).toHaveBeenCalledWith("m_1", "/workspace/README.md");
+      expect(readFileSpy).toHaveBeenCalledWith("m_1", "README.md");
 
       await wrapper.find('[data-testid="file-content-textarea"]').setValue("# Updated");
       await wrapper.find('[data-testid="file-write-btn"]').trigger("click");
       await flushPromises();
       expect(writeFileSpy).toHaveBeenCalledWith("m_1", {
-        path: "/workspace/README.md",
+        path: "README.md",
         content: "# Updated",
       });
 
       await wrapper.find('[data-testid="file-download-btn"]').trigger("click");
       await flushPromises();
-      expect(downloadFileSpy).toHaveBeenCalledWith("m_1", "/workspace/README.md");
+      expect(downloadFileSpy).toHaveBeenCalledWith("m_1", "README.md");
       expect(createObjUrlSpy).toHaveBeenCalledTimes(1);
       expect(revokeObjUrlSpy).toHaveBeenCalledWith("blob:mock-url");
 
       await entries[0].trigger("click");
       await flushPromises();
-      expect(listFilesSpy).toHaveBeenCalledWith("m_1", "/workspace/src");
+      expect(listFilesSpy).toHaveBeenCalledWith("m_1", "src");
       await wrapper.find('[data-testid="files-up-btn"]').trigger("click");
       await flushPromises();
-      expect(listFilesSpy).toHaveBeenLastCalledWith("m_1", "/workspace");
+      expect(listFilesSpy).toHaveBeenLastCalledWith("m_1", ".");
 
       // Raw binary upload via file input.
       const mockFile = new File([new Uint8Array([1, 2, 3, 4])], "data.bin", {
@@ -1729,14 +1752,14 @@ describe("Kapy Vue components and views", () => {
       await wrapper.find('[data-testid="file-upload-btn"]').trigger("click");
       await flushPromises();
       expect(uploadFileSpy).toHaveBeenCalledWith("m_1", mockFile, {
-        path: "/workspace/data.bin",
+        path: "data.bin",
       });
 
       // Direct Exec success (stdout) & failure (non-zero exit_code + stderr).
       await wrapper.find('[data-testid="exec-command-input"]').setValue("ls");
       await wrapper.find('[data-testid="exec-form"]').trigger("submit");
       await flushPromises();
-      expect(execSpy).toHaveBeenCalledWith("m_1", { command: "ls", cwd: "/workspace" });
+      expect(execSpy).toHaveBeenCalledWith("m_1", { cmd: "ls" });
       expect(wrapper.find('[data-testid="exec-exit-code"]').text()).toContain("exit_code=0");
       expect(wrapper.find('[data-testid="exec-stdout"]').text()).toContain("README.md");
 

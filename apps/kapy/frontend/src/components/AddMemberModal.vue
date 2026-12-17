@@ -41,7 +41,7 @@ async function handleSubmit(): Promise<void> {
       channel_id: props.channelId,
       channel_role: "member",
       profile_id: selectedAgentId.value,
-      harness: normalizeHarness(agent?.harness),
+      harness_config: { type: normalizeHarness(agent?.harness) },
     });
     emit("added", created);
   } catch (err) {

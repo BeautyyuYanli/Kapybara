@@ -333,7 +333,7 @@ describe("KapyHttpClient", () => {
     });
     await client.updateResourceGroupCredits("rg_1", {
       auto_wake_paused: true,
-      cascade_cancel: true,
+      cascade_cancel_running: true,
     });
     await client.createTombstones({ scope_type: "resource_group", scope_id: "rg_1" });
     await client.keepAwakeMachine("mc_1", { duration_seconds: 600 });
@@ -386,7 +386,7 @@ describe("KapyHttpClient", () => {
       {
         method: "POST",
         url: "/api/resource-groups/rg_1/credits",
-        body: { auto_wake_paused: true, cascade_cancel: true },
+        body: { auto_wake_paused: true, cascade_cancel_running: true },
       },
       {
         method: "POST",

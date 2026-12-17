@@ -19,13 +19,13 @@ const emit = defineEmits<{
   notice: [message: string];
 }>();
 
-const currentDir = ref("/workspace");
+const currentDir = ref(".");
 const fileEntries = ref<MachineFileEntry[]>([]);
 const loadingFiles = ref(false);
 const activeFilePath = ref("");
 const activeFileContent = ref("");
 const savingFile = ref(false);
-const uploadTargetPath = ref("/workspace/upload.bin");
+const uploadTargetPath = ref("upload.bin");
 const uploadFileObj = ref<File | null>(null);
 const uploading = ref(false);
 const filesError = ref<string | null>(null);
@@ -37,14 +37,42 @@ interface NormalizedFileRow {
   sizeLabel: string;
 }
 
+function joinMachinePath(dir: string, name: string): string {
+  const cleaned = dir.trim().replace(/\/+$/, "");
+  if (!cleaned || cleaned === ".") {
+    return name;
+  }
+  if (cleaned === "/") {
+    return `/${name}`;
+  }
+  return `${cleaned}/${name}`;
+}
+
+function parentMachineDir(dir: string): string {
+  const cleaned = dir.trim().replace(/\/+$/, "");
+  if (!cleaned || cleaned === ".") {
+    return ".";
+  }
+  if (cleaned === "/") {
+    return "/";
+  }
+  const idx = cleaned.lastIndexOf("/");
+  if (idx < 0) {
+    return ".";
+  }
+  if (idx === 0) {
+    return "/";
+  }
+  return cleaned.slice(0, idx);
+}
+
 const fileRows = computed<NormalizedFileRow[]>(() => {
-  const base = currentDir.value.replace(/\/+$/, "");
   return fileEntries.value.map((entry) => {
     const isDir =
       typeof entry.is_dir === "boolean"
         ? entry.is_dir
         : entry.type === "dir" || entry.type === "directory";
-    const fullPath = entry.path || `${base}/${entry.name}`;
+    const fullPath = entry.path || joinMachinePath(currentDir.value, entry.name);
     const rawSize = entry.size ?? entry.size_bytes;
     return {
       entry,
@@ -56,7 +84,7 @@ const fileRows = computed<NormalizedFileRow[]>(() => {
 });
 
 async function handleListFiles(dirPath?: string): Promise<void> {
-  const targetDir = (dirPath ?? currentDir.value).trim() || "/workspace";
+  const targetDir = (dirPath ?? currentDir.value).trim() || ".";
   currentDir.value = targetDir;
   loadingFiles.value = true;
   filesError.value = null;
@@ -71,10 +99,7 @@ async function handleListFiles(dirPath?: string): Promise<void> {
 }
 
 function navigateParentDir(): void {
-  const cleaned = currentDir.value.replace(/\/+$/, "");
-  const idx = cleaned.lastIndexOf("/");
-  const parent = idx <= 0 ? "/" : cleaned.slice(0, idx);
-  void handleListFiles(parent);
+  void handleListFiles(parentMachineDir(currentDir.value));
 }
 
 async function handleClickRow(row: NormalizedFileRow): Promise<void> {
@@ -120,8 +145,7 @@ function handleFileInputChange(event: Event): void {
   const file = input.files?.[0] ?? null;
   uploadFileObj.value = file;
   if (file) {
-    const base = currentDir.value.replace(/\/+$/, "");
-    uploadTargetPath.value = `${base}/${file.name}`;
+    uploadTargetPath.value = joinMachinePath(currentDir.value, file.name);
   }
 }
 
@@ -171,32 +195,35 @@ async function handleDownloadFile(path: string): Promise<void> {
       <strong>Direct Files Browser</strong>
     </div>
     <div class="panel-body col">
-      <form class="row" data-testid="files-list-form" @submit.prevent="handleListFiles()">
+      <form class="row-wrap" data-testid="files-list-form" @submit.prevent="handleListFiles()">
         <input
           v-model="currentDir"
           type="text"
           class="input mono"
-          placeholder="/workspace"
+          style="flex: 1 1 160px"
+          placeholder="."
           :disabled="readOnly"
           data-testid="files-dir-input"
         />
-        <button
-          type="button"
-          class="btn btn-sm"
-          :disabled="readOnly"
-          data-testid="files-up-btn"
-          @click="navigateParentDir"
-        >
-          Up
-        </button>
-        <button
-          type="submit"
-          class="btn btn-sm btn-primary"
-          :disabled="readOnly || loadingFiles"
-          data-testid="files-list-btn"
-        >
-          List
-        </button>
+        <div class="row">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="readOnly"
+            data-testid="files-up-btn"
+            @click="navigateParentDir"
+          >
+            Up
+          </button>
+          <button
+            type="submit"
+            class="btn btn-sm btn-primary"
+            :disabled="readOnly || loadingFiles"
+            data-testid="files-list-btn"
+          >
+            List
+          </button>
+        </div>
       </form>
 
       <div v-if="filesError" class="error-text">{{ filesError }}</div>
@@ -229,32 +256,35 @@ async function handleDownloadFile(path: string): Promise<void> {
 
       <!-- File Read / Write Editor -->
       <div class="col" style="padding-top: 8px; border-top: 1px solid var(--border)">
-        <div class="row">
+        <div class="row-wrap">
           <input
             v-model="activeFilePath"
             type="text"
             class="input mono"
-            placeholder="/workspace/file.txt"
+            style="flex: 1 1 180px"
+            placeholder="notes/file.txt"
             :disabled="readOnly"
             data-testid="file-edit-path-input"
           />
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="readOnly || !activeFilePath.trim()"
-            @click="handleReadFile(activeFilePath)"
-          >
-            Read
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            :disabled="readOnly || savingFile || !activeFilePath.trim()"
-            data-testid="file-write-btn"
-            @click="handleWriteFile"
-          >
-            {{ savingFile ? "Saving..." : "Write" }}
-          </button>
+          <div class="row">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="readOnly || !activeFilePath.trim()"
+              @click="handleReadFile(activeFilePath)"
+            >
+              Read
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="readOnly || savingFile || !activeFilePath.trim()"
+              data-testid="file-write-btn"
+              @click="handleWriteFile"
+            >
+              {{ savingFile ? "Saving..." : "Write" }}
+            </button>
+          </div>
         </div>
         <textarea
           v-model="activeFileContent"
@@ -270,6 +300,7 @@ async function handleDownloadFile(path: string): Promise<void> {
       <div class="row-wrap" style="padding-top: 8px; border-top: 1px solid var(--border)">
         <input
           type="file"
+          style="max-width: 100%"
           :disabled="readOnly || uploading"
           data-testid="file-upload-input"
           @change="handleFileInputChange"
@@ -278,8 +309,8 @@ async function handleDownloadFile(path: string): Promise<void> {
           v-model="uploadTargetPath"
           type="text"
           class="input mono"
-          style="max-width: 240px"
-          placeholder="/workspace/upload.bin"
+          style="flex: 1 1 160px; max-width: 240px"
+          placeholder="upload.bin"
           :disabled="readOnly || uploading"
           data-testid="file-upload-path-input"
         />

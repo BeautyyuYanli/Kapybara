@@ -212,7 +212,7 @@ export interface ResourceGroupCreditsRequest {
   auto_wake_credits?: number | null;
   auto_wake_credit_limit?: number | null;
   auto_wake_paused?: boolean;
-  cascade_cancel?: boolean;
+  cascade_cancel_running?: boolean;
 }
 
 export interface ResourceGroupRetireRequest {
@@ -270,8 +270,7 @@ export interface ChannelMemberMutationRequest {
 }
 
 export interface ChannelArchiveRequest {
-  cascade_retire_exclusive_machines?: boolean;
-  reason?: string;
+  retire_exclusive_machines?: boolean;
 }
 
 export type MessageKind = "chat" | "action_card" | "actor_signal" | "system";
@@ -404,6 +403,7 @@ export interface Thread {
   channel_id: string;
   status: ThreadStatus;
   profile_id: string | null;
+  harness_config?: Record<string, unknown> | null;
   harness?: AgentHarness | Record<string, unknown>;
   last_config_hash: string | null;
   last_seq: number;
@@ -421,7 +421,7 @@ export interface ThreadCreateRequest {
   channel_role: ThreadChannelRole;
   profile_id?: string | null;
   addressing_mode?: AddressingMode;
-  harness?: AgentHarness | Record<string, unknown>;
+  harness_config?: Record<string, unknown> | null;
   machine_mounts?: ThreadMachineMount[];
 }
 
@@ -452,9 +452,9 @@ export interface ThreadWithdrawRequest {
 }
 
 export interface ThreadArchiveRequest {
+  archive_channel_if_last?: boolean;
   cascade_channel?: boolean;
-  cascade_retire_exclusive_machines?: boolean;
-  reason?: string;
+  retire_exclusive_machines?: boolean;
 }
 
 export type ActionDecision = "approve" | "deny" | "cancel";
@@ -496,8 +496,8 @@ export interface MachineCreateRequest {
   access_mode?: MachineAccessMode;
   allow_cross_group_mount?: boolean;
   keep_awake_seconds?: number;
-  profile_id?: string;
-  spec?: Record<string, unknown>;
+  machine_id?: string;
+  options?: Record<string, unknown>;
 }
 
 export interface MachineFileEntry {
@@ -552,8 +552,10 @@ export interface DownloadedMachineFile {
 }
 
 export interface MachineExecRequest {
-  command: string;
+  cmd: string | string[];
   cwd?: string;
+  env?: Record<string, string>;
+  timeout_seconds?: number;
   keep_awake_seconds?: number;
 }
 
@@ -581,11 +583,12 @@ export interface MachineKeepAwakeResponse {
 
 export interface SnapshotCreateRequest {
   label?: string;
-  description?: string;
+  metadata?: Record<string, unknown>;
 }
 
 export interface SnapshotResponse {
   snapshot_id: string;
+  snapshot_ref?: string;
   machine_id?: string;
   label?: string;
   created_at?: string;

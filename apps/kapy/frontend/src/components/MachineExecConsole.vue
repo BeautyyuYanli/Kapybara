@@ -16,7 +16,7 @@ const props = defineProps<{
 }>();
 
 const execCommand = ref("");
-const execCwd = ref("/workspace");
+const execCwd = ref("");
 const execKeepAwake = ref("");
 const execRunning = ref(false);
 const execOutput = ref<MachineExecResponse | null>(null);
@@ -38,7 +38,7 @@ async function handleRunExec(): Promise<void> {
   execRunning.value = true;
   try {
     execOutput.value = await kapyApi.execMachine(props.machineId, {
-      command: execCommand.value,
+      cmd: execCommand.value,
       ...(execCwd.value.trim() ? { cwd: execCwd.value.trim() } : {}),
       ...(keepAwakeVal !== null ? { keep_awake_seconds: keepAwakeVal } : {}),
     });
@@ -57,12 +57,13 @@ async function handleRunExec(): Promise<void> {
     </div>
     <div class="panel-body col">
       <form class="col" data-testid="exec-form" @submit.prevent="handleRunExec">
-        <div class="row">
+        <div class="row-wrap">
           <input
             v-model="execCommand"
             type="text"
             class="input mono"
-            placeholder="Command, e.g., ls -la /workspace"
+            style="flex: 1 1 200px"
+            placeholder="Command, e.g., ls -la"
             :disabled="readOnly || execRunning"
             data-testid="exec-command-input"
           />
@@ -80,8 +81,8 @@ async function handleRunExec(): Promise<void> {
             v-model="execCwd"
             type="text"
             class="input mono"
-            style="max-width: 220px"
-            placeholder="cwd (optional)"
+            style="flex: 1 1 160px; max-width: 240px"
+            placeholder="cwd (optional, defaults to workspace)"
             :disabled="readOnly"
             data-testid="exec-cwd-input"
           />
@@ -89,7 +90,7 @@ async function handleRunExec(): Promise<void> {
             v-model="execKeepAwake"
             type="text"
             class="input mono"
-            style="max-width: 190px"
+            style="flex: 1 1 140px; max-width: 200px"
             placeholder="keep_awake_seconds (opt)"
             :disabled="readOnly"
           />

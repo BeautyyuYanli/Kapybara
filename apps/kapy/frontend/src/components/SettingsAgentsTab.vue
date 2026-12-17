@@ -233,7 +233,11 @@ async function handleDeleteAgent(agent: AgentResponse): Promise<void> {
                     : "(None)"
                 }}
               </td>
-              <td class="mono" :title="agent.active_snapshot_hash" data-testid="agent-hash">
+              <td
+                class="mono truncate-cell"
+                :title="agent.active_snapshot_hash"
+                data-testid="agent-hash"
+              >
                 {{ agent.active_snapshot_hash }}
               </td>
               <td>

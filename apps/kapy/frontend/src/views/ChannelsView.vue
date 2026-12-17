@@ -56,7 +56,10 @@ let threadRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
 const loadingSidebar = ref(false);
 const loadingChannel = ref(false);
-const showInspector = ref(true);
+// Start collapsed on phone-width viewports so the overlay drawer never blocks the channel stage.
+const showInspector = ref(typeof window === "undefined" || window.innerWidth > 768);
+const showMobileSidebar = ref(false);
+const mobileChannelActionsOpen = ref(false);
 const pageError = ref<string | null>(null);
 
 // Bookmark inline rename state
@@ -225,12 +228,23 @@ function resetChannelViewState(): void {
   activeThreads.value = [];
   showArchiveConfirm.value = false;
   showAddMemberModal.value = false;
+  mobileChannelActionsOpen.value = false;
   composerText.value = "";
   selectedMentions.value = [];
   targetChoice.value = "channel";
   composerError.value = null;
   pageError.value = null;
   clearRecentInputs();
+}
+
+function selectChannelBookmark(channelId: string): void {
+  showMobileSidebar.value = false;
+  void router.push({ name: "channels", params: { channelId } });
+}
+
+function openNewChannelModal(): void {
+  showMobileSidebar.value = false;
+  showNewChannelModal.value = true;
 }
 
 function scheduleThreadRefresh(): void {
@@ -524,8 +538,16 @@ async function runMessageSearch(): Promise<void> {
         ? [selectedRgFilter.value]
         : activeChannel.value?.resource_group_id
           ? [activeChannel.value.resource_group_id]
-          : undefined;
+          : resourceGroupIds.value.length > 0
+            ? [...resourceGroupIds.value]
+            : undefined;
     const channelScope = activeChannelId.value ? [activeChannelId.value] : undefined;
+
+    if (!rgScope && !channelScope) {
+      searchResults.value = [];
+      searchError.value = "Create or open a channel first to scope message search.";
+      return;
+    }
 
     searchResults.value = await kapyApi.searchMessages({
       query: q,
@@ -741,19 +763,36 @@ function handleReloadHistory(): void {
 
 <template>
   <div class="workbench-layout" data-testid="channels-view">
+    <div
+      v-if="showMobileSidebar"
+      class="drawer-backdrop mobile-sidebar-backdrop"
+      aria-hidden="true"
+      @click="showMobileSidebar = false"
+    />
+
     <!-- Left Sidebar -->
-    <aside class="sidebar">
+    <aside class="sidebar" :class="{ 'mobile-open': showMobileSidebar }">
       <div class="sidebar-section col">
         <div class="row" style="justify-content: space-between">
           <strong>Channels</strong>
-          <button
-            type="button"
-            class="btn btn-primary btn-sm"
-            data-testid="new-channel-btn"
-            @click="showNewChannelModal = true"
-          >
-            + New Channel
-          </button>
+          <div class="row" style="gap: 6px">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              data-testid="new-channel-btn"
+              @click="openNewChannelModal"
+            >
+              + New Channel
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm mobile-only-inline"
+              aria-label="Close channels drawer"
+              @click="showMobileSidebar = false"
+            >
+              ×
+            </button>
+          </div>
         </div>
 
         <div class="field">
@@ -787,7 +826,7 @@ function handleReloadHistory(): void {
           class="bookmark-item"
           :class="{ active: bm.channel_id === activeChannelId }"
           data-testid="bookmark-item"
-          @click="router.push({ name: 'channels', params: { channelId: bm.channel_id } })"
+          @click="selectChannelBookmark(bm.channel_id)"
         >
           <template v-if="editingBookmarkId === bm.channel_id">
             <form
@@ -895,7 +934,7 @@ function handleReloadHistory(): void {
             class="file-entry"
             style="text-align: left"
             data-testid="search-result-item"
-            @click="router.push({ name: 'channels', params: { channelId: res.channel_id } })"
+            @click="selectChannelBookmark(res.channel_id)"
           >
             <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
               <strong class="mono">#{{ res.seq }}</strong> {{ res.content?.text || res.message_kind }}
@@ -923,20 +962,55 @@ function handleReloadHistory(): void {
 
         <!-- Channel Header Strip -->
         <header class="channel-header" data-testid="channel-header">
-          <div class="row-wrap">
-            <strong>{{ activeBookmark?.title || activeChannelId }}</strong>
-            <span class="muted mono">{{ activeChannelId }}</span>
-            <span
-              v-if="activeChannel"
-              class="badge"
-              :class="activeChannel.status === 'archived' ? 'badge-danger' : 'badge-ok'"
-              data-testid="channel-status-badge"
-            >
-              {{ activeChannel.status }}
-            </span>
+          <div class="channel-header-primary">
+            <div class="row-wrap channel-title-group">
+              <button
+                type="button"
+                class="btn btn-sm mobile-only-inline"
+                aria-label="Open channels sidebar"
+                data-testid="mobile-sidebar-toggle-btn"
+                @click="showMobileSidebar = !showMobileSidebar"
+              >
+                Channels
+              </button>
+              <strong class="channel-title-text">{{ activeBookmark?.title || activeChannelId }}</strong>
+              <span class="muted mono channel-id-label" :title="activeChannelId">
+                {{ activeChannelId }}
+              </span>
+              <span
+                v-if="activeChannel"
+                class="badge"
+                :class="activeChannel.status === 'archived' ? 'badge-danger' : 'badge-ok'"
+                data-testid="channel-status-badge"
+              >
+                {{ activeChannel.status }}
+              </span>
+            </div>
+
+            <div class="row mobile-only-inline" style="gap: 6px; flex-shrink: 0">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :aria-expanded="mobileChannelActionsOpen"
+                data-testid="mobile-channel-actions-toggle"
+                @click="mobileChannelActionsOpen = !mobileChannelActionsOpen"
+              >
+                {{ mobileChannelActionsOpen ? "Hide Menu" : "Actions" }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                @click="showInspector = !showInspector"
+              >
+                Threads ({{ activeThreads.length }})
+              </button>
+            </div>
           </div>
 
-          <div class="row-wrap">
+          <div
+            class="row-wrap channel-header-actions"
+            :class="{ 'mobile-open': mobileChannelActionsOpen }"
+          >
             <label v-if="activeChannel" class="row" style="font-size: 12px">
               <span class="muted">dispatch_policy</span>
               <select
@@ -1049,11 +1123,10 @@ function handleReloadHistory(): void {
               </button>
             </div>
 
-            <div class="row-wrap">
+            <div class="row-wrap composer-selects">
               <select
                 v-model="targetChoice"
-                class="select"
-                style="width: auto; padding: 3px 8px"
+                class="select composer-select"
                 aria-label="Delivery target"
                 :disabled="isReadOnly"
                 data-testid="composer-target-select"
@@ -1070,8 +1143,7 @@ function handleReloadHistory(): void {
 
               <select
                 v-model="deliveryWhen"
-                class="select"
-                style="width: auto; padding: 3px 8px"
+                class="select composer-select"
                 aria-label="Delivery timing"
                 :disabled="isReadOnly"
                 data-testid="composer-when-select"
@@ -1162,11 +1234,28 @@ function handleReloadHistory(): void {
         <p class="muted" style="margin: 0 0 14px">
           Select a channel bookmark from the sidebar or create a new Channel to begin.
         </p>
-        <button type="button" class="btn btn-primary" @click="showNewChannelModal = true">
-          + New Channel
-        </button>
+        <div class="row-wrap" style="justify-content: center">
+          <button
+            type="button"
+            class="btn mobile-only-inline"
+            @click="showMobileSidebar = true"
+          >
+            Browse Channels ({{ bookmarks.length }})
+          </button>
+          <button type="button" class="btn btn-primary" @click="openNewChannelModal">
+            + New Channel
+          </button>
+        </div>
       </div>
     </section>
+
+    <!-- Backdrop for overlay inspector drawer on tablet/mobile -->
+    <div
+      v-if="activeChannelId && showInspector"
+      class="drawer-backdrop inspector-backdrop"
+      aria-hidden="true"
+      @click="showInspector = false"
+    />
 
     <!-- Right Thread Inspector Drawer -->
     <ThreadInspector
@@ -1176,6 +1265,7 @@ function handleReloadHistory(): void {
       :loading="loadingChannel"
       :read-only="isReadOnly"
       @refresh="refreshThreadsOnly"
+      @close="showInspector = false"
     />
 
     <!-- Conditionally mounted modals reset state automatically when closed -->

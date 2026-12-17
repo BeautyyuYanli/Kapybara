@@ -33,6 +33,7 @@ const emit = defineEmits<{
 const creditsInput = ref("");
 const limitInput = ref("");
 const cascadeCancel = ref(false);
+const mobileControlsOpen = ref(false);
 const busy = ref(false);
 const errorMessage = ref<string | null>(null);
 
@@ -128,7 +129,7 @@ async function handleToggleAutoWakePaused(): Promise<void> {
       props.resourceGroup.resource_group_id,
       {
         auto_wake_paused: nextPaused,
-        ...(nextPaused && cascadeCancel.value ? { cascade_cancel: true } : {}),
+        ...(nextPaused && cascadeCancel.value ? { cascade_cancel_running: true } : {}),
       },
     );
     emit("updated", updated);
@@ -187,25 +188,39 @@ async function confirmTombstone(): Promise<void> {
 
 <template>
   <section v-if="resourceGroup" class="rg-bar" data-testid="resource-group-bar">
-    <div class="rg-bar-group">
-      <strong class="mono">RG: {{ resourceGroup.resource_group_id }}</strong>
-      <span
-        class="badge"
-        :class="isRetired ? 'badge-danger' : 'badge-ok'"
-        data-testid="rg-status-badge"
+    <div class="rg-bar-summary">
+      <div class="rg-bar-group rg-bar-meta">
+        <strong class="mono rg-id-label" :title="resourceGroup.resource_group_id">
+          RG: {{ resourceGroup.resource_group_id }}
+        </strong>
+        <span
+          class="badge"
+          :class="isRetired ? 'badge-danger' : 'badge-ok'"
+          data-testid="rg-status-badge"
+        >
+          {{ resourceGroup.status }}
+        </span>
+        <span class="badge" :class="resourceGroup.auto_wake_paused ? 'badge-danger' : 'badge-info'">
+          auto_wake_paused={{ String(resourceGroup.auto_wake_paused) }}
+        </span>
+        <span class="muted mono rg-credits-readout">
+          credits={{ resourceGroup.auto_wake_credits ?? "unlimited" }} /
+          cap={{ resourceGroup.auto_wake_credit_limit ?? "disabled" }}
+        </span>
+      </div>
+
+      <button
+        type="button"
+        class="btn btn-sm mobile-only-inline"
+        :aria-expanded="mobileControlsOpen"
+        data-testid="rg-mobile-toggle-btn"
+        @click="mobileControlsOpen = !mobileControlsOpen"
       >
-        {{ resourceGroup.status }}
-      </span>
-      <span class="badge" :class="resourceGroup.auto_wake_paused ? 'badge-danger' : 'badge-info'">
-        auto_wake_paused={{ String(resourceGroup.auto_wake_paused) }}
-      </span>
-      <span class="muted mono">
-        credits={{ resourceGroup.auto_wake_credits ?? "unlimited" }} /
-        cap={{ resourceGroup.auto_wake_credit_limit ?? "disabled" }}
-      </span>
+        {{ mobileControlsOpen ? "Hide RG" : "RG Controls" }}
+      </button>
     </div>
 
-    <div class="rg-bar-group">
+    <div class="rg-bar-group rg-bar-controls" :class="{ 'mobile-open': mobileControlsOpen }">
       <form class="row" data-testid="rg-credits-form" @submit.prevent="handleSaveCredits">
         <input
           v-model="creditsInput"

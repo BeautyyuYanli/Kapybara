@@ -109,7 +109,7 @@ async function handleSubmit(): Promise<void> {
         channel_id: channel.channel_id,
         channel_role: "member",
         profile_id: agentId,
-        harness: normalizeHarness(agent?.harness),
+        harness_config: { type: normalizeHarness(agent?.harness) },
       });
       createdThreads.push(th);
     }

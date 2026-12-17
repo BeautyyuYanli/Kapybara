@@ -61,7 +61,7 @@ const infoNotice = ref<string | null>(null);
 // Create Machine Modal
 const showCreateModal = ref(false);
 const selectedProfileId = ref("");
-const createBackendType = ref<MachineBackend>("docker");
+const createBackendType = ref<MachineBackend>("local");
 const createSnapshotRef = ref("");
 const createAccessMode = ref<MachineAccessMode>("concurrent");
 const createAllowCrossGroup = ref(false);
@@ -319,7 +319,7 @@ function openCreateModal(): void {
   if (selectedProfileId.value) {
     applyMachineProfilePrefill(selectedProfileId.value);
   } else {
-    createBackendType.value = "docker";
+    createBackendType.value = "local";
     createSnapshotRef.value = "";
   }
   showCreateModal.value = true;
@@ -344,15 +344,26 @@ async function submitCreateMachine(): Promise<void> {
     const selectedProfile = machineProfiles.value.find(
       (p) => p.id === selectedProfileId.value,
     );
+    // VoltAgent CreateMachineRequest uses `extra="forbid"`; map Machine Profile
+    // settings into allowed `options` rather than sending unsupported top-level keys.
+    let mergedOptions: Record<string, unknown> | undefined;
+    if (selectedProfile) {
+      const { snapshot_ref: _ignoredSnap, ...restSpec } = selectedProfile.default_spec_json ?? {};
+      const combined: Record<string, unknown> = {
+        ...(selectedProfile.config_json ?? {}),
+        ...restSpec,
+      };
+      if (Object.keys(combined).length > 0) {
+        mergedOptions = combined;
+      }
+    }
     const created = await kapyApi.createMachine(resourceGroupId.value, {
       backend_type: createBackendType.value,
       snapshot_ref: createSnapshotRef.value.trim() || null,
       access_mode: createAccessMode.value,
       allow_cross_group_mount: createAllowCrossGroup.value,
       ...(keepAwakeVal !== null ? { keep_awake_seconds: keepAwakeVal } : {}),
-      ...(selectedProfile
-        ? { profile_id: selectedProfile.id, spec: selectedProfile.default_spec_json }
-        : {}),
+      ...(mergedOptions ? { options: mergedOptions } : {}),
     });
     showCreateModal.value = false;
     await loadAll(created.machine_id);
@@ -460,16 +471,27 @@ async function handleCreateSnapshot(): Promise<void> {
 }
 
 async function handleDeleteSnapshot(snapshotId: string): Promise<void> {
-  const id = snapshotId.trim();
-  if (!id) {
+  const raw = snapshotId.trim();
+  if (!raw) {
     return;
   }
+  // VoltAgent returns `artifact://<id>` in `snapshot_id`/`snapshot_ref`, while
+  // `DELETE /api/snapshots/{snapshot_id}` matches a single path segment without the scheme.
+  const normalizedId = raw.replace(/^artifact:\/\//, "");
   snapshotBusy.value = true;
   pageError.value = null;
   try {
-    await kapyApi.deleteSnapshot(id);
-    sessionSnapshots.value = sessionSnapshots.value.filter((s) => s.snapshot_id !== id);
-    if (manualSnapshotId.value.trim() === id) {
+    await kapyApi.deleteSnapshot(normalizedId);
+    sessionSnapshots.value = sessionSnapshots.value.filter(
+      (s) =>
+        s.snapshot_id !== raw &&
+        s.snapshot_id.replace(/^artifact:\/\//, "") !== normalizedId &&
+        s.snapshot_ref !== raw,
+    );
+    if (
+      manualSnapshotId.value.trim() === raw ||
+      manualSnapshotId.value.trim().replace(/^artifact:\/\//, "") === normalizedId
+    ) {
       manualSnapshotId.value = "";
     }
   } catch (err) {
@@ -890,7 +912,7 @@ async function confirmRetireMachine(): Promise<void> {
             </div>
 
             <form
-              class="row"
+              class="row-wrap"
               data-testid="delete-snapshot-manual-form"
               @submit.prevent="handleDeleteSnapshot(manualSnapshotId)"
             >
@@ -898,7 +920,7 @@ async function confirmRetireMachine(): Promise<void> {
                 v-model="manualSnapshotId"
                 type="text"
                 class="input mono"
-                style="max-width: 240px"
+                style="flex: 1 1 180px; max-width: 260px"
                 placeholder="Delete by snapshot_id..."
               />
               <button

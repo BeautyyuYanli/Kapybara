@@ -7,6 +7,8 @@
  * `aria-labelledby`). When `asForm` is enabled, wraps body and footer in a `<form>`
  * that emits `submit` on submit.
  */
+import { onBeforeUnmount, onMounted } from "vue";
+
 withDefaults(
   defineProps<{
     title: string;
@@ -28,6 +30,20 @@ const emit = defineEmits<{
   close: [];
   submit: [];
 }>();
+
+function handleKeydown(event: KeyboardEvent): void {
+  if (event.key === "Escape") {
+    emit("close");
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", handleKeydown);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleKeydown);
+});
 </script>
 
 <template>
@@ -37,6 +53,7 @@ const emit = defineEmits<{
     aria-modal="true"
     :aria-labelledby="titleId"
     :data-testid="testId"
+    @click.self="emit('close')"
   >
     <div class="modal-dialog">
       <div class="modal-header">
