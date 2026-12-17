@@ -3,9 +3,9 @@
 > **文档性质**：主文档覆写规范（**Design Overlay** · 理想终态方案，**不背负旧版向后兼容包袱**）。本文件定义 VoltAgent Server 侧 `Machine` 概念与 `packages/opensol` 统一对齐的目标架构，**尚未合入主文档，也尚未修改源码**。  
 > **覆写目标主文档**：
 > - [../concepts.md](../concepts.md)（§2 `Machine` 定义、§3 所有权边、§4 生命周期）
-> - [../04-machine-and-stub.md](../04-machine-and-stub.md)（§1 资源模型、§2 逻辑 `Machine` / `MachineLease` / `keep_awake` / `Fork`、§3 挂载与提示）
+> - [../04-machine-and-stub.md](../04-machine-and-stub.md)（§1 资源模型、§2 逻辑 `Machine` / `MachineLease` / `keep_awake` / 统一 `Fork` & 逻辑 `Snapshot`、§3 挂载与提示）
 > - [../05-interfaces.md](../05-interfaces.md)（§1.2 `Machine` API、§4 Agent 工具面）
-> - [../07-machine-opensol-and-transport.md](../07-machine-opensol-and-transport.md)（§1 边界、§2 OpenSOL 通用运行时、§3 机内守护进程对接；移除旧 §2.5 文件系统快照后端）
+> - [../07-machine-opensol-and-transport.md](../07-machine-opensol-and-transport.md)（§1 边界、§2 OpenSOL 通用运行时与能力对接、§3 机内守护进程对接；移除旧 §2.5 将快照绑死于 `tar.zst` 文件打包的定义）
 > - [../../decisions.md](../../decisions.md)（**LD-7**、**LD-12**、**LD-13**）
 >
 > **上游底座参考**：[packages/opensol/README.md](../../../packages/opensol/README.md) · [packages/opensol/crates/core/src/capabilities.rs](../../../packages/opensol/crates/core/src/capabilities.rs) · [packages/voltagent-machine/README.md](../../../packages/voltagent-machine/README.md)
@@ -16,7 +16,7 @@
 
 ### 1.1 五条设计铁律
 
-1. **职责正交，单一真相**：`packages/opensol` 是唯一正向基础设施操作层（无控制面、无策略、诚实声明能力树）；VoltAgent Server `Machine` 是构筑其上的**有状态逻辑治理聚合**（归属、挂载、透明休眠、分叉、Agent 运行时绑定）；`packages/voltagent-machine`（Go 纯库，宿主打包为 `kapy daemon`）专职机内 Agent 运行时面（Reverse-H2 反向通道、零静态密钥本地代理、OAR runner 控制）。
+1. **职责正交，单一真相**：`packages/opensol` 是唯一正向基础设施操作层（无控制面、无策略、诚实声明能力树）；VoltAgent Server `Machine` 是构筑其上的**有状态逻辑治理聚合**（归属、挂载、透明休眠、统一分叉与逻辑 `Snapshot`、Agent 运行时绑定）；`packages/voltagent-machine`（Go 纯库，宿主打包为 `kapy daemon`）专职机内 Agent 运行时面（Reverse-H2 反向通道、零静态密钥本地代理、OAR runner 控制）。
 2. **零供应商硬编码，平滑承接 OpenSOL 演进**：VoltAgent Server 彻底废除封闭后端枚举与 `if backend == "<vendor>"` 分支，完全通过 OpenSOL 多态配置（`from_dict`）与 `.capabilities()` 驱动行为；OpenSOL 新增沙箱实现或演进能力协议时，Server 侧零核心代码改动即可承接。
 3. **不强行把无生命周期目标塞进沙盒生灭模型**：与 OpenSOL `BackendCapabilities.sandboxes` 严格对齐，显式区分 `managed`（托管生灭）与 `attached`（接入外部已有宿主，退组仅解绑）。
 4. **物理存活控制与进程管理严格正交**：`keep_awake` 属于 Layer 1（阻止物理沙箱休眠/停机），不以 Layer 3 `ProcessManager` 为前提。
@@ -26,7 +26,7 @@
 
 - **删除** `OpenSolBackendKind` 封闭 6 后端 `Literal`、`ALL_OPENSOL_BACKENDS`、`_CONFIG_CLASS_NAMES`、`_SPEC_CLASS_NAMES`、`_BACKEND_STOP_CAPS`、`_VOLTAGENT_ONLY_BACKEND_CONFIG_KEYS`。
 - **删除** `opensol_backend.py` 内手写的 `docker` CLI 与 `local` subprocess 双轨 fallback（生产与常规运行强依赖 `opensol`，单测通过依赖注入 fake `opensol`）。
-- **删除**基于文件系统的 `Snapshot` 独立概念与全部对应实现/接口（`PortableSnapshotBackend`、`SnapshotBackend`、`POST /v3/machines/{id}/snapshots`、`DELETE /v3/snapshots/{id}`、`CreateMachineRequest.snapshot_ref`、`voltagent_machines.base_snapshot_id`、`machine_capture_snapshot`），统一收束为 `Fork`。
+- **移除**把 `Snapshot` 绑定为“基于文件系统 `tar.zst` 打包”的实现耦合定义与顶层 `CreateMachineRequest.snapshot_ref` 散装字段：保留纯逻辑的 **`Snapshot`（不可变分叉点）** 与统一 `source`（`None | machine | snapshot`），具体实现机制交由底层后端按能力承接。
 - **废除** `04`/`07` 旧文档中的 `sleep_behavior: none | terminate_processes | freeze_memory`，统一为 `never | ephemeral | hibernate_on_idle`。
 - **废除** 每次 `exec()` 新建 `opensol.AsyncBackend` 的无池化写法，统一收口到池化 `AsyncBackend` + `MachineLease`。
 
@@ -37,7 +37,7 @@
 ```mermaid
 flowchart TB
     subgraph CP["VoltAgent Server 控制面 (apps/voltagent/server/src/voltagent/machine)"]
-        AGG["Logical Machine Aggregate (PG voltagent_machines)<br/>• ownership_mode: managed | attached<br/>• ResourceGroup 归属 & Thread M:N 挂载<br/>• 透明唤醒 / Idle Stopper / keep_awake (Layer 1 存活)<br/>• 统一 Fork (memory_and_fs / filesystem_only)<br/>• 静态能力单一真相投影 (Capabilities)"]
+        AGG["Logical Machine Aggregate (PG voltagent_machines)<br/>• ownership_mode: managed | attached<br/>• ResourceGroup 归属 & Thread M:N 挂载<br/>• 透明唤醒 / Idle Stopper / keep_awake (Layer 1 存活)<br/>• 统一 Fork 体系 (Live Fork + 逻辑 Snapshot 不可变分叉点)<br/>• 静态能力单一真相投影 (Capabilities)"]
         LEASE["MachineLease & Backend Context Pool<br/>按 (profile_id, credential_fingerprint) 复用 opensol.AsyncBackend"]
         PROMPT["Capability Tool Catalog + Turn Prompt State Projector<br/>稳定 tools 定义 + 变更时向 Prompt 注入挂载/能力状态增量"]
         AGG --> LEASE
@@ -68,7 +68,7 @@ flowchart TB
 
 | 场景 | 主载体 | 最后一公里通路（按优先级与能力自动路由） |
 | --- | --- | --- |
-| **跨 Machine 传文件 / Agent 附件 / 大文件传输** | **统一走 `ArtifactStore`**（只传递不可变 `artifact://` 引用，不经 PG/Redis） | 1. **优先（大文件 / 启用 `kapy daemon` 或沙盒可直连存储）**：沙盒内直连预签名 URL，或经 `kapy daemon` Reverse-H2 `/artifacts/*` 零缓冲流式直传（不占 Worker 内存）；<br/>2. **纯 OpenSOL 断网/无 daemon 沙盒**：Worker 直接流式桥接 **`OpenSOL Connection.{download,upload}_file` / `{export,import}_archive` <-> `ArtifactStore`**（同时支撑无原生 fork 后端的 `filesystem_only` 分叉） |
+| **跨 Machine 传文件 / Agent 附件 / 大文件传输** | **统一走 `ArtifactStore`**（只传递不可变 `artifact://` 引用，不经 PG/Redis） | 1. **优先（大文件 / 启用 `kapy daemon` 或沙盒可直连存储）**：沙盒内直连预签名 URL，或经 `kapy daemon` Reverse-H2 `/artifacts/*` 零缓冲流式直传（不占 Worker 内存）；<br/>2. **纯 OpenSOL 断网/无 daemon 沙盒**：Worker 直接流式桥接 **`OpenSOL Connection.{download,upload}_file` / `{export,import}_archive` <-> `ArtifactStore`** |
 | **前端 / API 交互式文件浏览与编辑（`files/{list,read,write,upload,download}`）** | 实时工作区操作（不落 `ArtifactStore`） | 1. **启用 `kapy daemon`**：走 `/v1/files/*`（完整 `list`/`read`/`write`/`upload`/`download` + `os.Root` 路径边界防逃逸）；<br/>2. **无 `kapy daemon`**：若 OpenSOL `Connection` 声明支持 `transfer.file`，则按能力提供单文件读写/上传下载，并在 `capabilities.files.supports_list` 中诚实声明 `false` |
 
 ---
@@ -89,46 +89,54 @@ flowchart TB
 
 ---
 
-## 4. 概念覆写 2：删除基于文件系统的 `Snapshot`，统一收敛为 `Fork`
+## 4. 概念覆写 2：统一 `Fork` 体系与纯逻辑 `Snapshot`（去文件系统实现耦合）
 
 > 覆写 [../04-machine-and-stub.md](../04-machine-and-stub.md) §1, §2.1, §2.4、[../05-interfaces.md](../05-interfaces.md) §1.2、[../07-machine-opensol-and-transport.md](../07-machine-opensol-and-transport.md) §2.5。
 
-### 4.1 为什么删除基于文件系统的 `Snapshot`
+### 4.1 概念澄清：`Snapshot` 是从 `Machine` fork 出来的不可变逻辑点
 
-原设计中的 `Snapshot`（`tar.zst` 打包 `/workspace` 上传到 `ArtifactStore`）本质上不是独立于 `Fork` 的领域概念——**“可复用的不变状态点”本身就应该是从 `Machine` fork 出来的一个不可变点**，而“基于文件系统打包”只是缺乏原生分叉能力时不得已的一种 `fork` 实现方式。
+原设计把 `Snapshot` 写死为“基于文件系统的 `tar.zst` 归档包”，这是把**底层退化实现方式**当成了**概念定义**。在 VoltAgent 概念层，**不再讨论 `Snapshot` 的物理实现**——它与 `Fork` 属于同一套逻辑衍生体系的两种形态：
 
-因此，VoltAgent Server **删除基于文件系统的 `Snapshot` 概念、接口与 `PortableSnapshotBackend`**，将衍生能力彻底收束为单一原语 **`Fork`**（`Machine A -> Machine B`）：
+- **活体分叉（Live `Fork`：`Machine A -> Machine B`）**：直接从可变 `Machine A` 衍生出一台新的可变 `Machine B`；
+- **逻辑快照（Logical `Snapshot`：`Machine A -> Snapshot S -> 0..N Machine`）**：从 `Machine A` **fork 出来的一个不可变逻辑点**，脱离源 `Machine A` 的生命周期存在，可用于 1:N 反复衍生新 `Machine`（作为模板基线或检查点回退）。
 
 ```text
-统一 Fork (Machine A -> Machine B):
-  Machine A ──[POST /v3/machines/{id}/fork]──> Machine B (parent_machine_id = A)
-                ├── OpenSOL 原生 fork (preserves_memory=true)         => fidelity = "memory_and_fs"
-                └── 退化文件系统分叉实现 (CoW / Connection archive 流) => fidelity = "filesystem_only"
+统一逻辑衍生图 (Implementation-Agnostic):
+  Machine A ──[fork]──────────────────────> Machine B (可变实例, parent_machine_id = A)
+  Machine A ──[snapshot (不可变分叉点)]──> Snapshot S (不可变逻辑点, 脱离 A 生命周期)
+                                              └──[create / fork]──> Machine C, D, ... (base_snapshot_id = S)
 ```
 
-> 若后续业务需要“脱离源机生命周期、可 1:N 反复衍生的不可变点”，也应直接作为 **`Fork` 模型内部的不可变分叉点（Immutable Fork Point）** 演进（优先对接原生不可变镜像/分叉点能力），而非重新引入基于文件打包的独立 `Snapshot` 概念。
+底层究竟由云沙盒原生分叉/原生不可变模板实现，还是在缺乏原生能力的后端上退化为 CoW / 文件系统打包实现，**属于具体后端实现层细节，不进入 VoltAgent 的 `Snapshot` 概念定义**。
 
 ### 4.2 保真度诚实契约（`ForkFidelity`）
 
-严格遵循 OpenSOL 反伪造铁律——允许在缺乏原生 `fork` 的后端上用文件系统拷贝作为退化实现，但必须通过 `ForkFidelity` 诚实声明，绝不冒充内存分叉：
+遵循 OpenSOL 诚实契约，概念层不绑定实现方式，但通过能力与响应中的 `ForkFidelity` 诚实声明衍生前后保留的状态语义（同样适用于活体 `Fork` 与 `Snapshot`）：
 
-| `ForkFidelity` | 底层实现 | 保留内容 | 明确不保留 |
-| --- | --- | --- | --- |
-| **`memory_and_fs`** | OpenSOL 原生 `Sandbox.fork()`（`preserves_memory=true`，如 E2B） | 完整内存态、运行中进程、`$HOME` 与 `/workspace` | Worker 侧内存凭据与已撤销的旧 `TransportTunnel` |
-| **`filesystem_only`** | 退化实现：Local CoW reflink 或通过 `Connection.{export,import}_archive` 流式拷贝（严格排除 OAR session 与 tunnel token） | 工作区文件系统 | **内存与运行中进程**；`/var/lib/{voltagent,kapy}/harness-sessions/*` 与 `*/tunnels/*` |
-| **`none`** | `attached` 主机或不支持分叉的后端 | 无 | 调用返回 `400 unsupported` |
+| `ForkFidelity` | 逻辑状态保留契约 | 明确不保留 |
+| --- | --- | --- |
+| **`memory_and_fs`** | 保留完整运行态内存、进程与磁盘状态（例如具备原生全量能力的后端） | Worker 侧临时内存凭据与已撤销的旧 `TransportTunnel` |
+| **`filesystem_only`** | 仅保留工作区磁盘状态（不保留内存与运行中进程） | 内存态、运行中进程、以及 OAR 私有会话目录与 tunnel token |
+| **`none`** | 不支持衍生（如 `attached` 外部主机） | 调用返回 `400 unsupported` |
 
-- 请求参数 `fidelity: "auto" | "memory_and_fs" | "filesystem_only"`（默认 `"auto"`）：
-  - `"auto"`：优先 `memory_and_fs`，否则退化为 `filesystem_only`，并在响应体中**明示 `actual_fidelity`**；
-  - `"memory_and_fs"`：后端不支持原生内存分叉时**直接 fail-closed 报错 `unsupported`**，绝不静默降级；
-  - `"filesystem_only"`：强制执行干净文件系统分叉（不复制内存/进程）。
+- `POST /v3/machines/{machine_id}/fork` 与 `POST /v3/machines/{machine_id}/snapshots` 均接受可选 `fidelity: "auto" | "memory_and_fs" | "filesystem_only"`（默认 `"auto"`）：
+  - `"auto"`：按后端最优能力执行，并在响应中**明示 `actual_fidelity`**；
+  - 显式指定后端不支持的保真度时**直接 fail-closed 报错 `unsupported`**，绝不静默降级。
 
-### 4.3 入口与安全护栏
+### 4.3 统一创建源与安全护栏
 
-- `POST /v3/resource-groups/{group_id}/machines` 移除 `snapshot_ref`，创建空白环境或可选传入 `fork_from: { machine_id, fidelity? }`；
-- `POST /v3/machines/{machine_id}/fork` 作为一等分叉入口，默认在同 `ResourceGroup` 衍生；Host 控制面 API 允许指定同 `namespace` 内的 `target_resource_group_id`（Agent 工具调用始终锁定同 `ResourceGroup`）；
-- `voltagent_machines` 移除 `base_snapshot_id`，记录 `parent_machine_id: str | None`（纯事实溯源，无级联删除）；
-- **原生 `memory_and_fs` 分叉卫生护栏**：若源 Machine 当前存在活跃 OAR Turn 持有 `TransportTunnel`，默认返回 `409 machine_busy`（避免将正在运行的 OAR runner 与半途隧道态复制到子沙盒）；子沙盒首次启用 OAR 时必须以空会话目录启动，禁止继承源机其他 `Thread` 的 `machine_local` Checkpoint。
+- `CreateMachineRequest` 统一采用单一结构化 `source` 字段（移除旧散装 `snapshot_ref`）：
+  ```python
+  MachineSource = (
+      {"kind": "machine", "machine_id": str, "fidelity": "auto" | "memory_and_fs" | "filesystem_only"}
+      | {"kind": "snapshot", "snapshot_id": str}
+      | None  # 空白初始环境
+  )
+  ```
+- `POST /v3/machines/{machine_id}/fork` 为活体分叉一等入口，默认在同 `ResourceGroup` 衍生；Host 控制面 API 允许指定同 `namespace` 内的 `target_resource_group_id`（Agent 工具调用始终锁定同 `ResourceGroup`）；
+- `POST /v3/machines/{machine_id}/snapshots` 与 `DELETE /v3/snapshots/{snapshot_id}` 创建/删除不可变逻辑分叉点（`Snapshot`）；
+- `voltagent_machines` 分别记录事实溯源字段 `parent_machine_id: str | None` 与 `base_snapshot_id: str | None`（均非级联外键，源机销毁不影响衍生机）；
+- **全量状态分叉卫生护栏**：当以 `memory_and_fs` 执行 `fork` 或创建 `Snapshot` 时，若源 Machine 存在活跃 OAR Turn 持有 `TransportTunnel`，默认返回 `409 machine_busy`；衍生出的新 Machine 首次运行 OAR 时必须以空会话目录启动，禁止继承源机其他 `Thread` 的 `machine_local` Checkpoint。
 
 ---
 
@@ -160,6 +168,7 @@ flowchart TB
   "default_idle_sleep_seconds": 300,
   "max_keep_awake_seconds": 3600,
   "fork_fidelity": "memory_and_fs",
+  "snapshot_fidelity": "memory_and_fs",
   "exec": {
     "supports_stdin": true,
     "cancellation": "no_target_termination_guarantee"
@@ -237,7 +246,7 @@ flowchart TB
 - VoltAgent 维护一份按 OpenSOL 能力切面组织的声明式工具目录（覆盖 Built-in Loop 与 OAR `/mcp/runtime`）：
   - **执行面（OpenSOL Layer 2）**：`machine_exec`（`remote_machine_exec`）
   - **工作空间文件面（`kapy daemon` `/v1/files/*` 或 OpenSOL `Connection` `transfer`）**：`machine_files_{list,read,write}`
-  - **物理存活与衍生面（OpenSOL Layer 1）**：`machine_keep_awake`、`machine_fork`
+  - **物理存活与衍生面（OpenSOL Layer 1）**：`machine_keep_awake`、`machine_fork`、`machine_snapshot`
   - **后台进程与终端面（OpenSOL Layer 3，按协议能力注册）**：`machine_process_{spawn,inspect,wait,list,input,signal,kill,output_read}`、`machine_terminal_{screen,tail}`
 - 当 OpenSOL 协议演进新增能力切面（例如 Layer 3 或未来的端口暴露等）时，VoltAgent 只需在能力注册表新增对应能力族的规范工具定义，即可自动对接所有声明该能力的 OpenSOL 后端，无需按厂商逐个适配。
 - **关键稳定性约束**：对一个活跃的 `Thread` / `Checkpoint` 会话，发给 LLM 的 `tools` 定义列表在会话初始配置（由 `runtime_config.tool_policies` 与已启用的能力族决定）确定后**保持冻结稳定**——**不会**因为挂载增减、某台 Machine 改了 `rw`/`ro`、新增了一台不支持 `fork` 的 SSH 机器、或某台 Machine 被 `retire`/`lost` 而动态增删工具定义或重写参数 `enum`，从而：
@@ -253,8 +262,8 @@ VoltAgent 为每个 `Thread` 在 Checkpoint 元数据中记录上次注入给 LL
 ```xml
 <machine_state_update reason="mount_changed">
 Current mounted machines:
-- alias="dev" (default, rw, managed): sleep=hibernate_on_idle, keep_awake(max=3600s), fork=memory_and_fs, exec(stdin=true), files=rw, processes=disabled
-- alias="docs" (ro, attached): sleep=never, keep_awake=unsupported, fork=none, exec(stdin=true), files=ro, processes=disabled
+- alias="dev" (default, rw, managed): sleep=hibernate_on_idle, keep_awake(max=3600s), fork=memory_and_fs, snapshot=memory_and_fs, exec(stdin=true), files=rw, processes=disabled
+- alias="docs" (ro, attached): sleep=never, keep_awake=unsupported, fork=none, snapshot=none, exec(stdin=true), files=ro, processes=disabled
 Removed since last turn:
 - alias="tmp-gpu" (retired)
 </machine_state_update>
@@ -274,9 +283,9 @@ Removed since last turn:
 | **O1** | **Layer 1 `Sandbox.set_timeout(duration)`** | `e2b.rs` 仅在 `create` 传 `sandbox_timeout`，`start()` 硬编码 300s，无续期接口 | 精确支撑 `keep_awake(duration_seconds)` 与活跃 Lease 续期，不再靠 `sandbox.start()` 绕路 | `SandboxCapabilities.set_timeout: bool` + `Sandbox.set_timeout(timeout: Duration)`（E2B 为 `true`，其余为 `false`） |
 | **O2** | **Layer 1 通用端口暴露 / 端点解析（`expose_port`）** | `openshell.proto` 已有 `ExposeService`/`ForwardTcp` 但未封装；Docker IP / E2B 端口 URL / K8s Service 全靠 VoltAgent 按供应商硬编码 | 让 Worker 以**零供应商分支**的方式拨通沙盒内 `kapy daemon`（8780）以及预览沙盒 Web 服务端口 | `SandboxCapabilities.port_exposure: bool` + `Sandbox.expose_port(port) -> ExposedEndpoint { url, headers, tls_ca? }`（不猜测无协议支持的地址，不支持者报 `Unsupported`） |
 | **O3** | **顶层后端发现与聚合静态能力自省** | `BackendConfig.capabilities()` 仅返回 4 个入口路由位；无 `list_backends()`，需分别构造三层客户端才知完整能力 | 让 VoltAgent/Kapy 升级 `opensol` wheel 后自动发现新沙箱后端并一步构建完整 `MachineCapabilities` | `opensol.list_backends() -> list[BackendDescriptor]` + `config.inspect_capabilities() -> FullCapabilities`（纯本地零 I/O） |
-| **O4** | **Layer 2 `ExecRequest.max_output_bytes` 与能力门控 `transfer`** | `Connection.exec` 全量收集 `stdout`/`stderr` 进内存易 OOM；无底层字节/归档传输原语（Docker `/archive`、E2B `envd /files`、SSH SFTP、Local 均未复用现有 `Connection` 暴露） | 1. 防止大命令输出打爆 Worker 内存；<br/>2. 打通无外网/无 `kapy daemon` 纯 OpenSOL 沙盒的最后一公里数据注入、单文件收发与 `filesystem_only` 退化分叉流式拷贝 | 1. `ExecRequest.max_output_bytes: Option<usize>` + `ExecResult.truncated: bool`；<br/>2. `ConnectionCapabilities.transfer: Option<TransferCapabilities { file: bool, archive: bool }>` + `download_file`/`upload_file` 与流式 `export_archive`/`import_archive`（不支持者如 OpenShell/`sandboxd` 诚实声明 `transfer: None`） |
+| **O4** | **Layer 2 `ExecRequest.max_output_bytes` 与能力门控 `transfer`** | `Connection.exec` 全量收集 `stdout`/`stderr` 进内存易 OOM；无底层字节/归档传输原语（Docker `/archive`、E2B `envd /files`、SSH SFTP、Local 均未复用现有 `Connection` 暴露） | 1. 防止大命令输出打爆 Worker 内存；<br/>2. 打通无外网/无 `kapy daemon` 纯 OpenSOL 沙盒的最后一公里数据注入、单文件收发与 `ArtifactStore` 流式桥接 | 1. `ExecRequest.max_output_bytes: Option<usize>` + `ExecResult.truncated: bool`；<br/>2. `ConnectionCapabilities.transfer: Option<TransferCapabilities { file: bool, archive: bool }>` + `download_file`/`upload_file` 与流式 `export_archive`/`import_archive`（不支持者如 OpenShell/`sandboxd` 诚实声明 `transfer: None`） |
 | **O5** | **`SandboxInfo` 补齐供应商已知超时元数据** | `SandboxInfo` 仅含 `sandbox`/`name`/`labels`/`state`/`native_state` | 让 Worker 精确对齐云沙盒（如 E2B）的原生到期时间与续期间隔，而非硬编码 300s | `SandboxInfo.expires_at: Option<DateTime>` / `idle_timeout_seconds: Option<u64>`（无则 `None`） |
-| **O6** | **结构化 `ForkCapabilities`（对称 `StopCapabilities`）** | `SandboxCapabilities.fork` 目前仅为 `bool` | 当 Docker CRIU / Firecracker / 云沙盒原生分叉接入 OpenSOL 时，原生区分“内存+文件全量分叉”与“仅磁盘原生分叉” | `SandboxCapabilities.fork: Option<ForkCapabilities { preserves_memory: bool }>`（与 `StopCapabilities { preserves_memory: bool }` 完全对称） |
+| **O6** | **结构化 `ForkCapabilities`（对称 `StopCapabilities`）** | `SandboxCapabilities.fork` 目前仅为 `bool` | 当不同云沙盒/本地后端接入原生分叉或不可变分叉点时，以结构化能力诚实区分保留语义与是否支持不可变分叉点 | `SandboxCapabilities.fork: Option<ForkCapabilities { preserves_memory: bool, supports_immutable_point: bool }>`（与 `StopCapabilities` 对称） |
 
 > **显式不纳入 OpenSOL 的两项边界**：
 > - **Landlock**：本质上是独立的 OS 级沙盒实现，不作为策略开关揉进明确非沙盒的 `LocalConfig`（如需 Landlock 沙盒，应视为独立沙盒后端实现，而非 `Local` 的附属配置）；
@@ -288,10 +297,10 @@ Removed since last turn:
 
 | 模块 | 目标终态 |
 | --- | --- |
-| **PG `voltagent_machines`** | • `ownership_mode TEXT NOT NULL` (`managed \| attached`)<br/>• `status TEXT NOT NULL` (`active \| retired \| destroyed \| detached`)<br/>• `parent_machine_id TEXT NULL`（移除 `base_snapshot_id`）<br/>• `backend_type TEXT NOT NULL`（完全开放，与 OpenSOL 对齐） |
-| **HTTP `/v3/*` API** | • `POST /v3/resource-groups/{id}/machines`：接收 `backend_type`、`ownership_mode`、可选 `fork_from: { machine_id, fidelity? }`、`access_mode`、`allow_cross_group_mount`、`keep_awake_seconds`（移除 `snapshot_ref`）<br/>• `POST /v3/machines/{id}/fork`：接收 `fidelity`（`auto \| memory_and_fs \| filesystem_only`）、可选同 `namespace` `target_resource_group_id`、`keep_awake_seconds`，返回新 Machine 与 `actual_fidelity`<br/>• **删除** `POST /v3/machines/{id}/snapshots` 与 `DELETE /v3/snapshots/{id}`<br/>• `GET /v3/machines/{id}`：返回 `ownership_mode`、`status`、`parent_machine_id`、`capabilities`（含 `opensol_raw`） |
-| **Agent Loop & `/mcp/runtime`** | • 规范工具目录按 OpenSOL 能力协议声明式组织（移除 `machine_capture_snapshot`），**会话内 `tools` 定义保持稳定**；<br/>• 挂载/能力变化时注入 `<machine_state_update>` Prompt 增量块；<br/>• 执行层按 `capabilities ∩ mount.permissions ∩ tool_policies` fail-closed 强校验 |
-| **Kapy (`packages/kapy_integration` & `apps/kapy`)** | • Machine Profile 切换为三段正交结构，移除后端枚举硬编码（直接读取 OpenSOL `list_backends()`）；<br/>• `MachinesPanel.vue` 展示 `ownership_mode` / 真实 `capabilities`，移除 Snapshot 面板，提供“一键 Fork”（显式展示 `memory_and_fs` vs `filesystem_only`） |
+| **PG `voltagent_machines`** | • `ownership_mode TEXT NOT NULL` (`managed \| attached`)<br/>• `status TEXT NOT NULL` (`active \| retired \| destroyed \| detached`)<br/>• `parent_machine_id TEXT NULL`、`base_snapshot_id TEXT NULL`<br/>• `backend_type TEXT NOT NULL`（完全开放，与 OpenSOL 对齐） |
+| **HTTP `/v3/*` API** | • `POST /v3/resource-groups/{id}/machines`：接收 `backend_type`、`ownership_mode`、统一 `source`（`None \| machine \| snapshot`）、`access_mode`、`allow_cross_group_mount`、`keep_awake_seconds`<br/>• `POST /v3/machines/{id}/fork`：接收 `fidelity`（`auto \| memory_and_fs \| filesystem_only`）、可选同 `namespace` `target_resource_group_id`、`keep_awake_seconds`，返回新 Machine 与 `actual_fidelity`<br/>• `POST /v3/machines/{id}/snapshots` & `DELETE /v3/snapshots/{id}`：创建/删除不可变逻辑分叉点 `Snapshot`（返回 `snapshot_id` 与 `actual_fidelity`，概念层不绑定实现方式）<br/>• `GET /v3/machines/{id}`：返回 `ownership_mode`、`status`、`parent_machine_id`、`base_snapshot_id`、`capabilities`（含 `opensol_raw`） |
+| **Agent Loop & `/mcp/runtime`** | • 规范工具目录按 OpenSOL 能力协议声明式组织（含 `machine_fork` 与 `machine_snapshot`），**会话内 `tools` 定义保持稳定**；<br/>• 挂载/能力变化时注入 `<machine_state_update>` Prompt 增量块；<br/>• 执行层按 `capabilities ∩ mount.permissions ∩ tool_policies` fail-closed 强校验 |
+| **Kapy (`packages/kapy_integration` & `apps/kapy`)** | • Machine Profile 切换为三段正交结构，移除后端枚举硬编码（直接读取 OpenSOL `list_backends()`）；<br/>• `MachinesPanel.vue` 展示 `ownership_mode` / 真实 `capabilities`，提供“Fork”与逻辑“Snapshot（不可变分叉点）”入口（均显式标注 `fidelity`） |
 
 ---
 
@@ -299,5 +308,5 @@ Removed since last turn:
 
 - **Phase 0（文档合入）**：确认本 Overlay 后直接覆写合入 `design/voltagent/{concepts,04,05,07}.md` 与 `design/decisions.md`。
 - **Phase 1（OpenSOL 上游优先补齐高价值原语）**：在 `packages/opensol` 优先落地 **O1**（E2B `set_timeout`）、**O2**（`expose_port`，覆盖 Docker/E2B/OpenShell）、**O3**（`list_backends` + 聚合静态能力）与 **O4**（`ExecRequest.max_output_bytes` + `Connection` 能力门控 `transfer`）；**O5–O6** 随后续迭代平滑接入（VoltAgent 侧无需改架构，按能力位自动生效）。
-- **Phase 2（VoltAgent Server 底座重构）**：落地单一通用 `OpenSolMachineRuntime`（`from_dict` + `.capabilities()` + `opensol_raw`）、三段式 `MachineBackendProfile`、池化 `AsyncBackend` + `MachineLease`，彻底删除 `OpenSolBackendKind` 硬编码、双轨 fallback 与 `PortableSnapshotBackend`。
-- **Phase 3（Server 概念 + Prompt 状态投影 + Kapy 闭环）**：PG schema 迁移（`ownership_mode` / 四态 / `parent_machine_id` / 删除 `base_snapshot_id`）+ 统一 `POST /v3/machines/{id}/fork`（删除 `/snapshots` 路由）+ 稳定工具目录与 `<machine_state_update>` Prompt 增量注入 + Kapy 后端/前端升级与全量 E2E 验证。
+- **Phase 2（VoltAgent Server 底座重构）**：落地单一通用 `OpenSolMachineRuntime`（`from_dict` + `.capabilities()` + `opensol_raw`）、三段式 `MachineBackendProfile`、池化 `AsyncBackend` + `MachineLease`，彻底删除 `OpenSolBackendKind` 硬编码与双轨 fallback。
+- **Phase 3（Server 概念 + Prompt 状态投影 + Kapy 闭环）**：PG schema 迁移（`ownership_mode` / 四态 / `parent_machine_id`）+ 统一 `source`、`POST /v3/machines/{id}/fork` 与逻辑 `Snapshot` 契约 + 稳定工具目录与 `<machine_state_update>` Prompt 增量注入 + Kapy 后端/前端升级与全量 E2E 验证。
