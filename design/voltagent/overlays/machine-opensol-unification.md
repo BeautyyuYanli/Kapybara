@@ -44,20 +44,19 @@ flowchart TB
         AGG --> PROMPT
     end
 
-    subgraph SUB["OpenSOL 基础设施原语层 (packages/opensol · Rust + PyO3 · 零控制面)"]
+    subgraph SUB["OpenSOL 基础设施原语层 (packages/opensol · Rust + PyO3 · 严格三层 · 零控制面)"]
         L1["Layer 1: SandboxManager / Sandbox<br/>create / inspect / start / stop / delete / fork / [O1] set_timeout / [O2] expose_port"]
-        L2["Layer 2: Connection<br/>短命令 exec / shell ([O4] max_output_bytes, [O5] local Landlock)"]
+        L2["Layer 2: Connection<br/>短命令 exec / shell ([O4] max_output_bytes)"]
         L3["Layer 3: ProcessManager (按能力可选)<br/>Pueue / Tmux / envd · Process / Output / Terminal"]
-        L4["Layer 4: [O4 提案] FileSystem (按能力可选)<br/>list / read / write / archive_stream"]
     end
 
     subgraph GUEST["机内 Agent 运行时面 (packages/voltagent-machine · Go 纯库 -> kapy daemon)"]
         TUN["Reverse-H2 反向隧道 & 本地代理<br/>/llm/* · /mcp/* · /artifacts/* · /host/*"]
-        FS["os.Root 流式文件面<br/>/v1/files/* (在 OpenSOL L4 落地前/高吞吐流式场景提供)"]
+        FS["os.Root 流式文件面<br/>/v1/files/* (rw | ro)"]
         OAR["OAR Runner 管控 & Linux Landlock<br/>/v1/oar/sessions/*"]
     end
 
-    LEASE -- "Layer 1/2/3/4 正向原语" --> SUB
+    LEASE -- "Layer 1/2/3 正向原语" --> SUB
     LEASE -. "机内控制面拨号 (daemon_dial / O2)" .-> GUEST
 ```
 
@@ -169,8 +168,7 @@ flowchart TB
   },
   "files": {
     "enabled": true,
-    "mode": "rw",
-    "provider": "machine_daemon"
+    "mode": "rw"
   },
   "processes": {
     "enabled": false
@@ -238,10 +236,10 @@ flowchart TB
 
 - VoltAgent 维护一份按 OpenSOL 能力切面组织的声明式工具目录（覆盖 Built-in Loop 与 OAR `/mcp/runtime`）：
   - **执行面（OpenSOL Layer 2）**：`machine_exec`（`remote_machine_exec`）
-  - **工作空间文件面（OpenSOL Layer 4 / `kapy daemon`）**：`machine_files_{list,read,write}`
+  - **工作空间文件面（`packages/voltagent-machine` / `kapy daemon`）**：`machine_files_{list,read,write}`
   - **物理存活与衍生面（OpenSOL Layer 1）**：`machine_keep_awake`、`machine_fork`、`machine_capture_snapshot`
   - **后台进程与终端面（OpenSOL Layer 3，按协议能力注册）**：`machine_process_{spawn,inspect,wait,list,input,signal,kill,output_read}`、`machine_terminal_{screen,tail}`
-- 当 OpenSOL 协议演进新增能力切面（例如 Layer 3 或未来的端口转发/原生文件 API）时，VoltAgent 只需在能力注册表新增对应能力族的规范工具定义，即可自动对接所有声明该能力的 OpenSOL 后端，无需按厂商逐个适配。
+- 当 OpenSOL 协议演进新增能力切面（例如 Layer 3 或未来的端口暴露等）时，VoltAgent 只需在能力注册表新增对应能力族的规范工具定义，即可自动对接所有声明该能力的 OpenSOL 后端，无需按厂商逐个适配。
 - **关键稳定性约束**：对一个活跃的 `Thread` / `Checkpoint` 会话，发给 LLM 的 `tools` 定义列表在会话初始配置（由 `runtime_config.tool_policies` 与已启用的能力族决定）确定后**保持冻结稳定**——**不会**因为挂载增减、某台 Machine 改了 `rw`/`ro`、新增了一台不支持 `fork` 的 SSH 机器、或某台 Machine 被 `retire`/`lost` 而动态增删工具定义或重写参数 `enum`，从而：
   1. 最大化 Anthropic / OpenAI / Gemini 的 **KV Prompt Cache 命中率**（`system + tools` 前缀保持字节级稳定）；
   2. 避免历史消息中已调用过的工具名在后续 Turn 的 `tools` 列表里“消失”导致部分模型 API 报错或注意力漂移。
@@ -269,17 +267,20 @@ Removed since last turn:
 
 ## 7. `packages/opensol` 上游能力需求清单（VoltAgent 需要但 OpenSOL 尚未提供）
 
-为了不让 VoltAgent 在外围打补丁或重复造底层轮子，以下 7 项能力**按职责天然属于 `packages/opensol`**（均保持 100% 零 VoltAgent/Kapy 概念、零控制面、OpenDAL 式诚实能力门控）：
+为了不让 VoltAgent 在外围打补丁或重复造底层轮子，以下 6 项能力**按职责天然属于 `packages/opensol`**（严格维持 OpenSOL 三层边界，100% 零 VoltAgent/Kapy 概念、零控制面、OpenDAL 式诚实能力门控）：
 
 | 编号 | 建议在 OpenSOL 新增的能力 | 当前 OpenSOL 现状 | VoltAgent 需要它解决什么问题 | 建议的 OpenSOL 契约形态 |
 | --- | --- | --- | --- | --- |
 | **O1** | **Layer 1 `Sandbox.set_timeout(duration)`** | `e2b.rs` 仅在 `create` 传 `sandbox_timeout`，`start()` 硬编码 300s，无续期接口 | 精确支撑 `keep_awake(duration_seconds)` 与活跃 Lease 续期，不再靠 `sandbox.start()` 绕路 | `SandboxCapabilities.set_timeout: bool` + `Sandbox.set_timeout(timeout: Duration)`（E2B 为 `true`，其余为 `false`） |
 | **O2** | **Layer 1 通用端口暴露 / 端点解析（`expose_port`）** | `openshell.proto` 已有 `ExposeService`/`ForwardTcp` 但未封装；Docker IP / E2B 端口 URL / K8s Service 全靠 VoltAgent 按供应商硬编码 | 让 Worker 以**零供应商分支**的方式拨通沙盒内 `kapy daemon`（8780）以及预览沙盒 Web 服务端口 | `SandboxCapabilities.port_exposure: bool` + `Sandbox.expose_port(port) -> ExposedEndpoint { url, headers, tls_ca? }`（不猜测无协议支持的地址，不支持者报 `Unsupported`） |
 | **O3** | **顶层后端发现与聚合静态能力自省** | `BackendConfig.capabilities()` 仅返回 4 个入口路由位；无 `list_backends()`，需分别构造三层客户端才知完整能力 | 让 VoltAgent/Kapy 升级 `opensol` wheel 后自动发现新沙箱后端并一步构建完整 `MachineCapabilities` | `opensol.list_backends() -> list[BackendDescriptor]` + `config.inspect_capabilities() -> FullCapabilities`（纯本地零 I/O） |
-| **O4** | **Layer 2 `ExecRequest.max_output_bytes` + 可选 Layer 4 `FileSystem`** | `Connection.exec` 全量收集输出进内存易 OOM；无文件读写/归档层（Docker archive / E2B envd files / SSH SFTP / Local `os.Root` 均未暴露） | 1. 防止大命令输出打爆 Worker 内存；<br/>2. 让无 `kapy daemon` 的纯 OpenSOL 远端后端也能原生支持 `files/*` 与 `filesystem_only` 归档分叉 | 1. `ExecRequest.max_output_bytes: Option<usize>` + `ExecResult.truncated: bool`；<br/>2. 独立正交 Layer 4 `FileSystem`（`list`/`read`/`write`/`stream_archive`），无原生支持者诚实声明 `files: None` |
-| **O5** | **`LocalConfig` 可选 OS 级路径隔离策略（Linux Landlock）** | `LocalConfig` 声明无隔离保证，导致 VoltAgent `local` 普通 `exec` 与 Go `oar` 的 Landlock 隔离水平不一致 | 统一 `local` 后端下 `exec` 与 OAR 的文件系统边界，防止普通命令读写 `$HOME` 或控制进程 `/proc` | `LocalConfig.sandbox_policy: Option<LocalSandboxPolicy { rw_paths, ro_paths }>` + 能力位声明（不支持平台 fail-closed 或显式降级） |
-| **O6** | **`SandboxInfo` 补齐供应商已知超时元数据** | `SandboxInfo` 仅含 `sandbox`/`name`/`labels`/`state`/`native_state` | 让 Worker 精确对齐云沙盒（如 E2B）的原生到期时间与续期间隔，而非硬编码 300s | `SandboxInfo.expires_at: Option<DateTime>` / `idle_timeout_seconds: Option<u64>`（无则 `None`） |
-| **O7** | **结构化 `ForkCapabilities`（对称 `StopCapabilities`）** | `SandboxCapabilities.fork` 目前仅为 `bool` | 当 Docker CRIU / Firecracker / 云磁盘快照接入 OpenSOL 时，原生区分“内存+文件热分叉”与“仅磁盘原生快照分叉” | `SandboxCapabilities.fork: Option<ForkCapabilities { preserves_memory: bool }>`（与 `StopCapabilities { preserves_memory: bool }` 完全对称） |
+| **O4** | **Layer 2 `ExecRequest.max_output_bytes`** | `Connection.exec` 全量收集 `stdout`/`stderr` 进内存，大输出易 OOM | 在 Rust 执行层就地有界截断，防止大命令输出打爆 Worker 内存 | `ExecRequest.max_output_bytes: Option<usize>` + `ExecResult.truncated: bool` |
+| **O5** | **`SandboxInfo` 补齐供应商已知超时元数据** | `SandboxInfo` 仅含 `sandbox`/`name`/`labels`/`state`/`native_state` | 让 Worker 精确对齐云沙盒（如 E2B）的原生到期时间与续期间隔，而非硬编码 300s | `SandboxInfo.expires_at: Option<DateTime>` / `idle_timeout_seconds: Option<u64>`（无则 `None`） |
+| **O6** | **结构化 `ForkCapabilities`（对称 `StopCapabilities`）** | `SandboxCapabilities.fork` 目前仅为 `bool` | 当 Docker CRIU / Firecracker / 云磁盘快照接入 OpenSOL 时，原生区分“内存+文件热分叉”与“仅磁盘原生快照分叉” | `SandboxCapabilities.fork: Option<ForkCapabilities { preserves_memory: bool }>`（与 `StopCapabilities { preserves_memory: bool }` 完全对称） |
+
+> **显式不纳入 OpenSOL 的两项边界**：
+> - **Landlock**：本质上是独立的 OS 级沙盒实现，不作为策略开关揉进明确非沙盒的 `LocalConfig`（如需 Landlock 沙盒，应视为独立沙盒后端实现，而非 `Local` 的附属配置）；
+> - **FileSystem**：OpenSOL 保持 `SandboxManager` / `Connection` / `ProcessManager` 严格三层，不扩出第四层文件系统；流式安全文件面 `/v1/files/*` 统一由机内 `packages/voltagent-machine`（`kapy daemon`）承接。
 
 ---
 
@@ -297,6 +298,6 @@ Removed since last turn:
 ## 9. 分阶段实施路线
 
 - **Phase 0（文档合入）**：确认本 Overlay 后直接覆写合入 `design/voltagent/{concepts,04,05,07}.md` 与 `design/decisions.md`。
-- **Phase 1（OpenSOL 上游优先补齐高价值原语）**：在 `packages/opensol` 优先落地 **O1**（E2B `set_timeout`）、**O2**（`expose_port`，覆盖 Docker/E2B/OpenShell）、**O3**（`list_backends` + 聚合静态能力）与 **O4a**（`ExecRequest.max_output_bytes`）；**O4b**（Layer 4 `FileSystem`）、**O5**（`Local` Landlock）、**O6–O7** 随后续迭代平滑接入（VoltAgent 侧无需改架构，按能力位自动生效）。
+- **Phase 1（OpenSOL 上游优先补齐高价值原语）**：在 `packages/opensol` 优先落地 **O1**（E2B `set_timeout`）、**O2**（`expose_port`，覆盖 Docker/E2B/OpenShell）、**O3**（`list_backends` + 聚合静态能力）与 **O4**（`ExecRequest.max_output_bytes`）；**O5–O6** 随后续迭代平滑接入（VoltAgent 侧无需改架构，按能力位自动生效）。
 - **Phase 2（VoltAgent Server 底座重构）**：落地单一通用 `OpenSolMachineRuntime`（`from_dict` + `.capabilities()` + `opensol_raw`）、三段式 `MachineBackendProfile`、池化 `AsyncBackend` + `MachineLease`，彻底删除 `OpenSolBackendKind` 硬编码与双轨 fallback。
 - **Phase 3（Server 概念 + Prompt 状态投影 + Kapy 闭环）**：PG schema 迁移（`ownership_mode` / 四态 / `parent_machine_id`）+ 统一 `source` & `POST /v3/machines/{id}/fork` + 稳定工具目录与 `<machine_state_update>` Prompt 增量注入 + Kapy 后端/前端升级与全量 E2E 验证。
