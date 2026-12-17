@@ -2,7 +2,7 @@
 
 Back to VoltAgent Overview: [README.md](./README.md) · Core Concepts: [concepts.md](./concepts.md) · Machine Abstraction: [04-machine-and-stub.md](./04-machine-and-stub.md) · Transport, MCP & OAR: [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) · Global Decision Ledger: [../decisions.md](../decisions.md) (Related: **LD-2 / LD-3 / LD-5 / LD-6 / LD-7 / LD-9 / LD-12 / LD-13**)
 
-> **Shared Scope**: This document specifies the **host-agnostic runtime implementations** built directly into the VoltAgent product and **shared by all hosts**: `OpenSolMachineBackend` (`packages/opensol`) and the reusable Go Machine library `packages/voltagent-transportd` (embedded by host-packaged Machine binaries such as Kapy's `kapy daemon`) / `voltagent-oar-runner` wiring. External host integration packages supply configuration profiles and ephemeral credentials via `AdmissionProvider` (and optionally register proprietary `MachineBackend` or `/host/*` plugins), without duplicating sandbox clients or reverse-tunnel internals.
+> **Shared Scope**: This document specifies the **host-agnostic runtime implementations** built directly into the VoltAgent product and **shared by all hosts**: `OpenSolMachineBackend` (`packages/opensol`) and the reusable Go Machine library `packages/voltagent-machine` (embedded by host-packaged Machine binaries such as Kapy's `kapy daemon`) / `voltagent-oar-runner` wiring. External host integration packages supply configuration profiles and ephemeral credentials via `AdmissionProvider` (and optionally register proprietary `MachineBackend` or `/host/*` plugins), without duplicating sandbox clients or reverse-tunnel internals.
 >
 > **Deferred Scope (`mcp_gateway`)**: Integrating `packages/mcp_gateway` is **explicitly out of current VoltAgent scope**. Worker-hosted `pydantic-ai` loops connect to configured upstream MCP servers directly via native MCP clients, and Tier 2 `/mcp/ext/*` proxying uses direct per-server forwarding inside `voltagent-worker`. Future adoption of `packages/mcp_gateway` is deferred until resident/persistent upstream session support lands (tracked separately in [../memos/mcp-gateway-persistent-sessions.md](../memos/mcp-gateway-persistent-sessions.md)).
 
@@ -18,7 +18,7 @@ VoltAgent Runtime Core & Shared Libraries
   ├── apps/voltagent/server (FastAPI + SQLModel/Alembic + Redis, uv + pyrefly)
   │     ├── OpenSolMachineBackend  ──> packages/opensol (Rust async core + Python Async* SDK; zero VoltAgent/DB deps)
   │     └── voltagent.spi.loader          ──> startup-configured SPI plugin (standalone | installed voltagent.integrations pkg | module:factory)
-  └── packages/voltagent-transportd       ──> pure Go library (Reverse-H2 + proxy + files + OAR ctrl; zero internal/ or cmd/)
+  └── packages/voltagent-machine       ──> pure Go library (Reverse-H2 + proxy + files + OAR ctrl; zero internal/ or cmd/)
                                               embedded by host Machine executables (e.g. apps/kapy/daemon -> `kapy daemon`)
 ```
 
@@ -27,7 +27,7 @@ Three strict boundary rules apply across every host:
 2. **Pluggable backend registry**: `OpenSolMachineBackend` is VoltAgent's built-in default implementation covering standard backends (`local`, `docker`, `e2b`, `openshell`, `agent-sandbox`, `ssh`), while `MachineBackend` remains an open registry so any host integration can register proprietary backends alongside it.
 3. **Two-tier activation (no forced in-sandbox daemon)**:
    - **Tier 1 (OpenSOL-only, zero in-sandbox daemon)**: Built-in Worker-hosted `pydantic-ai` Loops and Direct `Machine` API (`exec`, bounded `files/*`, `keep-awake`, `snapshots`) operate directly over `opensol.AsyncSandboxManager` + `opensol.AsyncConnection` (+ optional `AsyncProcessManager`).
-   - **Tier 2 (`voltagent-transportd` + Reverse-H2 + OAR)**: Activated lazily only when a `Thread` runs Machine-hosted **OAR** (`harness.type = "oar"`) or sandbox processes must call back into Worker's `/llm/*`, `/mcp/*`, `/artifacts/*`, or `/host/*` routes.
+   - **Tier 2 (Machine daemon embedding `packages/voltagent-machine` + Reverse-H2 + OAR)**: Activated lazily only when a `Thread` runs Machine-hosted **OAR** (`harness.type = "oar"`) or sandbox processes must call back into Worker's `/llm/*`, `/mcp/*`, `/artifacts/*`, or `/host/*` routes.
 
 ---
 
@@ -79,7 +79,7 @@ Static `Machine` capability metadata exposed to callers/models ([04-machine-and-
 | **`docker`** | `DockerConfig` (`create` stopped -> `start`; `delete` force-removes container, not external volumes) | `AsyncConnection(backend, target=ref)` | Composable `Pueue` / `Tmux` in container | `terminate_processes` | **Generalized Worker Idle Stopper** (`sandbox.stop()`) | `host_config` enforces CPU/memory/non-privileged/network boundaries |
 | **`e2b`** | `E2bConfig` (`auto_pause=True`, `autoPauseMemory=True`, native `fork`) | `AsyncConnection(backend, target=ref)` (lazy read-only `envd` discovery) | Native `envd` (`AsyncProcessManager`, PTY + streaming + `SIGKILL`) | `freeze_memory` | **E2B native `auto_pause` TTL** + Worker `_keepalive` | Unilateral cloud expiry -> `NotFoundError` -> honest `MachineLostError` |
 | **`openshell`** | `OpenShellConfig` (native gRPC `Create/Get/Start/Stop/Delete`) | `AsyncConnection(backend, target=ref)` (gRPC `ExecSandbox`) | None | `terminate_processes` | **Generalized Worker Idle Stopper** (`sandbox.stop()`) | Mandatory TLS/mTLS + Bearer in memory only |
-| **`agent-sandbox`** (K8s) | `AgentSandboxConfig` (`kubectl` `agents.x-k8s.io/v1beta1` CR + PVC) | Explicit `SandboxdConfig` (`stdin=None`) or Tier 2 `voltagent-transportd` | None | `terminate_processes` | **Generalized Worker Idle Stopper** (`sandbox.stop()` -> Suspended CR, keeps PVC) | `inspect()` trusts current generation observed conditions only |
+| **`agent-sandbox`** (K8s) | `AgentSandboxConfig` (`kubectl` `agents.x-k8s.io/v1beta1` CR + PVC) | Explicit `SandboxdConfig` (`stdin=None`) or Tier 2 Machine daemon | None | `terminate_processes` | **Generalized Worker Idle Stopper** (`sandbox.stop()` -> Suspended CR, keeps PVC) | `inspect()` trusts current generation observed conditions only |
 | **`ssh`** | None (pre-provisioned host or per-machine dir) | `SshConfig` (`BatchMode`, strict `known_hosts`) | Composable remote `Pueue` / `Tmux` | `none` | None | Exit code `255` reports `TransportError`; `destroy_machine` removes dir only |
 
 **Generalized Worker Idle Stopper**: Extending [04-machine-and-stub.md](./04-machine-and-stub.md) §2.2 beyond OpenShell alone, Worker GC scans `status = 'active' AND last_used_at < now() - idle_stop_ttl AND (awake_until IS NULL OR awake_until < now())` for **every** OpenSOL backend with `capabilities()["sandbox"]["stop"] is not None` and `native_idle_ttl == False` (`docker`, `openshell`, `agent-sandbox`), calling `sandbox.stop()` while keeping logical `voltagent_machines.status = 'active'`. During any `MachineLease`, `_keepalive` refreshes `last_used_at` periodically so active or shared machines are never stopped.
@@ -90,7 +90,7 @@ Static `Machine` capability metadata exposed to callers/models ([04-machine-and-
 - **`files/{list,read,write,upload,download}`**:
   - Large files & cross-`Machine` transfers always use **`ArtifactStore` SPI** pre-signed URLs ([04-machine-and-stub.md](./04-machine-and-stub.md) §4);
   - **Tier 1 (zero daemon)**: bounded small-file operations (`<= 4 MiB`) run fixed controlled argv helpers over `AsyncConnection.exec(...)` with path-traversal and `rw | ro` enforcement; write checks `connection.capabilities()["stdin"]` first (rejecting raw writes over `sandboxd` where `stdin=None` in favor of `ArtifactStore` or Tier 2);
-  - **Tier 2 (`voltagent-transportd`)**: streaming HTTP `/v1/files/*` over the Forward Data Plane.
+  - **Tier 2 (Machine daemon)**: streaming HTTP `/v1/files/*` over the Forward Data Plane.
 - **Optional Layer-3 `ProcessManager`**: Strictly capability-gated from `AsyncProcessManager.capabilities()` (e.g., `terminal.screen` only for Tmux, `output.read` only for Pueue with `pueue_directory`, streaming `output.subscribe` only for `envd`). Tracked `ProcessRef`s are scoped to `thread_id` so `force` cancel terminates only that `Thread`'s processes on a shared `Machine`.
 
 ### 2.5 Portable `SnapshotBackend`
@@ -106,19 +106,19 @@ Verified against [../../packages/opensol/crates/adapters/src/](../../packages/op
 | # | Gap | Verified Code Evidence | Impact & Resolution |
 | --- | --- | --- | --- |
 | **G1** | E2B `set_timeout` not yet exposed | `e2b.rs` supports `sandbox_timeout` and `auto_pause` on `create()`, but `start()` hardcodes `DEFAULT_SANDBOX_TIMEOUT = 300` and does not expose `POST /sandboxes/{id}/timeout` | Impacts custom `keep_awake` durations and clean keepalive on E2B. **Preferred**: add capability-gated `set_timeout` to `opensol` E2B adapter; **interim**: periodically refresh via `start()` (`connect` resets 300s) |
-| **G2** | OpenShell `ExposeService` / `ForwardTcp` not yet wrapped | Both RPCs exist in `openshell.proto` (lines 208, 262) but `openshell.rs` wraps only lifecycle + `ExecSandbox` | **No impact on Tier 1**; needed for Tier 2 `voltagent-transportd` dialing on OpenShell |
+| **G2** | OpenShell `ExposeService` / `ForwardTcp` not yet wrapped | Both RPCs exist in `openshell.proto` (lines 208, 262) but `openshell.rs` wraps only lifecycle + `ExecSandbox` | **No impact on Tier 1**; needed for Tier 2 Machine daemon dialing on OpenShell |
 | **G3** | `local` backend is non-sandboxed | `opensol` README explicitly states Local is not a sandbox | VoltAgent `OpenSolMachineBackend` wraps `local` execution in Linux Landlock + per-`machine_id` `(home_dir, workspace_dir)` |
-| **G4** | `agent-sandbox` endpoint discovery & `sandboxd` `stdin=None` | `agent_sandbox.rs` manages CRs without guessing endpoints; `sandboxd.rs` declares `stdin=None` | K8s Profile sets `service=True` and derives `<name>.<ns>.svc.cluster.local:<port>` for `SandboxdConfig` / `voltagent-transportd`; file writes fall back to `ArtifactStore` / Tier 2 |
+| **G4** | `agent-sandbox` endpoint discovery & `sandboxd` `stdin=None` | `agent_sandbox.rs` manages CRs without guessing endpoints; `sandboxd.rs` declares `stdin=None` | K8s Profile sets `service=True` and derives `<name>.<ns>.svc.cluster.local:<port>` for `SandboxdConfig` / Tier 2 Machine daemon; file writes fall back to `ArtifactStore` / Tier 2 |
 
 ---
 
-## 3. Shared Tier 2 `voltagent-transportd` Dialing over OpenSOL and OAR Integration
+## 3. Shared Tier 2 Machine Daemon Dialing over OpenSOL and OAR Integration
 
 Implementing [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) across `OpenSolMachineBackend` with host-neutral naming (uniform across every host deployment):
 
-### 3.1 Reusable Go Library (`packages/voltagent-transportd`), Host Executables, & Per-OpenSOL-Backend Dial Matrix
+### 3.1 Reusable Go Library (`packages/voltagent-machine`), Host Executables, & Per-OpenSOL-Backend Dial Matrix
 
-- **Pure Go Library (`packages/voltagent-transportd/`)**: Implemented in **Go** as an importable library (zero `internal/` isolation and zero `cmd/` entrypoint) so host products package and ship their own branded static Machine executable (`CGO_ENABLED=0`) — for example, Kapy compiles `apps/kapy/daemon` -> `/usr/local/bin/kapy` (invoked as `kapy daemon` in `deploy/docker/kapy-machine.Dockerfile` and via `VOLTAGENT_TRANSPORTD_BINARY=/usr/local/bin/kapy` + `VOLTAGENT_TRANSPORTD_ARGS=daemon` on `voltagent-worker`). The library provides Forward Control Plane (`/v1/tunnels`, streaming `/v1/files/*`, OAR runner launch/control), dual Loopback TCP / UDS local reverse proxy (`httputil.ReverseProxy{FlushInterval: -1}`), `h2c` over WebSocket tunneling, Linux Landlock scoping, host-configurable env prefixes, and an optional `ExtraControlRoutes` hook; strictly excludes daemon-side job-queue APIs, terminal multiplexers, and vendor business routes.
+- **Pure Go Library (`packages/voltagent-machine/`)**: Implemented in **Go** as an importable library (zero `internal/` isolation and zero `cmd/` entrypoint) so host products package and ship their own branded static Machine executable (`CGO_ENABLED=0`) — for example, Kapy compiles `apps/kapy/daemon` -> `/usr/local/bin/kapy` (invoked as `kapy daemon` in `deploy/docker/kapy-machine.Dockerfile` and via `VOLTAGENT_MACHINE_DAEMON_BINARY=/usr/local/bin/kapy` + `VOLTAGENT_MACHINE_DAEMON_ARGS=daemon` on `voltagent-worker`). The library provides Forward Control Plane (`/v1/tunnels`, streaming `/v1/files/*`, OAR runner launch/control), dual Loopback TCP / UDS local reverse proxy (`httputil.ReverseProxy{FlushInterval: -1}`), `h2c` over WebSocket tunneling, Linux Landlock scoping, host-configurable env prefixes, and an optional `ExtraControlRoutes` hook; strictly excludes daemon-side job-queue APIs, terminal multiplexers, and vendor business routes.
 - **Per-`Thread` OAR session isolation path**: `/var/lib/voltagent/harness-sessions/<thread_id>` (or host default such as `/var/lib/kapy/harness-sessions/<thread_id>`; both excluded from `Snapshot`, removed on `Thread` archive or `Machine` detach).
 
 | OpenSOL Backend | `transport_dial_mode` | Worker Outbound Dial Target (Zero Worker Inbound Ports) |
@@ -132,7 +132,7 @@ Implementing [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) across
 
 ### 3.2 OAR (`@botiverse/oar`) Execution Wiring
 
-When `harness.type == "oar"`, `voltagent-worker` acquires the single `is_execution_host = true` (`rw`) `Machine`, dials `voltagent-transportd`, creates a turn-scoped `TransportTunnel`, and opens/resumes `voltagent-oar-runner` with:
+When `harness.type == "oar"`, `voltagent-worker` acquires the single `is_execution_host = true` (`rw`) `Machine`, dials the Machine daemon, creates a turn-scoped `TransportTunnel`, and opens/resumes `voltagent-oar-runner` with:
 - `cwd = /workspace`, isolated `session_dir = /var/lib/voltagent/harness-sessions/<thread_id>`;
 - `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` / `GEMINI_BASE_URL` -> `http://127.0.0.1:<port>/llm/{provider}` (authenticated solely via Landlock-scoped `tunnel_token` file; zero real API keys inside the `Machine`);
 - MCP config -> `http://127.0.0.1:<port>/mcp/runtime` and `/mcp/ext/{server_id}` (with optional `voltagent-mcp-stdio-bridge` for stdio-only CLIs);

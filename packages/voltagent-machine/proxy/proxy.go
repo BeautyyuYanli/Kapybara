@@ -16,8 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/httpx"
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/tunnel"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/httpx"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/tunnel"
 )
 
 const (

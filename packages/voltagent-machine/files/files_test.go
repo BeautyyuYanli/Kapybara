@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/files"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/files"
 )
 
 func newTestFilesServer(t *testing.T, rootDir, mode string) *httptest.Server {

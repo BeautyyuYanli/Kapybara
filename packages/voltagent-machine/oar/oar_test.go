@@ -23,8 +23,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/oar"
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/tunnel"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/oar"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/tunnel"
 )
 
 const helperMaxLifetime = 30 * time.Second
@@ -104,9 +104,9 @@ func TestOARHelperRunner(t *testing.T) {
 		}
 	}
 
-	// Verify /proc/<transportd_pid>/cmdline read denial under Landlock (P0-1).
+	// Verify /proc/<daemon_pid>/cmdline read denial under Landlock (P0-1).
 	var cmdlineReadErr string
-	if cmdlinePath := os.Getenv("TEST_TRANSPORTD_CMDLINE_PATH"); cmdlinePath != "" {
+	if cmdlinePath := os.Getenv("TEST_DAEMON_CMDLINE_PATH"); cmdlinePath != "" {
 		if _, err := os.ReadFile(cmdlinePath); err != nil {
 			cmdlineReadErr = err.Error()
 		}
@@ -162,7 +162,7 @@ func TestOARHelperRunner(t *testing.T) {
 		"anthropic_base_url":        os.Getenv("ANTHROPIC_BASE_URL"),
 		"gemini_base_url":           os.Getenv("GEMINI_BASE_URL"),
 		"custom_var":                os.Getenv("CUSTOM_TEST_VAR"),
-		"control_token_present":     os.Getenv("VOLTAGENT_TRANSPORTD_CONTROL_TOKEN") != "",
+		"control_token_present":     os.Getenv("VOLTAGENT_MACHINE_CONTROL_TOKEN") != "",
 		"token_read_ok":             tokenErr == nil && len(tokenData) == 64,
 		"token_write_err":           tokenWriteErr,
 		"session_dir_write_ok":      markerErr == nil,
@@ -302,7 +302,7 @@ func TestValidateSessionsRootOutsideHome(t *testing.T) {
 func TestOARSessionIsolationProcessGroupsControlSSEAndDefaultDelete(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
-	t.Setenv("VOLTAGENT_TRANSPORTD_CONTROL_TOKEN", "super-secret-control-token")
+	t.Setenv("VOLTAGENT_MACHINE_CONTROL_TOKEN", "super-secret-control-token")
 
 	runtimeDir := t.TempDir()
 	sessionsRoot := filepath.Join(t.TempDir(), "harness-sessions")
@@ -360,7 +360,7 @@ func TestOARSessionIsolationProcessGroupsControlSSEAndDefaultDelete(t *testing.T
 		wantCode   string
 	}{
 		{"invalid_thread_id", fmt.Sprintf(`{"thread_id":"../escape","tunnel_id":%q}`, tun1.ID()), http.StatusBadRequest, "invalid_thread_id"},
-		{"forbidden_control_token", fmt.Sprintf(`{"thread_id":"thr_bad","tunnel_id":%q,"env":{"VOLTAGENT_TRANSPORTD_CONTROL_TOKEN":"override"}}`, tun1.ID()), http.StatusBadRequest, "invalid_env"},
+		{"forbidden_control_token", fmt.Sprintf(`{"thread_id":"thr_bad","tunnel_id":%q,"env":{"VOLTAGENT_MACHINE_CONTROL_TOKEN":"override"}}`, tun1.ID()), http.StatusBadRequest, "invalid_env"},
 		{"unknown_tunnel", `{"thread_id":"thr_missing","tunnel_id":"00000000000000000000000000000000"}`, http.StatusNotFound, "tunnel_not_found"},
 	} {
 		resp, err := http.Post(srv.URL+"/v1/oar/sessions", "application/json", strings.NewReader(tc.body))
@@ -394,7 +394,7 @@ func TestOARSessionIsolationProcessGroupsControlSSEAndDefaultDelete(t *testing.T
 	}
 
 	// Session A also attempts to spoof authoritative VoltAgent env vars in req.Env;
-	// transportd must overwrite them with real authoritative values.
+	// The daemon must overwrite them with real authoritative values.
 	sessA := createSession(oar.CreateSessionRequest{
 		ThreadID:         "thr_alpha",
 		TunnelID:         tun1.ID(),
@@ -491,10 +491,10 @@ func TestOARSessionIsolationProcessGroupsControlSSEAndDefaultDelete(t *testing.T
 		t.Fatalf("child real PID/PGID mismatch: child=(%d,%d) api=(%d,%d)", readyA.PID, readyA.PGID, sessA.PID, sessA.PGID)
 	}
 	if readyA.PGID == unix.Getpgrp() {
-		t.Fatalf("child PGID %d must differ from transportd PGID", readyA.PGID)
+		t.Fatalf("child PGID %d must differ from daemon PGID", readyA.PGID)
 	}
 	if readyA.ControlTokenPresent {
-		t.Fatal("VOLTAGENT_TRANSPORTD_CONTROL_TOKEN leaked into OAR child env!")
+		t.Fatal("VOLTAGENT_MACHINE_CONTROL_TOKEN leaked into OAR child env!")
 	}
 	if !readyA.TokenReadOK || !readyA.SessionDirWriteOK {
 		t.Fatalf("runner could not read token_file or write session_dir: %+v", readyA)
@@ -1131,7 +1131,7 @@ func TestOARLandlockRealIsolationAndDisabledMode(t *testing.T) {
 			"TEST_TOKEN_WRITE_CHECK":       "1",
 			"TEST_SIBLING_TOKEN_FILE":      tunSibling.TokenFilePath(),
 			"TEST_SIBLING_SESSION_DIR":     siblingSessDir,
-			"TEST_TRANSPORTD_CMDLINE_PATH": parentCmdline,
+			"TEST_DAEMON_CMDLINE_PATH": parentCmdline,
 		},
 	})
 	if err != nil {
@@ -1199,12 +1199,12 @@ func TestOARLandlockRealIsolationAndDisabledMode(t *testing.T) {
 	if !strings.Contains(ready.SiblingSessionWriteErr, "permission denied") {
 		t.Fatalf("expected sibling session_dir write denied, got %q", ready.SiblingSessionWriteErr)
 	}
-	// P0-1: child must NEVER be able to read transportd's /proc/<pid>/cmdline.
+	// P0-1: child must NEVER be able to read the daemon's /proc/<pid>/cmdline.
 	if !strings.Contains(ready.CmdlineReadErr, "permission denied") {
-		t.Fatalf("P0-1 regression: child read /proc/<transportd_pid>/cmdline! err=%q", ready.CmdlineReadErr)
+		t.Fatalf("P0-1 regression: child read /proc/<daemon_pid>/cmdline! err=%q", ready.CmdlineReadErr)
 	}
 
-	// Verify transportd's own goroutines remain UNRESTRICTED (proving the
+	// Verify the daemon's own goroutines remain UNRESTRICTED (proving the
 	// thread-locked Landlock OS thread was discarded rather than reused).
 	if _, err := os.ReadFile(tunSibling.TokenFilePath()); err != nil {
 		t.Fatalf("parent process lost access to sibling token file (Landlock leaked to parent thread!): %v", err)

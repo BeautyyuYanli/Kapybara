@@ -1,14 +1,14 @@
 """Real Go-to-Python Reverse-H2 & OAR E2E integration tests against ``apps/kapy/daemon``.
 
 Compiles and launches the real Go ``kapy`` executable (``kapy daemon ...``,
-embedding ``packages/voltagent-transportd`` with ``--oar-sessions-root`` strictly
+embedding ``packages/voltagent-machine`` with ``--oar-sessions-root`` strictly
 outside ``$HOME``), exercising:
 - ``OpenSolMachineBackend("local").get_control_endpoint(dial_mode="local_uds")``
   including foreign-daemon port-collision rejection
-- ``TransportdControlClient`` Forward Control Plane (``/healthz``, ``/v1/tunnels``,
+- ``MachineDaemonClient`` Forward Control Plane (``/healthz``, ``/v1/tunnels``,
   ``/v1/files/*`` round-trip & path-escape rejection)
 - Python ``ReverseH2TunnelClient`` connecting outbound to ``GET /v1/tunnels/{id}/stream``
-- Real HTTP + event-gated unbuffered SSE streaming through Go ``transportd`` loopback
+- Real HTTP + event-gated unbuffered SSE streaming through Go ``kapy daemon`` loopback
   TCP & UDS local proxies -> Go ``h2c`` -> binary WS -> Python ``h2`` -> ASGI
   ``TransportRouter`` (``/llm/*``, ``/mcp/runtime``, ``/artifacts/*``, ``/host/*``,
   double-decode traversal rejection ``400``/``403``)
@@ -17,7 +17,7 @@ outside ``$HOME``), exercising:
   execution with zero auto-retry, Worker ASGI task cancellation) + automatic reconnect
   within Go's 30s grace window + 2-stream rendezvous barrier proving concurrent H2
   multiplexing + immediate token revocation on ``DELETE /v1/tunnels/{id}``
-- Real Go ``voltagent-transportd`` OAR lifecycle E2E (``create_oar_session``,
+- Real Go ``kapy daemon`` OAR lifecycle E2E (``create_oar_session``,
   ``oar_prompt``/``steer``/``compact``, live SSE ``stream_oar_events``,
   ``after_seq``/``Last-Event-ID`` replay, ``oar_abort``, ``session_closed``, and
   ``delete_oar_session(cleanup=True)``).
@@ -44,10 +44,10 @@ import pytest
 from voltagent.machine import (
     MachineBackendProfile,
     MachineCreateSpec,
+    MachineDaemonClient,
+    MachineDaemonError,
     MachineUnavailableError,
     OpenSolMachineBackend,
-    TransportdControlClient,
-    TransportdError,
 )
 from voltagent.spi.standalone import LocalFsArtifactStore
 from voltagent.transport import (
@@ -107,8 +107,8 @@ def _free_loopback_port() -> int:
 
 
 @pytest.fixture(scope="module")
-def transportd_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Compile the real Go ``kapy`` binary (embedding transportd) once per test module."""
+def daemon_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Compile the real Go ``kapy`` binary (embedding voltagent-machine) once per test module."""
     go_bin = shutil.which("go")
     if go_bin is None:
         pytest.skip("go toolchain not found on PATH")
@@ -243,8 +243,8 @@ def _build_mock_llm_client(
 
 
 @pytest.mark.asyncio
-async def test_real_go_transportd_e2e_h2_sse_window_mcp_artifacts_files_and_traversal(
-    transportd_binary: Path,
+async def test_real_go_daemon_e2e_h2_sse_window_mcp_artifacts_files_and_traversal(
+    daemon_binary: Path,
     outside_home_root: Path,
 ) -> None:
     local_root = outside_home_root / "machines"
@@ -258,8 +258,8 @@ async def test_real_go_transportd_e2e_h2_sse_window_mcp_artifacts_files_and_trav
         control_port=0,
         local_root=str(local_root),
         oar_sessions_root=str(oar_root),
-        transportd_binary=str(transportd_binary),
-        transportd_args=("daemon",),
+        daemon_binary=str(daemon_binary),
+        daemon_args=("daemon",),
         oar_landlock=False,
         readiness_timeout_seconds=15.0,
     )
@@ -278,12 +278,12 @@ async def test_real_go_transportd_e2e_h2_sse_window_mcp_artifacts_files_and_trav
     artifact_store = LocalFsArtifactStore(data_dir=artifacts_dir)
 
     try:
-        # 1. Lazily bootstrap real Go voltagent-transportd and verify /healthz.
+        # 1. Lazily bootstrap real Go kapy daemon and verify /healthz.
         endpoint = await backend.get_control_endpoint(handle)
         assert endpoint.dial_mode == "local_uds"
         assert endpoint.proxy_uds is not None
 
-        async with TransportdControlClient(endpoint) as td:
+        async with MachineDaemonClient(endpoint) as td:
             assert await td.healthz() is True
 
             # 2. Verify real Go /v1/files/* round-trip (write/list/read/upload/download/escape).
@@ -310,12 +310,12 @@ async def test_real_go_transportd_e2e_h2_sse_window_mcp_artifacts_files_and_trav
             dl_bytes = b"".join([chunk async for chunk in td.download_file("hello/world.txt")])
             assert dl_bytes == b"hello-voltagent"
 
-            with pytest.raises(TransportdError) as escape_err:
+            with pytest.raises(MachineDaemonError) as escape_err:
                 await td.read_file("../etc/passwd")
             assert escape_err.value.status_code == 403
             assert escape_err.value.code == "path_escape"
 
-            # 3. Create tunnel and read 0600 token file written by Go transportd.
+            # 3. Create tunnel and read 0600 token file written by Go kapy daemon.
             tunnel = await td.create_tunnel(thread_id="th_e2e", machine_id=handle.machine_id)
             tunnel_token = _read_token_file(tunnel.token_file, check_mode_0600=True)
             assert len(tunnel_token) == 64
@@ -549,8 +549,8 @@ async def test_real_go_transportd_e2e_h2_sse_window_mcp_artifacts_files_and_trav
 
 
 @pytest.mark.asyncio
-async def test_real_go_transportd_midflight_502_reconnect_rendezvous_mux_and_revocation(
-    transportd_binary: Path,
+async def test_real_go_daemon_midflight_502_reconnect_rendezvous_mux_and_revocation(
+    daemon_binary: Path,
     outside_home_root: Path,
 ) -> None:
     profile = MachineBackendProfile(
@@ -560,8 +560,8 @@ async def test_real_go_transportd_midflight_502_reconnect_rendezvous_mux_and_rev
         control_port=0,
         local_root=str(outside_home_root / "machines"),
         oar_sessions_root=str(outside_home_root / "harness-sessions"),
-        transportd_binary=str(transportd_binary),
-        transportd_args=("daemon",),
+        daemon_binary=str(daemon_binary),
+        daemon_args=("daemon",),
         oar_landlock=False,
         readiness_timeout_seconds=15.0,
     )
@@ -634,7 +634,7 @@ async def test_real_go_transportd_midflight_502_reconnect_rendezvous_mux_and_rev
 
     try:
         endpoint = await backend.get_control_endpoint(handle)
-        async with TransportdControlClient(endpoint) as td:
+        async with MachineDaemonClient(endpoint) as td:
             tunnel = await td.create_tunnel(thread_id="th_reconn", machine_id=handle.machine_id)
             tunnel_token = _read_token_file(tunnel.token_file)
             auth_hdr = {"Authorization": f"Bearer {tunnel_token}"}
@@ -717,11 +717,11 @@ async def test_real_go_transportd_midflight_502_reconnect_rendezvous_mux_and_rev
 
 
 @pytest.mark.asyncio
-async def test_real_go_transportd_oar_session_lifecycle_sse_replay_and_cleanup(
-    transportd_binary: Path,
+async def test_real_go_daemon_oar_session_lifecycle_sse_replay_and_cleanup(
+    daemon_binary: Path,
     outside_home_root: Path,
 ) -> None:
-    """Real Go voltagent-transportd OAR E2E with a minimal Python NDJSON runner script."""
+    """Real Go kapy daemon OAR E2E with a minimal Python NDJSON runner script."""
     runner_script = outside_home_root / "stub-oar-runner.py"
     _write_executable_script(
         runner_script,
@@ -764,8 +764,8 @@ for raw_line in sys.stdin:
         control_port=0,
         local_root=str(outside_home_root / "machines"),
         oar_sessions_root=str(oar_root),
-        transportd_binary=str(transportd_binary),
-        transportd_args=("daemon",),
+        daemon_binary=str(daemon_binary),
+        daemon_args=("daemon",),
         oar_runner_cmd=str(runner_script),
         oar_landlock=False,
         readiness_timeout_seconds=15.0,
@@ -782,7 +782,7 @@ for raw_line in sys.stdin:
 
     try:
         endpoint = await backend.get_control_endpoint(handle)
-        async with TransportdControlClient(endpoint) as td:
+        async with MachineDaemonClient(endpoint) as td:
             tunnel = await td.create_tunnel(thread_id="th_oar_e2e", machine_id=handle.machine_id)
             sess = await td.create_oar_session(
                 thread_id="th_oar_e2e",
@@ -866,8 +866,8 @@ for raw_line in sys.stdin:
 
 
 @pytest.mark.asyncio
-async def test_real_go_transportd_refuses_foreign_daemon_port_collision(
-    transportd_binary: Path,
+async def test_real_go_daemon_refuses_foreign_daemon_port_collision(
+    daemon_binary: Path,
     outside_home_root: Path,
 ) -> None:
     """Real Go foreign daemon on an explicit control_port MUST be rejected, never attached."""
@@ -880,7 +880,7 @@ async def test_real_go_transportd_refuses_foreign_daemon_port_collision(
     _mkdir_p(foreign_oar)
 
     foreign_proc = await asyncio.create_subprocess_exec(
-        str(transportd_binary),
+        str(daemon_binary),
         "daemon",
         "--control-listen",
         f"127.0.0.1:{port}",
@@ -924,8 +924,8 @@ async def test_real_go_transportd_refuses_foreign_daemon_port_collision(
                 control_token="our-own-different-token",
                 local_root=str(outside_home_root / "machines"),
                 oar_sessions_root=str(outside_home_root / "our-oar"),
-                transportd_binary=str(transportd_binary),
-                transportd_args=("daemon",),
+                daemon_binary=str(daemon_binary),
+                daemon_args=("daemon",),
                 oar_landlock=False,
                 readiness_timeout_seconds=5.0,
             ),

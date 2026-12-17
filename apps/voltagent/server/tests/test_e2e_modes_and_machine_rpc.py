@@ -3,7 +3,7 @@
 Covers Required Test Coverage #7 and #8:
 - Unit coverage of ``_map_domain_error``, ``MachineRpcWorker`` error/limit paths
   (``400``/``413``/``404``/``410``/``503``), ``LocalMachineCommandDispatcher``
-  ``TransportdControlClient`` delegation + keep-awake lease key tracking across
+  ``MachineDaemonClient`` delegation + keep-awake lease key tracking across
   ``machine_id`` mismatch, and standalone ``create_worker_runtime`` infra cleanup.
 - Split-mode Gateway (``VOLTAGENT_MODE=gateway`` + ``RedisMachineCommandDispatcher``) <->
   Redis RPC <-> Worker (``MachineRpcWorker`` + ``LocalMachineCommandDispatcher``) E2E:
@@ -48,19 +48,19 @@ from voltagent.machine.backend import (
     MachineBackendProfile,
     MachineConfigError,
     MachineCreateSpec,
+    MachineDaemonError,
     MachineHandle,
     MachineInspectResult,
     MachineLostError,
     MachineUnavailableError,
     SnapshotError,
-    TransportdError,
     TransportDialMode,
 )
+from voltagent.machine.daemon_client import FileEntry, FileWriteResult
 from voltagent.machine.keepalive import KeepAwakeManager
 from voltagent.machine.opensol_backend import OpenSolMachineBackend
 from voltagent.machine.registry import MachineBackendRegistry
 from voltagent.machine.snapshots import PortableSnapshotBackend
-from voltagent.machine.transportd_client import FileEntry, FileWriteResult
 from voltagent.spi.plumbing import VoltAgentMetrics
 from voltagent.spi.protocols import (
     AdmissionRequest,
@@ -206,7 +206,7 @@ def test_map_domain_error_all_http_statuses() -> None:
     assert _map_domain_error(MachineConfigError("bad cfg")).status_code == 400
     assert _map_domain_error(SnapshotError("missing", code="snapshot_not_found")).status_code == 404
     assert _map_domain_error(SnapshotError("corrupt", code="snapshot_io")).status_code == 500
-    assert _map_domain_error(TransportdError("bad gw", status_code=502)).status_code == 502
+    assert _map_domain_error(MachineDaemonError("bad gw", status_code=502)).status_code == 502
     assert _map_domain_error(FileNotFoundError("no file")).status_code == 404
     assert _map_domain_error(PermissionError("denied")).status_code == 403
     assert _map_domain_error(ValueError("bad val")).status_code == 400
@@ -377,7 +377,7 @@ async def test_machine_rpc_worker_error_and_limit_paths(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_local_machine_dispatcher_transportd_delegation_and_keep_awake_lease_cleanup() -> (
+async def test_local_machine_dispatcher_daemon_delegation_and_keep_awake_lease_cleanup() -> (
     None
 ):
     td_calls: list[tuple[str, Any]] = []
@@ -494,7 +494,7 @@ async def test_local_machine_dispatcher_transportd_delegation_and_keep_awake_lea
         ref = created["machine_ref"]
         assert ka.get_state(internal_mid) is not None
 
-        with patch("voltagent.worker.machine_rpc.TransportdControlClient", _FakeTdClient):
+        with patch("voltagent.worker.machine_rpc.MachineDaemonClient", _FakeTdClient):
             ls = await dispatcher.list_files(
                 machine_id="db_different_id", machine_ref=ref, backend_type="remote_td", path="."
             )

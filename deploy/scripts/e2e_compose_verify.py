@@ -10,11 +10,11 @@
 
 Verifies a running production Compose stack strictly through the public Nginx edge
 (`http://<host>:<port>`) plus Docker topology, isolation, artifact-volume sharing,
-and Go `kapy daemon` (embedding `packages/voltagent-transportd`) / zero-port Worker
+and Go `kapy daemon` (embedding `packages/voltagent-machine`) / zero-port Worker
 invariants via `docker inspect` / `docker exec`:
 1. Topology & isolation invariants (7 healthy services, 2 exited-0 migration jobs,
    non-root runtimes, zero dev/build toolchains, zero-port `voltagent-worker`,
-   real `opensol` + `kapy_integration` + Go `kapy` binary with no `voltagent-transportd`,
+   real `opensol` + `kapy_integration` + Go `kapy` binary with no `voltagent-machine` binary,
    isolated `kapy-backend`, zero host ports on backend/data services).
 2. Frontend Vue SPA delivery (root + nested SPA route fallback), single immutable
    `Cache-Control` & security headers, and `/api/healthz` + `/api/readyz?check_voltagent=true`.
@@ -410,7 +410,7 @@ def verify_topology_and_isolation(
     )
     tracker.ok("topology.port_isolation", "only kapy-frontend publishes 8080/tcp")
 
-    # 4. voltagent-worker: zero exposed/listening TCP sockets, opensol + kapy + transportd.
+    # 4. voltagent-worker: zero exposed/listening TCP sockets, opensol + kapy + kapy daemon.
     worker_cid = containers["voltagent-worker"]
     worker_exposed = inspected[worker_cid].get("Config", {}).get("ExposedPorts") or {}
     check(not worker_exposed, f"voltagent-worker must have zero ExposedPorts, got {worker_exposed}")
@@ -485,16 +485,17 @@ def verify_topology_and_isolation(
             "-c",
             (
                 "import shutil\n"
-                "if shutil.which('voltagent-transportd') is not None:\n"
-                "    raise SystemExit('Forbidden binary voltagent-transportd found in worker')\n"
-                "print('NO_VOLTAGENT_TRANSPORTD')\n"
+                "for forbidden in ('voltagent-machine', 'voltagent-daemon'):\n"
+                "    if shutil.which(forbidden) is not None:\n"
+                "        raise SystemExit(f'Forbidden binary {forbidden} found in worker')\n"
+                "print('NO_VOLTAGENT_MACHINE_BIN')\n"
             ),
         ],
     ).stdout.strip()
-    check(absent_out == "NO_VOLTAGENT_TRANSPORTD", f"Unexpected binary check: {absent_out!r}")
+    check(absent_out == "NO_VOLTAGENT_MACHINE_BIN", f"Unexpected binary check: {absent_out!r}")
     tracker.ok(
         "topology.worker_zero_port_and_binaries",
-        "0 LISTEN sockets, opensol + kapy_integration + kapy daemon (no voltagent-transportd) OK",
+        "0 LISTEN sockets, opensol + kapy_integration + kapy daemon (no voltagent-machine bin) OK",
     )
 
     # 5. kapy-backend isolation: verify both find_spec is None AND direct ModuleNotFoundError.name.
@@ -681,7 +682,7 @@ async def verify_edge_and_probes(client: httpx.AsyncClient, tracker: CheckTracke
     tracker.ok("edge.health_and_readyz", "database=ok, voltagent=ok")
 
 
-def _verify_worker_transportd_running(
+def _verify_worker_daemon_running(
     worker_cid: str, *, namespace: str, machine_id: str
 ) -> None:
     """Prove Go `kapy daemon` is running for ``machine_id`` with live UDS & clean log."""
@@ -690,7 +691,7 @@ def _verify_worker_transportd_running(
         "ns, mid = sys.argv[1], sys.argv[2]\n"
         "runtime_dir = pathlib.Path('/var/lib/voltagent/machines') / ns / mid / 'runtime'\n"
         "sock_path = runtime_dir / 'proxy.sock'\n"
-        "log_path = runtime_dir / 'transportd.stderr.log'\n"
+        "log_path = runtime_dir / 'daemon.stderr.log'\n"
         "if not sock_path.exists() or not stat.S_ISSOCK(sock_path.stat().st_mode):\n"
         "    raise SystemExit(f'Missing or non-socket proxy.sock at {sock_path}')\n"
         "if not log_path.is_file():\n"
@@ -722,14 +723,14 @@ def _verify_worker_transportd_running(
         "        matched_pids.append(proc.name)\n"
         "if not matched_pids:\n"
         "    raise SystemExit(f'No live kapy daemon process found for {sock_str}')\n"
-        "print(f'TRANSPORTD_OK:{matched_pids[0]}')\n"
+        "print(f'DAEMON_OK:{matched_pids[0]}')\n"
     )
     out = docker_exec(worker_cid, ["python", "-c", probe, namespace, machine_id]).stdout.strip()
-    check(out.startswith("TRANSPORTD_OK:"), f"Unexpected daemon check output: {out!r}")
+    check(out.startswith("DAEMON_OK:"), f"Unexpected daemon check output: {out!r}")
 
 
-def _verify_worker_transportd_stopped(worker_cid: str, *, machine_id: str) -> None:
-    """Assert no live ``kapy daemon`` (or legacy transportd) process remains for ``machine_id``."""
+def _verify_worker_daemon_stopped(worker_cid: str, *, machine_id: str) -> None:
+    """Assert no live ``kapy daemon`` process remains for ``machine_id``."""
     probe = (
         "import os, pathlib, sys\n"
         "mid = sys.argv[1]\n"
@@ -745,16 +746,16 @@ def _verify_worker_transportd_stopped(worker_cid: str, *, machine_id: str) -> No
         "        continue\n"
         "    if (\n"
         "        parts\n"
-        "        and pathlib.Path(parts[0]).name in ('kapy', 'voltagent-transportd')\n"
+        "        and pathlib.Path(parts[0]).name in ('kapy', 'voltagent-machine')\n"
         "        and any(mid in arg for arg in parts)\n"
         "    ):\n"
         "        leaked.append((proc.name, parts))\n"
         "if leaked:\n"
         "    raise SystemExit(f'Lingering kapy daemon process(es) for {mid}: {leaked}')\n"
-        "print('TRANSPORTD_STOPPED')\n"
+        "print('DAEMON_STOPPED')\n"
     )
     out = docker_exec(worker_cid, ["python", "-c", probe, machine_id]).stdout.strip()
-    check(out == "TRANSPORTD_STOPPED", f"Unexpected daemon stop check output: {out!r}")
+    check(out == "DAEMON_STOPPED", f"Unexpected daemon stop check output: {out!r}")
 
 
 def _verify_cross_container_artifact_blob(
@@ -810,7 +811,7 @@ async def verify_machine_rpc_and_snapshots(
     run_id: str,
     tracker: CheckTracker,
 ) -> str:
-    """Exercise split gateway -> Redis RPC -> worker Machine ops, transportd, and snapshots."""
+    """Exercise split gateway -> Redis RPC -> worker Machine ops, kapy daemon, and snapshots."""
     requested_machine_id = f"m_e2e_{run_id}"
     r_mc = await client.post(
         f"/api/resource-groups/{rg_id}/machines",
@@ -856,8 +857,8 @@ async def verify_machine_rpc_and_snapshots(
     )
     check(r_wr.status_code == 200, f"files/write failed: {r_wr.status_code} {r_wr.text}")
 
-    # Prove Go voltagent-transportd actually launched and served files/write (not silent fallback).
-    _verify_worker_transportd_running(
+    # Prove Go `kapy daemon` actually launched and served files/write (not silent fallback).
+    _verify_worker_daemon_running(
         containers["voltagent-worker"], namespace=namespace, machine_id=machine_id
     )
 
@@ -917,8 +918,8 @@ async def verify_machine_rpc_and_snapshots(
         r_del_snap.json().get("deleted") is True, f"snapshot delete not true: {r_del_snap.json()}"
     )
     tracker.ok(
-        "machine.split_rpc_opensol_transportd_snapshots",
-        f"machine={machine_id}, transportd=live, gateway_blob=zstd_200, snap_deleted={snap_id}",
+        "machine.split_rpc_opensol_daemon_snapshots",
+        f"machine={machine_id}, kapy_daemon=live, gateway_blob=zstd_200, snap_deleted={snap_id}",
     )
     return machine_id
 
@@ -1139,7 +1140,7 @@ async def verify_stage2_retire_and_stage3_tombstone(
     timeout_seconds: float,
     tracker: CheckTracker,
 ) -> None:
-    """Verify Stage 2 RG retire + Worker GC + transportd teardown, and Stage 3 tombstone."""
+    """Verify Stage 2 RG retire + Worker GC + kapy daemon teardown, and Stage 3 tombstone."""
     r_retire = await client.post(
         f"/api/resource-groups/{rg_id}/retire", json={"reason": "e2e-stage2-retire"}
     )
@@ -1175,10 +1176,10 @@ async def verify_stage2_retire_and_stage3_tombstone(
         interval_seconds=1.0,
         description=f"Worker Leader GC to transition machine {machine_id} to destroyed",
     )
-    _verify_worker_transportd_stopped(worker_cid, machine_id=machine_id)
+    _verify_worker_daemon_stopped(worker_cid, machine_id=machine_id)
     tracker.ok(
         "lifecycle.stage2_retire_and_worker_gc",
-        f"deliver=409(channel_retired), machine={machine_id} -> destroyed, transportd=stopped",
+        f"deliver=409(channel_retired), machine={machine_id} -> destroyed, kapy_daemon=stopped",
     )
 
     r_tomb = await client.post(
@@ -1237,7 +1238,7 @@ async def run_live_e2e(
     )
     raw_secret = f"sk-e2e-raw-secret-{run_id}-987654321"
 
-    # Phase 1: Topology & isolation invariants (before any Machine spawns transportd).
+    # Phase 1: Topology & isolation invariants (before any Machine spawns kapy daemon).
     containers = verify_topology_and_isolation(project, timeout_seconds, tracker)
 
     async with httpx.AsyncClient(
@@ -1397,7 +1398,7 @@ async def run_live_e2e(
                 f"rg={rg_id}, ch={channel_id}, threads=({thread_a_id},{thread_b_id})",
             )
 
-            # Phase 4c-4g: WS live subscribe -> Machine RPC + transportd + gateway blob -> Turn.
+            # Phase 4c-4g: WS live subscribe -> Machine RPC + kapy daemon + gateway blob -> Turn.
             async with ws_channel_stream(
                 ws_url,
                 channel_id=channel_id,
@@ -1436,7 +1437,7 @@ async def run_live_e2e(
                     tracker=tracker,
                 )
 
-            # Phase 4h-4i: Stage 2 retire (+ Worker GC + transportd stopped) & Stage 3 tombstone.
+            # Phase 4h-4i: Stage 2 retire (+ Worker GC + kapy daemon stopped) & Stage 3 tombstone.
             await verify_stage2_retire_and_stage3_tombstone(
                 client,
                 worker_cid=containers["voltagent-worker"],

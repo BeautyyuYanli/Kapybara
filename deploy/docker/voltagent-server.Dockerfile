@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Production multi-stage image for voltagent-migrate, voltagent-gateway, and voltagent-worker.
-# Compiles static Go `kapy` executable (apps/kapy/daemon embedding packages/voltagent-transportd)
+# Compiles static Go `kapy` executable (apps/kapy/daemon embedding packages/voltagent-machine)
 # and real Rust-backed opensol wheel (cp312-abi3), installs voltagent-server + kapy-integration +
 # opensol into /opt/venv with zero dev/build toolchains in the final runtime layer, and runs as
 # non-root UID 10001.
@@ -11,12 +11,12 @@
 FROM golang:1.25-alpine AS kapy-daemon-builder
 
 WORKDIR /src
-COPY packages/voltagent-transportd/go.mod packages/voltagent-transportd/go.sum /src/packages/voltagent-transportd/
+COPY packages/voltagent-machine/go.mod packages/voltagent-machine/go.sum /src/packages/voltagent-machine/
 COPY apps/kapy/daemon/go.mod apps/kapy/daemon/go.sum /src/apps/kapy/daemon/
 WORKDIR /src/apps/kapy/daemon
 RUN go mod download
 
-COPY packages/voltagent-transportd/ /src/packages/voltagent-transportd/
+COPY packages/voltagent-machine/ /src/packages/voltagent-machine/
 COPY apps/kapy/daemon/ /src/apps/kapy/daemon/
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath \

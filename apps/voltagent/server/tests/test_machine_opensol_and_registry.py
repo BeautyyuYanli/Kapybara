@@ -541,7 +541,7 @@ def test_sleep_behavior_projection_and_default_registry() -> None:
     assert project_sleep_behavior({"preserves_memory": True}) == "hibernate_on_idle"
     assert project_sleep_behavior({"preserves_memory": False}) == "ephemeral"
 
-    reg = create_default_registry(prefer_opensol=False, transportd_binary="/opt/bin/td")
+    reg = create_default_registry(prefer_opensol=False, daemon_binary="/opt/bin/td")
     assert reg.registered_types() == (
         "local",
         "docker",
@@ -687,7 +687,7 @@ async def test_local_backend_exec_via_opensol_and_out_of_root_harness_cleanup(
     oar_root = handle.local_layout["oar_sessions_root"]
     assert handle.local_layout["oar_sessions_owned"] == "true"
     assert not _is_relative_to(oar_root, fake_home)
-    # Simulate transportd creating session files inside the owned out-of-root dir.
+    # Simulate machine daemon creating session files inside the owned out-of-root dir.
     _touch_file(oar_root, "session.state")
     assert _path_exists(oar_root)
 
@@ -1337,7 +1337,7 @@ elif cmd == "rm":
 
 
 # ---------------------------------------------------------------------------
-# Local transportd Bootstrap Validation Tests (Reuse, Early-Exit, Collision)
+# Local Machine Daemon Bootstrap Validation Tests (Reuse, Early-Exit, Collision)
 # ---------------------------------------------------------------------------
 
 
@@ -1396,7 +1396,7 @@ sys.exit(2)
             control_port=0,
             local_root=str(tmp_path / "m-fail"),
             oar_sessions_root=str(tmp_path / "oar-fail"),
-            transportd_binary=str(failing_td),
+            daemon_binary=str(failing_td),
             readiness_timeout_seconds=3.0,
         ),
         prefer_opensol=False,
@@ -1425,7 +1425,7 @@ sys.exit(2)
                 control_port=busy_port,
                 local_root=str(tmp_path / "m-busy"),
                 oar_sessions_root=str(tmp_path / "oar-busy"),
-                transportd_binary=str(failing_td),
+                daemon_binary=str(failing_td),
             ),
             prefer_opensol=False,
         )
@@ -1481,7 +1481,7 @@ http.server.HTTPServer((host, int(port_s)), Handler).serve_forever()
             control_port=0,
             local_root=str(tmp_path / "m-wrong"),
             oar_sessions_root=str(tmp_path / "oar-wrong"),
-            transportd_binary=str(wrong_tok_td),
+            daemon_binary=str(wrong_tok_td),
             readiness_timeout_seconds=5.0,
         ),
         prefer_opensol=False,
@@ -1498,7 +1498,7 @@ http.server.HTTPServer((host, int(port_s)), Handler).serve_forever()
         await wrong_backend.destroy(h_wrong)
         await wrong_backend.aclose()
 
-    # 4. Healthy stub daemon via create_default_registry(transportd_binary=..., transportd_args=...)
+    # 4. Healthy stub daemon via create_default_registry(daemon_binary=..., daemon_args=...)
     #    verifies leading subcommand forwarding, ephemeral port allocation, and daemon reuse.
     spawn_log = tmp_path / "spawn_count.txt"
     good_td = tmp_path / "good-td"
@@ -1538,8 +1538,8 @@ http.server.HTTPServer((host, int(port_s)), Handler).serve_forever()
         prefer_opensol=False,
         local_root=str(tmp_path / "m-good"),
         oar_sessions_root=str(tmp_path / "oar-good"),
-        transportd_binary=str(good_td),
-        transportd_args=("daemon",),
+        daemon_binary=str(good_td),
+        daemon_args=("daemon",),
     )
     good_backend = reg.get("local")
     h_good = await good_backend.create(

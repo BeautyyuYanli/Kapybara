@@ -4,7 +4,7 @@ Implements Design 01 §1 (LD-5) and Proposal §4.1:
 - ``LocalMachineCommandDispatcher`` implements
   ``voltagent.gateway.machine_dispatch.MachineCommandDispatcher`` directly over
   ``MachineBackendRegistry``, ``KeepAwakeManager``, ``PortableSnapshotBackend``,
-  ``TransportdControlClient``, and ``ArtifactStore``, mapping domain errors onto
+  ``MachineDaemonClient``, and ``ArtifactStore``, mapping domain errors onto
   structured ``GatewayHTTPError`` statuses.
 - ``MachineRpcWorker`` runs inside ``MODE=worker`` with zero inbound TCP ports,
   acquiring a bounded concurrency permit BEFORE consuming ``MACHINE_RPC_REQUEST_QUEUE``
@@ -43,16 +43,16 @@ from voltagent.machine.backend import (
     MachineBackend,
     MachineConfigError,
     MachineCreateSpec,
+    MachineDaemonError,
     MachineHandle,
     MachineLostError,
     MachineUnavailableError,
     SnapshotError,
-    TransportdError,
 )
+from voltagent.machine.daemon_client import MachineDaemonClient
 from voltagent.machine.keepalive import KeepAwakeManager, KeepAwakeState
 from voltagent.machine.registry import MachineBackendRegistry
 from voltagent.machine.snapshots import PortableSnapshotBackend
-from voltagent.machine.transportd_client import TransportdControlClient
 from voltagent.spi.protocols import ArtifactStore
 from voltagent.spi.standalone import LocalFsArtifactStore
 from voltagent.storage.db import Database
@@ -78,7 +78,7 @@ def _map_domain_error(exc: Exception) -> GatewayHTTPError:
     - ``MachineUnavailableError`` -> ``503 machine_unavailable``
     - ``MachineConfigError`` -> ``400 machine_config_error``
     - ``SnapshotError`` -> ``404`` when ``code == "snapshot_not_found"``, else ``500``
-    - ``TransportdError`` -> preserves ``exc.status_code`` / ``exc.code``
+    - ``MachineDaemonError`` -> preserves ``exc.status_code`` / ``exc.code``
     - ``FileNotFoundError`` -> ``404 not_found``
     - ``PermissionError`` -> ``403 forbidden``
     - ``ValueError`` -> ``400 invalid_request``
@@ -95,7 +95,7 @@ def _map_domain_error(exc: Exception) -> GatewayHTTPError:
     if isinstance(exc, SnapshotError):
         status = 404 if exc.code == "snapshot_not_found" else 500
         return GatewayHTTPError(status, exc.code, exc.message, details=exc.details)
-    if isinstance(exc, TransportdError):
+    if isinstance(exc, MachineDaemonError):
         return GatewayHTTPError(exc.status_code, exc.code, exc.message, details=exc.details)
     if isinstance(exc, FileNotFoundError):
         return GatewayHTTPError(404, "not_found", str(exc))
@@ -329,13 +329,13 @@ class LocalMachineCommandDispatcher:
 
     Executes all 11 ``MachineRpcMethod`` commands directly against registered
     ``MachineBackend`` instances, ``KeepAwakeManager``, ``PortableSnapshotBackend``,
-    ``TransportdControlClient``, and ``ArtifactStore``.
+    ``MachineDaemonClient``, and ``ArtifactStore``.
 
     Contracts, constraints & fallback rules:
     - **File operations** (``list_files``, ``read_file``, ``write_file``,
-      ``upload_file``, ``download_file``): use ``TransportdControlClient`` when
+      ``upload_file``, ``download_file``): use ``MachineDaemonClient`` when
       ``backend.get_control_endpoint(handle)`` succeeds; for ``backend_type == "local"``
-      machines without a running ``transportd`` binary (``MachineConfigError`` or
+      machines without a running daemon binary (``MachineConfigError`` or
       ``MachineUnavailableError``), transparently fall back to path-contained local
       workspace I/O rejecting absolute paths, ``..``, and symlinks.
     - **Binary size cap**: ``upload_file`` and ``download_file`` enforce
@@ -436,7 +436,7 @@ class LocalMachineCommandDispatcher:
         if not handle.local_layout or "workspace_dir" not in handle.local_layout:
             raise MachineConfigError(
                 f"Machine '{handle.machine_id}' ({handle.backend_type}) has neither a "
-                "transportd ControlEndpoint nor a local workspace_dir"
+                "Machine daemon ControlEndpoint nor a local workspace_dir"
             )
         return handle.local_layout["workspace_dir"]
 
@@ -446,7 +446,7 @@ class LocalMachineCommandDispatcher:
         machine_id: str,
         machine_ref: str,
         backend_type: str,
-        remote_op: Callable[[TransportdControlClient], Awaitable[dict[str, Any]]],
+        remote_op: Callable[[MachineDaemonClient], Awaitable[dict[str, Any]]],
         local_op: Callable[[str], dict[str, Any]],
     ) -> dict[str, Any]:
         async def _impl() -> dict[str, Any]:
@@ -457,7 +457,7 @@ class LocalMachineCommandDispatcher:
             )
             endpoint = await self._try_control_endpoint(backend, handle)
             if endpoint is not None:
-                async with TransportdControlClient(endpoint) as td:
+                async with MachineDaemonClient(endpoint) as td:
                     return await remote_op(td)
             workspace_dir = self._require_local_workspace(handle)
             return await anyio.to_thread.run_sync(local_op, workspace_dir)
@@ -626,7 +626,7 @@ class LocalMachineCommandDispatcher:
         backend_type: str,
         path: str = ".",
     ) -> dict[str, Any]:
-        async def _remote(td: TransportdControlClient) -> dict[str, Any]:
+        async def _remote(td: MachineDaemonClient) -> dict[str, Any]:
             entries = await td.list_files(path)
             return {
                 "path": path,
@@ -661,7 +661,7 @@ class LocalMachineCommandDispatcher:
         offset: int | None = None,
         limit: int | None = None,
     ) -> dict[str, Any]:
-        async def _remote(td: TransportdControlClient) -> dict[str, Any]:
+        async def _remote(td: MachineDaemonClient) -> dict[str, Any]:
             data = await td.read_file(path, offset=offset or 0, limit=limit)
             return {
                 "path": path,
@@ -692,7 +692,7 @@ class LocalMachineCommandDispatcher:
     ) -> dict[str, Any]:
         raw_bytes = content.encode("utf-8")
 
-        async def _remote(td: TransportdControlClient) -> dict[str, Any]:
+        async def _remote(td: MachineDaemonClient) -> dict[str, Any]:
             res = await td.write_file(path, raw_bytes, mkdir=create_dirs)
             return {"path": res.path, "bytes_written": res.bytes_written}
 
@@ -726,7 +726,7 @@ class LocalMachineCommandDispatcher:
                 details={"size": len(content), "max_binary_bytes": self._max_binary_bytes},
             )
 
-        async def _remote(td: TransportdControlClient) -> dict[str, Any]:
+        async def _remote(td: MachineDaemonClient) -> dict[str, Any]:
             res = await td.upload_file(path, content, mkdir=True, multipart=True)
             return {"path": res.path, "bytes_written": res.bytes_written}
 
@@ -748,7 +748,7 @@ class LocalMachineCommandDispatcher:
         backend_type: str,
         path: str,
     ) -> dict[str, Any]:
-        async def _remote(td: TransportdControlClient) -> dict[str, Any]:
+        async def _remote(td: MachineDaemonClient) -> dict[str, Any]:
             chunks: list[bytes] = []
             total = 0
             async for chunk in td.download_file(path):

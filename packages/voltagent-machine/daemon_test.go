@@ -1,4 +1,4 @@
-package transportd
+package machine
 
 import (
 	"bufio"
@@ -21,9 +21,9 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/sys/unix"
 
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/files"
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/oar"
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/tunnel"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/files"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/oar"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/tunnel"
 )
 
 // TestDaemonHelperRunner acts as a real OAR runner subprocess for daemon-level
@@ -47,12 +47,12 @@ func TestParseConfigPrecedenceHelpAndFailFastValidation(t *testing.T) {
 	validSessions := filepath.Join(t.TempDir(), "sessions")
 
 	env := map[string]string{
-		"VOLTAGENT_TRANSPORTD_CONTROL_LISTEN":    "127.0.0.1:9000",
-		"VOLTAGENT_TRANSPORTD_CONTROL_TOKEN":     "env-token",
-		"VOLTAGENT_TRANSPORTD_PROXY_LISTEN":      "127.0.0.1:9001",
-		"VOLTAGENT_TRANSPORTD_FILES_MODE":        "ro",
-		"VOLTAGENT_TRANSPORTD_OAR_SESSIONS_ROOT": validSessions,
-		"VOLTAGENT_TRANSPORTD_OAR_LANDLOCK":      "false",
+		"VOLTAGENT_MACHINE_CONTROL_LISTEN":    "127.0.0.1:9000",
+		"VOLTAGENT_MACHINE_CONTROL_TOKEN":     "env-token",
+		"VOLTAGENT_MACHINE_PROXY_LISTEN":      "127.0.0.1:9001",
+		"VOLTAGENT_MACHINE_FILES_MODE":        "ro",
+		"VOLTAGENT_MACHINE_OAR_SESSIONS_ROOT": validSessions,
+		"VOLTAGENT_MACHINE_OAR_LANDLOCK":      "false",
 	}
 	lookup := func(k string) (string, bool) {
 		v, ok := env[k]
@@ -75,9 +75,9 @@ func TestParseConfigPrecedenceHelpAndFailFastValidation(t *testing.T) {
 	// Custom EnvPrefixes take priority over fallback prefixes and collect forbidden token env vars.
 	hostEnv := map[string]string{
 		"KAPY_DAEMON_CONTROL_TOKEN":              "kapy-token",
-		"VOLTAGENT_TRANSPORTD_CONTROL_TOKEN":     "volt-token",
-		"VOLTAGENT_TRANSPORTD_CONTROL_LISTEN":    "127.0.0.1:9100",
-		"VOLTAGENT_TRANSPORTD_OAR_SESSIONS_ROOT": validSessions,
+		"VOLTAGENT_MACHINE_CONTROL_TOKEN":     "volt-token",
+		"VOLTAGENT_MACHINE_CONTROL_LISTEN":    "127.0.0.1:9100",
+		"VOLTAGENT_MACHINE_OAR_SESSIONS_ROOT": validSessions,
 	}
 	hostCfg, err := ParseConfig(nil, func(k string) (string, bool) {
 		v, ok := hostEnv[k]
@@ -85,7 +85,7 @@ func TestParseConfigPrecedenceHelpAndFailFastValidation(t *testing.T) {
 	}, ParseOptions{
 		ProgramName:            "kapy daemon",
 		AppName:                "kapy daemon",
-		EnvPrefixes:            []string{"KAPY_DAEMON", "VOLTAGENT_TRANSPORTD"},
+		EnvPrefixes:            []string{"KAPY_DAEMON", "VOLTAGENT_MACHINE"},
 		DefaultRuntimeDir:      "/run/kapy",
 		DefaultOARSessionsRoot: validSessions,
 	})

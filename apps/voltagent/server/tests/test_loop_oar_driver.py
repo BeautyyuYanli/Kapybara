@@ -1,4 +1,4 @@
-"""Integration and real Go ``voltagent-transportd`` E2E tests for ``OarTurnDriver``.
+"""Integration and real Go ``kapy daemon`` E2E tests for ``OarTurnDriver``.
 
 Covers Required Test Coverage #5 and Rework P1 #2/#3/#7:
 - True concurrent per-Thread tunnel isolation on a single shared ``OarTurnDriver``
@@ -19,7 +19,7 @@ Covers Required Test Coverage #5 and Rework P1 #2/#3/#7:
   ``host_machine_id=None``) + replacement ``rw`` host ``harness_session_rebuilt`` +
   ``rebuilt_context_text``, idle ``rebuild_context`` seeding next OAR turn, and
   harness switch ``oar -> pydantic_ai``.
-- Real compiled Go ``voltagent-transportd`` ``/v1/oar/sessions/*`` + Reverse-H2 tunnel
+- Real compiled Go ``kapy daemon`` ``/v1/oar/sessions/*`` + Reverse-H2 tunnel
   E2E verifying ``/mcp/runtime`` ``tools/call`` persists two-phase ``ToolEffect`` in PG.
 """
 
@@ -57,14 +57,14 @@ from voltagent.machine.backend import (
     MachineLostError,
     TransportDialMode,
 )
-from voltagent.machine.opensol_backend import OpenSolMachineBackend
-from voltagent.machine.registry import MachineBackendRegistry
-from voltagent.machine.transportd_client import (
+from voltagent.machine.daemon_client import (
+    MachineDaemonClient,
     OarEvent,
     OarSessionDescriptor,
-    TransportdControlClient,
     TunnelDescriptor,
 )
+from voltagent.machine.opensol_backend import OpenSolMachineBackend
+from voltagent.machine.registry import MachineBackendRegistry
 from voltagent.spi.plumbing import AdmissionGuard
 from voltagent.spi.protocols import AdmissionDeniedError, AdmissionRequest, AdmissionResult
 from voltagent.spi.standalone import LocalFsArtifactStore
@@ -196,7 +196,7 @@ class FakeTunnelClient:
 
 
 class FakeControlClient:
-    """Fake ``TransportdControlClient`` recording lifecycle and scripted OAR events."""
+    """Fake ``MachineDaemonClient`` recording lifecycle and scripted OAR events."""
 
     def __init__(
         self,
@@ -1838,7 +1838,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
 
 
 # ---------------------------------------------------------------------------
-# 4. Real Go voltagent-transportd + Reverse-H2 + OarTurnDriver E2E Test
+# 4. Real Go kapy daemon + Reverse-H2 + OarTurnDriver E2E Test
 # ---------------------------------------------------------------------------
 
 
@@ -1857,8 +1857,8 @@ def _create_dir_outside_home(prefix: str) -> tempfile.TemporaryDirectory[str]:
 
 
 @pytest.fixture(scope="module")
-def built_transportd_binary() -> Iterator[Path]:
-    """Compile the real Go ``kapy`` binary (embedding transportd) once for OAR E2E tests."""
+def built_daemon_binary() -> Iterator[Path]:
+    """Compile the real Go ``kapy`` binary (embedding voltagent-machine) once for OAR E2E tests."""
     go_bin = shutil.which("go")
     if go_bin is None:
         pytest.skip("Go toolchain not found on PATH")
@@ -1880,12 +1880,12 @@ def built_transportd_binary() -> Iterator[Path]:
 
 
 @pytest.mark.asyncio
-async def test_real_go_transportd_oar_driver_end_to_end_with_reverse_h2_mcp(
+async def test_real_go_daemon_oar_driver_end_to_end_with_reverse_h2_mcp(
     pg_database: Database,
     redis_client: RedisClient,
-    built_transportd_binary: Path,
+    built_daemon_binary: Path,
 ) -> None:
-    """Real Go transportd OAR session calling Python /mcp/runtime over Reverse-H2."""
+    """Real Go kapy daemon OAR session calling Python /mcp/runtime over Reverse-H2."""
     with _create_dir_outside_home("va-oar-e2e-") as raw_root:
         root = Path(raw_root)
         runner_script = root / "e2e-oar-runner.py"
@@ -1956,8 +1956,8 @@ for raw_line in sys.stdin:
             control_port=0,
             local_root=str(root / "machines"),
             oar_sessions_root=str(root / "harness-sessions"),
-            transportd_binary=str(built_transportd_binary),
-            transportd_args=("daemon",),
+            daemon_binary=str(built_daemon_binary),
+            daemon_args=("daemon",),
             oar_runner_cmd=str(runner_script),
             oar_landlock=False,
             readiness_timeout_seconds=15.0,
@@ -2105,7 +2105,7 @@ for raw_line in sys.stdin:
                 )
 
             endpoint = await backend.get_control_endpoint(handle)
-            async with TransportdControlClient(endpoint) as td:
+            async with MachineDaemonClient(endpoint) as td:
                 assert await td.healthz() is True
         finally:
             if oar_driver is not None:

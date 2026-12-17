@@ -12,7 +12,7 @@ import (
 func TestApplyLandlockABIBitmasksRulesAndNoProcSelf(t *testing.T) {
 	spec := landlockSpec{
 		rwDirs:    []string{"/workspace", "/var/lib/voltagent/harness-sessions/thr_1", "/tmp"},
-		roFiles:   []string{"/run/voltagent-transportd/tunnels/abc/token"},
+		roFiles:   []string{"/run/voltagent-machine/tunnels/abc/token"},
 		execFiles: []string{"/usr/local/bin/voltagent-oar-runner"},
 	}
 
@@ -97,15 +97,15 @@ func TestApplyLandlockABIBitmasksRulesAndNoProcSelf(t *testing.T) {
 			if closedFD != 77 {
 				t.Fatalf("expected closeFD(77) called, got %d", closedFD)
 			}
-			// /proc/self must NEVER be pre-opened in transportd's Landlock ruleset.
+			// /proc/self must NEVER be pre-opened in the daemon's Landlock ruleset.
 			if _, leaked := rules["/proc/self"]; leaked {
 				t.Fatal("/proc/self must not be present in Landlock ruleset")
 			}
 			if rules["/workspace"] != tc.wantDirRW {
 				t.Fatalf("workspace access=%#x want %#x", rules["/workspace"], tc.wantDirRW)
 			}
-			if rules["/run/voltagent-transportd/tunnels/abc/token"] != landlockFSFileRO {
-				t.Fatalf("token_file access=%#x want %#x", rules["/run/voltagent-transportd/tunnels/abc/token"], landlockFSFileRO)
+			if rules["/run/voltagent-machine/tunnels/abc/token"] != landlockFSFileRO {
+				t.Fatalf("token_file access=%#x want %#x", rules["/run/voltagent-machine/tunnels/abc/token"], landlockFSFileRO)
 			}
 			if rules["/usr/local/bin/voltagent-oar-runner"] != landlockFSFileExec {
 				t.Fatalf("runner exec access=%#x want %#x", rules["/usr/local/bin/voltagent-oar-runner"], landlockFSFileExec)

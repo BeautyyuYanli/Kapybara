@@ -1,4 +1,4 @@
-"""Unit tests for PortableSnapshotBackend, KeepAwakeManager, and TransportdControlClient."""
+"""Unit tests for PortableSnapshotBackend, KeepAwakeManager, and MachineDaemonClient."""
 
 from __future__ import annotations
 
@@ -24,13 +24,13 @@ from voltagent.machine import (
     KeepAwakeManager,
     MachineBackendCapabilities,
     MachineCreateSpec,
+    MachineDaemonClient,
+    MachineDaemonError,
     MachineHandle,
     MachineInspectResult,
     MachineLostError,
     PortableSnapshotBackend,
     SnapshotError,
-    TransportdControlClient,
-    TransportdError,
 )
 from voltagent.spi.protocols import ArtifactStore, TombstoneScopeType
 from voltagent.spi.standalone import LocalFsArtifactStore
@@ -804,7 +804,7 @@ async def test_keep_awake_heartbeats_transient_recovery_replacement_and_concurre
 
 
 # ---------------------------------------------------------------------------
-# TransportdControlClient Strict Contract Tests
+# MachineDaemonClient Strict Contract Tests
 # ---------------------------------------------------------------------------
 
 
@@ -822,7 +822,7 @@ def _extract_multipart_file_bytes(content_type: str, body: bytes) -> tuple[str |
 
 
 @pytest.mark.asyncio
-async def test_transportd_control_client_strict_payloads_headers_multipart_and_sse_errors() -> None:
+async def test_machine_daemon_client_strict_payloads_headers_multipart_and_sse_errors() -> None:
     seen_requests: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -965,7 +965,7 @@ async def test_transportd_control_client_strict_payloads_headers_multipart_and_s
         extra_headers={"e2b-traffic-access-token": "e2b-tok"},
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_http:
-        async with TransportdControlClient(ep, client=mock_http) as td:
+        async with MachineDaemonClient(ep, client=mock_http) as td:
             assert await td.healthz() is True
             assert seen_requests[0]["method"] == "GET"
             assert seen_requests[0]["path"] == "/healthz"
@@ -989,7 +989,7 @@ async def test_transportd_control_client_strict_payloads_headers_multipart_and_s
             downloaded = b"".join([chunk async for chunk in td.download_file("a.txt")])
             assert downloaded == b"streamed-bytes"
 
-            with pytest.raises(TransportdError) as dl_err:
+            with pytest.raises(MachineDaemonError) as dl_err:
                 _ = [chunk async for chunk in td.download_file("missing")]
             assert dl_err.value.status_code == 404
             assert dl_err.value.code == "not_found"
@@ -1008,8 +1008,8 @@ async def test_transportd_control_client_strict_payloads_headers_multipart_and_s
             assert events[0].data["text"] == "hi"
             assert events[1].event_type == "session_closed"
 
-            # stream_oar_events maps HTTP >=400 to TransportdError.
-            with pytest.raises(TransportdError) as ev_err:
+            # stream_oar_events maps HTTP >=400 to MachineDaemonError.
+            with pytest.raises(MachineDaemonError) as ev_err:
                 _ = [ev async for ev in td.stream_oar_events("missing_sess")]
             assert ev_err.value.status_code == 404
             assert ev_err.value.code == "session_not_found"

@@ -294,8 +294,8 @@ def create_worker_runtime(
         else create_default_registry(
             local_root=resolved.machine_local_root,
             oar_sessions_root=resolved.machine_oar_sessions_root,
-            transportd_binary=resolved.transportd_binary,
-            transportd_args=tuple(shlex.split(resolved.transportd_args)),
+            daemon_binary=resolved.machine_daemon_binary,
+            daemon_args=tuple(shlex.split(resolved.machine_daemon_args)),
         )
     )
     keep_awake_manager = KeepAwakeManager(

@@ -20,8 +20,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/httpx"
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/tunnel"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/httpx"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/tunnel"
 )
 
 const (
@@ -30,7 +30,7 @@ const (
 	defaultSSEKeepalive    = 15 * time.Second
 	maxControlCommandBytes = 4 * 1024 * 1024 // 4 MiB
 	sessionIDBytes         = 16              // 128-bit -> 32 lowercase hex chars
-	controlTokenEnvVar     = "VOLTAGENT_TRANSPORTD_CONTROL_TOKEN"
+	controlTokenEnvVar     = "VOLTAGENT_MACHINE_CONTROL_TOKEN"
 )
 
 var threadIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -55,7 +55,7 @@ type Config struct {
 	// EnableLandlock enables Linux Landlock scoping when the kernel supports it.
 	EnableLandlock bool
 	// ForbiddenEnvVars lists additional environment variable keys (beyond
-	// VOLTAGENT_TRANSPORTD_CONTROL_TOKEN) that callers may never pass and that
+	// VOLTAGENT_MACHINE_CONTROL_TOKEN) that callers may never pass and that
 	// are stripped from OAR child processes (e.g. host daemon control token vars).
 	ForbiddenEnvVars []string
 	// KillGrace bounds the SIGTERM -> SIGKILL escalation delay. Defaults to 3s.

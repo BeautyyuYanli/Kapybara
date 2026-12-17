@@ -74,8 +74,8 @@ def create_default_registry(
     prefer_opensol: bool = True,
     local_root: str | None = None,
     oar_sessions_root: str | None = None,
-    transportd_binary: str = "voltagent-transportd",
-    transportd_args: tuple[str, ...] = (),
+    daemon_binary: str = "voltagent-machine",
+    daemon_args: tuple[str, ...] = (),
 ) -> MachineBackendRegistry:
     """Create a ``MachineBackendRegistry`` populated with all 6 OpenSOL backend kinds.
 
@@ -92,18 +92,18 @@ def create_default_registry(
         oar_sessions_root: Convenience OAR sessions root (must resolve strictly
             outside ``$HOME`` and outside ``/tmp`` in Landlock deployments) used
             alongside ``local_root`` when synthesizing the default ``local`` profile.
-        transportd_binary: Path or executable name of the Machine transport daemon
-            binary (e.g. ``/usr/local/bin/kapy``) passed to the synthesized default
+        daemon_binary: Path or executable name of the Machine daemon binary
+            (e.g. ``/usr/local/bin/kapy``) passed to the synthesized default
             ``local`` profile (ignored if ``profiles["local"]`` is explicitly provided).
-        transportd_args: Optional leading subcommand/arguments (e.g. ``("daemon",)``)
-            passed before daemon flags when launching ``transportd_binary`` on the
+        daemon_args: Optional leading subcommand/arguments (e.g. ``("daemon",)``)
+            passed before daemon flags when launching ``daemon_binary`` on the
             synthesized default ``local`` profile.
     """
     from .opensol_backend import OpenSolMachineBackend
 
     registry = MachineBackendRegistry()
     profile_map = dict(profiles) if profiles is not None else {}
-    resolved_transportd_args = tuple(transportd_args)
+    resolved_daemon_args = tuple(daemon_args)
 
     for kind in ALL_OPENSOL_BACKENDS:
         profile = profile_map.get(kind)
@@ -113,8 +113,8 @@ def create_default_registry(
             and (
                 local_root
                 or oar_sessions_root
-                or transportd_binary != "voltagent-transportd"
-                or bool(resolved_transportd_args)
+                or daemon_binary != "voltagent-machine"
+                or bool(resolved_daemon_args)
             )
         ):
             profile = MachineBackendProfile(
@@ -124,8 +124,8 @@ def create_default_registry(
                 control_port=0,
                 local_root=local_root,
                 oar_sessions_root=oar_sessions_root,
-                transportd_binary=transportd_binary,
-                transportd_args=resolved_transportd_args,
+                daemon_binary=daemon_binary,
+                daemon_args=resolved_daemon_args,
             )
         registry.register(
             OpenSolMachineBackend(

@@ -1,4 +1,4 @@
-// Package transportd is the host-agnostic VoltAgent Machine-side Go library
+// Package machine is the host-agnostic VoltAgent Machine-side Go library
 // embedded into host-branded Machine executables (such as Kapy's `kapy` binary).
 //
 // It provides reusable, composable runtime components with zero forced binary name:
@@ -11,7 +11,7 @@
 //
 // Explicitly excluded: /v1/jobs/*, tmux, SQLite job ledgers, vendor-specific
 // business routes, and unauthenticated fallback routes on either listener.
-package transportd
+package machine
 
 import (
 	"context"
@@ -29,11 +29,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/files"
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/httpx"
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/oar"
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/proxy"
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/tunnel"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/files"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/httpx"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/oar"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/proxy"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/tunnel"
 )
 
 const (
@@ -42,7 +42,7 @@ const (
 	// DefaultProxyListen is the default local Loopback TCP reverse-proxy bind address.
 	DefaultProxyListen = "127.0.0.1:8781"
 	// DefaultRuntimeDir is the default runtime directory for 0600 tunnel token files.
-	DefaultRuntimeDir = "/run/voltagent-transportd"
+	DefaultRuntimeDir = "/run/voltagent-machine"
 	// DefaultFilesRoot is the default root directory bounding /v1/files/*.
 	DefaultFilesRoot = "/workspace"
 	// DefaultFilesMode is the default file access mode ("rw").
@@ -54,20 +54,20 @@ const (
 	// DefaultOARLandlock enables Linux Landlock scoping by default when supported.
 	DefaultOARLandlock = true
 	// DefaultEnvPrefix is the default environment variable prefix used by ParseConfig.
-	DefaultEnvPrefix = "VOLTAGENT_TRANSPORTD"
+	DefaultEnvPrefix = "VOLTAGENT_MACHINE"
 	// DefaultShutdownTimeout bounds ordered graceful shutdown in Run.
 	DefaultShutdownTimeout = 10 * time.Second
 )
 
 // ParseOptions customizes CLI flag names, defaults, and environment variable
-// lookup prefixes when a host executable embeds transportd.
+// lookup prefixes when a host executable embeds packages/voltagent-machine.
 type ParseOptions struct {
-	// ProgramName is passed to flag.NewFlagSet for usage output (defaults to "transportd").
+	// ProgramName is passed to flag.NewFlagSet for usage output (defaults to "voltagent-machine").
 	ProgramName string
 	// AppName identifies the daemon in startup/shutdown log messages (defaults to ProgramName).
 	AppName string
 	// EnvPrefixes lists environment variable prefixes checked in priority order
-	// (e.g. []string{"KAPY_DAEMON", "VOLTAGENT_TRANSPORTD"}). Defaults to []string{DefaultEnvPrefix}.
+	// (e.g. []string{"KAPY_DAEMON", "VOLTAGENT_MACHINE"}). Defaults to []string{DefaultEnvPrefix}.
 	EnvPrefixes []string
 	// DefaultRuntimeDir overrides DefaultRuntimeDir when non-empty.
 	DefaultRuntimeDir string
@@ -81,9 +81,9 @@ type ParseOptions struct {
 	UsageOutput io.Writer
 }
 
-// Config holds the runtime configuration for a transportd Daemon instance.
+// Config holds the runtime configuration for a Machine Daemon instance.
 type Config struct {
-	// AppName is used in structured startup/shutdown log lines (defaults to "transportd").
+	// AppName is used in structured startup/shutdown log lines (defaults to "voltagent-machine").
 	AppName string
 	// ControlListen is the Forward Control Plane HTTP listen address (default 127.0.0.1:8780).
 	ControlListen string
@@ -110,7 +110,7 @@ type Config struct {
 	// OARLandlock enables Linux Landlock scoping for OAR child processes when supported by the kernel.
 	OARLandlock bool
 	// ForbiddenOAREnvVars lists additional environment variable keys (beyond
-	// VOLTAGENT_TRANSPORTD_CONTROL_TOKEN) stripped and rejected from OAR child
+	// VOLTAGENT_MACHINE_CONTROL_TOKEN) stripped and rejected from OAR child
 	// environments (automatically populated with <PREFIX>_CONTROL_TOKEN by ParseConfig).
 	ForbiddenOAREnvVars []string
 	// ExtraControlRoutes optionally registers additional Bearer-authenticated
@@ -126,7 +126,7 @@ func (c Config) effectiveAppName() string {
 	if trimmed := strings.TrimSpace(c.AppName); trimmed != "" {
 		return trimmed
 	}
-	return "transportd"
+	return "voltagent-machine"
 }
 
 // ParseConfig parses CLI flags with environment variable fallbacks (CLI flags
@@ -140,7 +140,7 @@ func ParseConfig(args []string, lookupEnv func(string) (string, bool), opts ...P
 
 	programName := strings.TrimSpace(opt.ProgramName)
 	if programName == "" {
-		programName = "transportd"
+		programName = "voltagent-machine"
 	}
 	appName := strings.TrimSpace(opt.AppName)
 	if appName == "" {
@@ -287,7 +287,7 @@ type Daemon struct {
 }
 
 // NewDaemon validates cfg, opens all required directories and listeners, and
-// wires the complete transportd runtime without yet serving connections.
+// wires the complete Machine daemon runtime without yet serving connections.
 func NewDaemon(cfg Config) (*Daemon, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err

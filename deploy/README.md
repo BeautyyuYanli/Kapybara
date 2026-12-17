@@ -79,7 +79,7 @@ docker compose down -v
 
 ## Image & Isolation Verification
 
-Verify non-root execution, real Rust `opensol` + Go `kapy` binary (packaged from `apps/kapy/daemon` + `packages/voltagent-transportd`, with no `voltagent-transportd` executable), zero-port Worker, and strict `kapy-backend` isolation:
+Verify non-root execution, real Rust `opensol` + Go `kapy` binary (packaged from `apps/kapy/daemon` + `packages/voltagent-machine`, with no VoltAgent-branded Machine daemon binary), zero-port Worker, and strict `kapy-backend` isolation:
 
 ```bash
 # Confirm fail-closed secret enforcement against .env.example (must exit non-zero)

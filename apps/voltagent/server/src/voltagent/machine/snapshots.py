@@ -5,7 +5,7 @@ Security and hygiene invariants (Design 04 §2.4, Design 07 §2.5, Proposal §2.
   (``/var/lib/voltagent/harness-sessions/*``, ``/var/lib/kapy/harness-sessions/*``,
   ``var/lib/voltagent/harness-sessions/*``, ``var/lib/kapy/harness-sessions/*``,
   ``harness-sessions/*``, ``oar-sessions/*``), tunnel token directories (``tunnels/*``,
-  ``runtime/tunnels/*``, ``run/voltagent-transportd/tunnels/*``, ``run/kapy/tunnels/*``),
+  ``runtime/tunnels/*``, ``run/voltagent-machine/tunnels/*``, ``run/kapy/tunnels/*``),
   special files (devices/FIFOs/sockets), and caller-specified exclude prefixes. Never
   follows symlinks while reading the source tree (including directory symlinks).
 - **Restore containment**: decompresses with a hard byte cap and validates EVERY
@@ -65,7 +65,7 @@ _HARNESS_REL_SEQUENCES: tuple[tuple[str, ...], ...] = (
     ("var", "lib", "kapy", "harness-sessions"),
 )
 _TUNNEL_PARENT_DIRS: frozenset[str] = frozenset(
-    {"runtime", "voltagent-transportd", "voltagent", "kapy"}
+    {"runtime", "voltagent-machine", "voltagent", "kapy"}
 )
 
 _VfsKind = Literal["dir", "file", "symlink"]

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Production Machine sandbox container image for Kapy (e.g. OpenSOL `docker` backend).
 # Compiles Kapy's static Go `kapy` executable (`apps/kapy/daemon`, embedding the
-# host-agnostic `packages/voltagent-transportd` library) and runs `kapy daemon` as
+# host-agnostic `packages/voltagent-machine` library) and runs `kapy daemon` as
 # non-root UID 10001 with zero VoltAgent-branded binaries in the container.
 
 # ---------------------------------------------------------------------------
@@ -12,12 +12,12 @@ FROM golang:1.25-alpine AS kapy-daemon-builder
 ARG KAPY_VERSION=dev
 
 WORKDIR /src
-COPY packages/voltagent-transportd/go.mod packages/voltagent-transportd/go.sum /src/packages/voltagent-transportd/
+COPY packages/voltagent-machine/go.mod packages/voltagent-machine/go.sum /src/packages/voltagent-machine/
 COPY apps/kapy/daemon/go.mod apps/kapy/daemon/go.sum /src/apps/kapy/daemon/
 WORKDIR /src/apps/kapy/daemon
 RUN go mod download
 
-COPY packages/voltagent-transportd/ /src/packages/voltagent-transportd/
+COPY packages/voltagent-machine/ /src/packages/voltagent-machine/
 COPY apps/kapy/daemon/ /src/apps/kapy/daemon/
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath \

@@ -20,5 +20,5 @@
 //     the bound socket, and unlinks it during Shutdown.
 //
 // Collaborators:
-//   - internal/tunnel provides SHA-256 token lookup and Reverse-H2 RoundTrip.
+//   - tunnel provides SHA-256 token lookup and Reverse-H2 RoundTrip.
 package proxy

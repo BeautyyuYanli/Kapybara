@@ -73,7 +73,7 @@ def project_sleep_behavior(stop_capabilities: Mapping[str, Any] | None) -> Sleep
 
 
 class MachineError(Exception):
-    """Base error for VoltAgent Machine runtime, snapshot, and transportd operations."""
+    """Base error for VoltAgent Machine runtime, snapshot, and daemon operations."""
 
     default_code: ClassVar[str] = "machine_error"
 
@@ -129,17 +129,17 @@ class SnapshotError(MachineError):
     default_code: ClassVar[str] = "snapshot_error"
 
 
-class TransportdError(MachineError):
-    """HTTP error returned by the Machine-side transportd control plane."""
+class MachineDaemonError(MachineError):
+    """HTTP error returned by the Machine-side daemon control plane."""
 
-    default_code: ClassVar[str] = "transportd_error"
+    default_code: ClassVar[str] = "machine_daemon_error"
 
     def __init__(
         self,
         message: str,
         *,
         status_code: int,
-        code: str = "transportd_error",
+        code: str = "machine_daemon_error",
         details: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message, code=code, details=details)
@@ -201,8 +201,8 @@ class MachineBackendProfile:
     files_mode: Literal["rw", "ro"] = "rw"
     local_root: str | None = None
     oar_sessions_root: str | None = None
-    transportd_binary: str = "voltagent-transportd"
-    transportd_args: tuple[str, ...] = ()
+    daemon_binary: str = "voltagent-machine"
+    daemon_args: tuple[str, ...] = ()
     oar_runner_cmd: str = "voltagent-oar-runner"
     oar_landlock: bool = True
     readiness_timeout_seconds: float = 30.0
@@ -363,7 +363,7 @@ class ExecResult:
 
 @dataclass(frozen=True)
 class FileEntry:
-    """Directory entry returned by ``voltagent-transportd`` ``GET /v1/files/list``."""
+    """Directory entry returned by the Machine daemon ``GET /v1/files/list``."""
 
     name: str
     path: str
@@ -375,7 +375,7 @@ class FileEntry:
 
 @dataclass(frozen=True)
 class ControlEndpoint:
-    """Worker-side Forward Control Plane endpoint for dialing ``voltagent-transportd``."""
+    """Worker-side Forward Control Plane endpoint for dialing the Machine daemon."""
 
     control_url: str
     control_token: str = field(repr=False)
@@ -494,7 +494,7 @@ class MachineBackend(Protocol):
         *,
         dial_mode: TransportDialMode | None = None,
     ) -> ControlEndpoint:
-        """Resolve (or lazily bootstrap) the Tier 2 ``voltagent-transportd`` endpoint.
+        """Resolve (or lazily bootstrap) the Tier 2 Machine daemon endpoint.
 
         Raises ``MachineConfigError`` if ``dial_mode`` is ``"none"``, unsupported,
         or missing required endpoint/token configuration, and
@@ -568,7 +568,7 @@ __all__ = [
     "SnapshotError",
     "SnapshotMetadata",
     "TransportDialMode",
-    "TransportdError",
+    "MachineDaemonError",
     "VALID_OPENSOL_BACKEND_KINDS",
     "project_sleep_behavior",
 ]

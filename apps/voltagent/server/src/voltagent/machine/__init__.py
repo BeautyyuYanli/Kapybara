@@ -1,4 +1,4 @@
-"""VoltAgent Machine runtime, OpenSOL integration, transportd client, snapshots, and keep-awake."""
+"""VoltAgent Machine runtime, OpenSOL integration, daemon client, snapshots, and keep-awake."""
 
 from .backend import (
     ControlEndpoint,
@@ -9,6 +9,7 @@ from .backend import (
     MachineBackendProfile,
     MachineConfigError,
     MachineCreateSpec,
+    MachineDaemonError,
     MachineError,
     MachineHandle,
     MachineInspectResult,
@@ -19,21 +20,20 @@ from .backend import (
     SnapshotBackend,
     SnapshotError,
     SnapshotMetadata,
-    TransportdError,
     TransportDialMode,
     project_sleep_behavior,
+)
+from .daemon_client import (
+    FileWriteResult,
+    MachineDaemonClient,
+    OarEvent,
+    OarSessionDescriptor,
+    TunnelDescriptor,
 )
 from .keepalive import KeepAwakeManager, KeepAwakeState
 from .opensol_backend import OpenSolMachineBackend
 from .registry import MachineBackendRegistry, create_default_registry
 from .snapshots import PortableSnapshotBackend
-from .transportd_client import (
-    FileWriteResult,
-    OarEvent,
-    OarSessionDescriptor,
-    TransportdControlClient,
-    TunnelDescriptor,
-)
 
 __all__ = [
     "ControlEndpoint",
@@ -48,6 +48,8 @@ __all__ = [
     "MachineBackendRegistry",
     "MachineConfigError",
     "MachineCreateSpec",
+    "MachineDaemonClient",
+    "MachineDaemonError",
     "MachineError",
     "MachineHandle",
     "MachineInspectResult",
@@ -63,8 +65,6 @@ __all__ = [
     "SnapshotError",
     "SnapshotMetadata",
     "TransportDialMode",
-    "TransportdControlClient",
-    "TransportdError",
     "TunnelDescriptor",
     "create_default_registry",
     "project_sleep_behavior",

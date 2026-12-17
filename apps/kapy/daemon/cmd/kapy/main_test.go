@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -103,10 +104,10 @@ func TestDaemonRunsEndToEndWithKapyEnvPrecedence(t *testing.T) {
 		t.Fatalf("mkdir filesRoot: %v", err)
 	}
 
-	// Verify KAPY_DAEMON_* takes precedence over VOLTAGENT_TRANSPORTD_*.
+	// Verify KAPY_DAEMON_* takes precedence over VOLTAGENT_MACHINE_*.
 	env := map[string]string{
-		"KAPY_DAEMON_CONTROL_TOKEN":          "kapy-secret-token",
-		"VOLTAGENT_TRANSPORTD_CONTROL_TOKEN": "voltagent-fallback-token",
+		"KAPY_DAEMON_CONTROL_TOKEN":       "kapy-secret-token",
+		"VOLTAGENT_MACHINE_CONTROL_TOKEN": "voltagent-fallback-token",
 		"KAPY_DAEMON_CONTROL_LISTEN":         "127.0.0.1:0",
 		"KAPY_DAEMON_PROXY_LISTEN":           "127.0.0.1:0",
 		"KAPY_DAEMON_RUNTIME_DIR":            runtimeDir,
@@ -147,9 +148,13 @@ func TestDaemonRunsEndToEndWithKapyEnvPrecedence(t *testing.T) {
 	}
 
 	baseURL := "http://" + controlAddr
+	client := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	defer client.CloseIdleConnections()
 
 	// 1. Unauthenticated /healthz succeeds.
-	resp, err := http.Get(baseURL + "/healthz")
+	resp, err := client.Get(baseURL + "/healthz")
 	if err != nil {
 		t.Fatalf("GET /healthz failed: %v", err)
 	}
@@ -157,18 +162,20 @@ func TestDaemonRunsEndToEndWithKapyEnvPrecedence(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
 		t.Fatalf("decode /healthz: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || health["status"] != "ok" {
 		t.Fatalf("unexpected /healthz response: status=%d body=%v", resp.StatusCode, health)
 	}
 
-	// 2. Fallback VOLTAGENT_TRANSPORTD_CONTROL_TOKEN is rejected because KAPY_DAEMON_CONTROL_TOKEN won.
+	// 2. Fallback VOLTAGENT_MACHINE_CONTROL_TOKEN is rejected because KAPY_DAEMON_CONTROL_TOKEN won.
 	reqBad, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/files/list?path=.", nil)
 	reqBad.Header.Set("Authorization", "Bearer voltagent-fallback-token")
-	respBad, err := http.DefaultClient.Do(reqBad)
+	respBad, err := client.Do(reqBad)
 	if err != nil {
 		t.Fatalf("GET /v1/files/list (bad token): %v", err)
 	}
+	_, _ = io.Copy(io.Discard, respBad.Body)
 	_ = respBad.Body.Close()
 	if respBad.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 with overridden token, got %d", respBad.StatusCode)
@@ -177,14 +184,16 @@ func TestDaemonRunsEndToEndWithKapyEnvPrecedence(t *testing.T) {
 	// 3. KAPY_DAEMON_CONTROL_TOKEN succeeds on /v1/files/list.
 	reqOK, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/files/list?path=.", nil)
 	reqOK.Header.Set("Authorization", "Bearer kapy-secret-token")
-	respOK, err := http.DefaultClient.Do(reqOK)
+	respOK, err := client.Do(reqOK)
 	if err != nil {
 		t.Fatalf("GET /v1/files/list (good token): %v", err)
 	}
+	_, _ = io.Copy(io.Discard, respOK.Body)
 	_ = respOK.Body.Close()
 	if respOK.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 with KAPY_DAEMON_CONTROL_TOKEN, got %d", respOK.StatusCode)
 	}
+	client.CloseIdleConnections()
 
 	// 4. Clean context cancellation shuts down with exit code 0.
 	cancel()

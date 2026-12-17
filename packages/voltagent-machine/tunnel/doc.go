@@ -20,8 +20,8 @@
 //     ErrTunnelDisconnected (HTTP 502).
 //
 // Collaborators:
-//   - internal/proxy authenticates local TCP/UDS requests via LookupByTokenHash
+//   - proxy authenticates local TCP/UDS requests via LookupByTokenHash
 //     and dispatches through Tunnel.RoundTrip.
-//   - internal/oar resolves active tunnel metadata (TokenFilePath) via
+//   - oar resolves active tunnel metadata (TokenFilePath) via
 //     LookupByID when launching Machine-local OAR runners.
 package tunnel

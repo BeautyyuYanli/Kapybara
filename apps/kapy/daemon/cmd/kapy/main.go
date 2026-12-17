@@ -1,7 +1,7 @@
 // Command kapy is Kapy's Machine-side executable.
 //
-// It embeds the host-agnostic VoltAgent Machine transport library
-// (github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd) under the
+// It embeds the host-agnostic VoltAgent Machine runtime library
+// (github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine) under the
 // `kapy daemon` subcommand so sandbox containers and Machine runtimes ship and
 // execute a single Kapy binary rather than a VoltAgent-branded daemon.
 package main
@@ -18,7 +18,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	transportd "github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd"
+	machine "github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine"
 )
 
 // version is stamped at build time via -ldflags "-X main.version=<semver>".
@@ -72,10 +72,10 @@ func runDaemon(
 	stderr io.Writer,
 ) int {
 	var flagBuf bytes.Buffer
-	cfg, err := transportd.ParseConfig(args, lookupEnv, transportd.ParseOptions{
+	cfg, err := machine.ParseConfig(args, lookupEnv, machine.ParseOptions{
 		ProgramName:            "kapy daemon",
 		AppName:                "kapy daemon",
-		EnvPrefixes:            []string{"KAPY_DAEMON", transportd.DefaultEnvPrefix},
+		EnvPrefixes:            []string{"KAPY_DAEMON", machine.DefaultEnvPrefix},
 		DefaultRuntimeDir:      defaultKapyRuntimeDir,
 		DefaultOARSessionsRoot: defaultKapyOARSessionsRoot,
 		UsageOutput:            &flagBuf,
@@ -94,7 +94,7 @@ func runDaemon(
 	}
 
 	cfg.Logger = log.New(stderr, "", log.LstdFlags)
-	if err := transportd.Run(ctx, cfg); err != nil {
+	if err := machine.Run(ctx, cfg); err != nil {
 		_, _ = fmt.Fprintf(stderr, "kapy daemon: %v\n", err)
 		return 1
 	}
@@ -106,7 +106,7 @@ func printRootUsage(w io.Writer) {
   kapy <command> [flags]
 
 Commands:
-  daemon    Run the Kapy Machine transport daemon (embeds VoltAgent transportd)
+  daemon    Run the Kapy Machine daemon (embeds packages/voltagent-machine)
   version   Print the kapy binary version
   help      Show this help message
 

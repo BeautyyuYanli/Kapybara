@@ -1,7 +1,7 @@
-"""Async HTTP client for the Go ``packages/voltagent-transportd`` Forward Control Plane.
+"""Async HTTP client for the Go ``packages/voltagent-machine`` Forward Control Plane.
 
 Speaks the exact HTTP/SSE wire contracts implemented in
-``packages/voltagent-transportd`` (embedded by host executables such as ``kapy daemon``):
+``packages/voltagent-machine`` (embedded by host executables such as ``kapy daemon``):
 - ``GET /healthz`` (unauthenticated)
 - ``POST /v1/tunnels``, ``DELETE /v1/tunnels/{id}``
 - ``GET /v1/files/list``, ``GET /v1/files/read``, ``PUT /v1/files/write``,
@@ -23,7 +23,7 @@ import httpx
 
 from voltagent.spi.plumbing import ManagedAsyncClient
 
-from .backend import ControlEndpoint, FileEntry, MachineConfigError, TransportdError
+from .backend import ControlEndpoint, FileEntry, MachineConfigError, MachineDaemonError
 
 
 @dataclass(frozen=True)
@@ -69,10 +69,12 @@ class OarEvent:
     raw_data: str
 
 
-def _parse_transportd_error(resp: httpx.Response, raw_body: bytes | None = None) -> TransportdError:
+def _parse_daemon_error(
+    resp: httpx.Response, raw_body: bytes | None = None
+) -> MachineDaemonError:
     body_bytes = raw_body if raw_body is not None else resp.content
-    code = "transportd_error"
-    message = f"transportd HTTP {resp.status_code}"
+    code = "machine_daemon_error"
+    message = f"machine daemon HTTP {resp.status_code}"
     try:
         parsed = json.loads(body_bytes.decode("utf-8", errors="replace"))
         if isinstance(parsed, dict):
@@ -84,7 +86,7 @@ def _parse_transportd_error(resp: httpx.Response, raw_body: bytes | None = None)
         text = body_bytes.decode("utf-8", errors="replace").strip()
         if text:
             message = text
-    return TransportdError(message, status_code=resp.status_code, code=code)
+    return MachineDaemonError(message, status_code=resp.status_code, code=code)
 
 
 async def _collect_bytes(data: bytes | AsyncIterator[bytes]) -> bytes:
@@ -96,8 +98,8 @@ async def _collect_bytes(data: bytes | AsyncIterator[bytes]) -> bytes:
     return b"".join(parts)
 
 
-class TransportdControlClient:
-    """Async ``httpx`` client for ``voltagent-transportd`` Forward Control Plane.
+class MachineDaemonClient:
+    """Async ``httpx`` client for the Machine daemon Forward Control Plane.
 
     Uses ``ManagedAsyncClient`` so caller-injected ``httpx.AsyncClient``
     instances are never closed on ``aclose()``, while lazily owned pools are
@@ -122,7 +124,7 @@ class TransportdControlClient:
         else:
             if not control_token:
                 raise MachineConfigError(
-                    "control_token is required when constructing TransportdControlClient "
+                    "control_token is required when constructing MachineDaemonClient "
                     "from a URL string"
                 )
             self._base_url = endpoint.rstrip("/")
@@ -155,7 +157,7 @@ class TransportdControlClient:
 
     def _check_response(self, resp: httpx.Response) -> None:
         if resp.status_code >= 400:
-            raise _parse_transportd_error(resp)
+            raise _parse_daemon_error(resp)
 
     # ------------------------------------------------------------------
     # Health
@@ -335,7 +337,7 @@ class TransportdControlClient:
         ) as resp:
             if resp.status_code >= 400:
                 raw_err = await resp.aread()
-                raise _parse_transportd_error(resp, raw_err)
+                raise _parse_daemon_error(resp, raw_err)
             async for chunk in resp.aiter_bytes():
                 if chunk:
                     yield chunk
@@ -461,7 +463,7 @@ class TransportdControlClient:
         ) as resp:
             if resp.status_code >= 400:
                 raw_err = await resp.aread()
-                raise _parse_transportd_error(resp, raw_err)
+                raise _parse_daemon_error(resp, raw_err)
 
             event_id_raw: str | None = None
             event_type: str = "message"
@@ -512,7 +514,7 @@ class TransportdControlClient:
         """Close the owned HTTP client pool (never closes caller-injected clients)."""
         await self._http.aclose()
 
-    async def __aenter__(self) -> TransportdControlClient:
+    async def __aenter__(self) -> MachineDaemonClient:
         return self
 
     async def __aexit__(self, *args: object) -> None:
@@ -538,6 +540,6 @@ __all__ = [
     "FileWriteResult",
     "OarEvent",
     "OarSessionDescriptor",
-    "TransportdControlClient",
+    "MachineDaemonClient",
     "TunnelDescriptor",
 ]

@@ -1,4 +1,4 @@
-module github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd
+module github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine
 
 go 1.25.0
 

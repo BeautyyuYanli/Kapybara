@@ -1,12 +1,13 @@
 """Worker-side Reverse-H2-over-WebSocket server multiplexing concurrent ASGI streams.
 
 Implements Plane 2 of Design 06 §1.2-1.3 (LD-5 / LD-13):
-- Worker initiates an outbound binary WebSocket connection to
-  ``voltagent-transportd`` (``GET /v1/tunnels/{tunnel_id}/stream``) with
+- Worker initiates an outbound binary WebSocket connection to the Machine daemon
+  (``GET /v1/tunnels/{tunnel_id}/stream``, served by ``packages/voltagent-machine``
+  embedded in host binaries such as ``kapy daemon``) with
   ``compression=None``, Bearer control authentication, duplicate-free ``Host``
   header override, optional mTLS ``SSLContext``, and ``use_env_proxy`` control.
 - Inside that single binary WebSocket, roles invert at the HTTP/2 layer:
-  ``voltagent-transportd`` acts as an ``h2c`` HTTP/2 client while
+  the Machine daemon acts as an ``h2c`` HTTP/2 client while
   ``ReverseH2TunnelClient`` runs ``h2.connection.H2Connection(client_side=False)``
   as an HTTP/2 server.
 - Each inbound HTTP/2 stream launches an independent ASGI task with a sanitized
@@ -80,7 +81,7 @@ _FORBIDDEN_H2_RESPONSE_HEADERS: frozenset[str] = frozenset(
 
 @dataclass(frozen=True)
 class TunnelDialConfig:
-    """Outbound dial configuration for connecting Worker Reverse-H2 to ``transportd``."""
+    """Outbound dial configuration for connecting Worker Reverse-H2 to the Machine daemon."""
 
     ws_url: str
     control_token: str = field(repr=False)

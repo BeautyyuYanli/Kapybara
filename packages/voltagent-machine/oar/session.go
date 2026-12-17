@@ -28,7 +28,7 @@ const (
 	// runner stdin so a full pipe buffer can never stall -pgid termination.
 	abortStdinWriteTimeout = 25 * time.Millisecond
 
-	// pipeDrainTimeout bounds how long transportd waits for stdout/stderr pipes
+	// pipeDrainTimeout bounds how long the daemon waits for stdout/stderr pipes
 	// to reach EOF after the runner process exits (preventing detached setsid
 	// grandchildren that inherited stdout/stderr from hanging shutdown).
 	pipeDrainTimeout = 200 * time.Millisecond
@@ -358,7 +358,7 @@ func (s *Session) pushEventLocked(evType string, data json.RawMessage) {
 
 // readLineBounded reads one newline-delimited record up to maxBytes.
 // If a line exceeds maxBytes, remaining bytes until '\n' (or EOF) are discarded
-// and truncated=true is returned so oversized output cannot OOM transportd.
+// and truncated=true is returned so oversized output cannot OOM the daemon.
 func readLineBounded(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 	var buf []byte
 	truncated := false

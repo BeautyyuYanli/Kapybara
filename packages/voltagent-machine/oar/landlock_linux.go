@@ -47,9 +47,9 @@ const (
 // standardReadOnlySystemPaths lists distro-standard read-only paths granted to
 // Landlock-scoped OAR runners.
 //
-// "/proc/self" is deliberately omitted: opening "/proc/self" in transportd
-// before exec resolves to /proc/<transportd_pid>, which would expose
-// transportd's /proc/<pid>/cmdline (including --control-token) to the child
+// "/proc/self" is deliberately omitted: opening "/proc/self" in the daemon
+// before exec resolves to /proc/<daemon_pid>, which would expose
+// the daemon's /proc/<pid>/cmdline (including --control-token) to the child
 // process while failing to grant access to /proc/<child_pid>.
 var standardReadOnlySystemPaths = []string{
 	"/usr",
@@ -133,7 +133,7 @@ func ProbeLandlock() LandlockStatus {
 // before invoking startCmdWithLandlock. When Landlock is applied, the ruleset
 // is restricted only on a dedicated runtime.LockOSThread goroutine that exits
 // without calling runtime.UnlockOSThread so the Go runtime terminates that
-// restricted OS thread instead of returning it to transportd's thread pool.
+// restricted OS thread instead of returning it to the daemon's thread pool.
 func startCmdWithLandlock(cmd *exec.Cmd, spec landlockSpec, enabled bool) (LandlockStatus, error) {
 	probe := ProbeLandlock()
 	if !enabled {

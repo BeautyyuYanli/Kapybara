@@ -30,7 +30,7 @@ Implements Design 06 §2–3 and Proposal §3.4:
      ``ReverseH2TunnelClient``, clears its ``RuntimeMcpApp`` sessions, deletes
      its OAR process (with ``cleanup=False`` to preserve ``session_dir``),
      deletes its tunnel (``DELETE /v1/tunnels/{tunnel_id}``), and closes
-     ``TransportdControlClient``.
+     ``MachineDaemonClient``.
 """
 
 from __future__ import annotations
@@ -54,8 +54,8 @@ from voltagent.machine.backend import (
     MachineHandle,
     MachineLostError,
 )
+from voltagent.machine.daemon_client import MachineDaemonClient, OarEvent
 from voltagent.machine.registry import MachineBackendRegistry
-from voltagent.machine.transportd_client import OarEvent, TransportdControlClient
 from voltagent.spi.protocols import AdmissionResult, ArtifactStore, TelemetrySink
 from voltagent.storage import repositories
 from voltagent.storage.db import Database
@@ -96,7 +96,7 @@ from .checkpoint import (
 
 logger = logging.getLogger(__name__)
 
-ControlClientFactory = Callable[[ControlEndpoint], TransportdControlClient]
+ControlClientFactory = Callable[[ControlEndpoint], MachineDaemonClient]
 TunnelClientFactory = Callable[[TunnelDialConfig, ASGIApp, TunnelContext], ReverseH2TunnelClient]
 SteerConsumerFn = Callable[[], Awaitable[tuple[list[str], int]]]
 RenewAdmissionFn = Callable[[], Awaitable[bool]]
@@ -400,7 +400,7 @@ class OarTurnDriver:
             host_asgi_app=host_asgi_app,
         )
         self._control_client_factory: ControlClientFactory = (
-            control_client_factory or TransportdControlClient
+            control_client_factory or MachineDaemonClient
         )
         self._tunnel_client_factory: TunnelClientFactory = (
             tunnel_client_factory or _default_tunnel_client_factory
@@ -586,7 +586,7 @@ class OarTurnDriver:
     async def _run_control_loop(
         self,
         *,
-        td: TransportdControlClient,
+        td: MachineDaemonClient,
         oar_session_id: str,
         thread: Thread,
         fencing_token: int,
@@ -1082,7 +1082,7 @@ class OarTurnDriver:
     async def _await_oar_compact_completion(
         self,
         *,
-        td: TransportdControlClient,
+        td: MachineDaemonClient,
         oar_session_id: str,
         thread: Thread,
         fencing_token: int,
@@ -1138,7 +1138,7 @@ class OarTurnDriver:
     async def _consume_oar_event_stream(
         self,
         *,
-        td: TransportdControlClient,
+        td: MachineDaemonClient,
         oar_session_id: str,
         thread: Thread,
         fencing_token: int,

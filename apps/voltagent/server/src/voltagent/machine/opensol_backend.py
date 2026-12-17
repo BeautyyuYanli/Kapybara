@@ -8,7 +8,7 @@ Supports ``local``, ``docker``, ``e2b``, ``openshell``, ``agent-sandbox``, and
   per-machine directories + subprocess execution with process-group teardown)
   and ``docker`` (CLI adapter) when ``opensol`` is not installed; remote cloud
   backends fail fast with ``MachineUnavailableError``.
-- Bootstraps ``voltagent-transportd`` lazily for ``local_uds`` with zero unread
+- Bootstraps the Machine daemon lazily for ``local_uds`` with zero unread
   pipes (``stdout=DEVNULL``, ``stderr`` redirected to a log file under
   ``runtime_dir``), ephemeral loopback port allocation by default (and pre-spawn
   bindability + authenticated control-token ownership verification so a foreign
@@ -57,7 +57,7 @@ from .backend import (
     TransportDialMode,
     project_sleep_behavior,
 )
-from .transportd_client import TransportdControlClient
+from .daemon_client import MachineDaemonClient
 
 logger = logging.getLogger(__name__)
 
@@ -409,13 +409,13 @@ def _create_local_layout_sync(
     return layout
 
 
-def _prepare_transportd_dirs_sync(runtime_dir: str, oar_sessions_root: str) -> tuple[str, str]:
+def _prepare_daemon_dirs_sync(runtime_dir: str, oar_sessions_root: str) -> tuple[str, str]:
     runtime_path = Path(runtime_dir)
     runtime_path.mkdir(parents=True, exist_ok=True)
     os.chmod(runtime_path, 0o700)
     Path(oar_sessions_root).mkdir(parents=True, exist_ok=True)
     proxy_uds = str(runtime_path / "proxy.sock")
-    stderr_log = str(runtime_path / "transportd.stderr.log")
+    stderr_log = str(runtime_path / "daemon.stderr.log")
     return proxy_uds, stderr_log
 
 
@@ -444,7 +444,7 @@ def _remove_local_dirs_sync(layout: Mapping[str, str]) -> None:
 
 
 @dataclass
-class _ManagedTransportd:
+class _ManagedDaemon:
     proc: asyncio.subprocess.Process
     endpoint: ControlEndpoint
     port: int
@@ -459,7 +459,7 @@ class OpenSolMachineBackend:
     - Per-machine ephemeral profiles keyed by ``machine_id`` (isolated from the
       shared ``profile_id`` map so per-create credentials never leak across
       machines, and evicted on ``destroy()``).
-    - Locally managed ``voltagent-transportd`` subprocesses spawned lazily for
+    - Locally managed Machine daemon subprocesses spawned lazily for
       ``local_uds`` machines, torn down on ``destroy()`` or ``aclose()``.
     """
 
@@ -491,8 +491,8 @@ class OpenSolMachineBackend:
         if default_profile is not None:
             self._profiles_by_id[default_profile.profile_id] = default_profile
 
-        self._transportd_lock = asyncio.Lock()
-        self._transportd_procs: dict[str, _ManagedTransportd] = {}
+        self._daemon_lock = asyncio.Lock()
+        self._daemon_procs: dict[str, _ManagedDaemon] = {}
 
     @property
     def backend_type(self) -> str:
@@ -1468,7 +1468,7 @@ class OpenSolMachineBackend:
         )
 
     # ------------------------------------------------------------------
-    # MachineBackend.get_control_endpoint (Tier 2 voltagent-transportd)
+    # MachineBackend.get_control_endpoint (Tier 2 Machine daemon)
     # ------------------------------------------------------------------
 
     async def get_control_endpoint(
@@ -1477,7 +1477,7 @@ class OpenSolMachineBackend:
         *,
         dial_mode: TransportDialMode | None = None,
     ) -> ControlEndpoint:
-        """Resolve (or lazily bootstrap for ``local_uds``) the ``transportd`` endpoint."""
+        """Resolve (or lazily bootstrap for ``local_uds``) the Machine daemon endpoint."""
         self._assert_handle_backend(handle)
         profile = self._resolve_profile(machine_id=handle.machine_id, profile_id=handle.profile_id)
         mode: TransportDialMode = (
@@ -1493,7 +1493,7 @@ class OpenSolMachineBackend:
             )
 
         if mode == "local_uds":
-            return await self._ensure_local_transportd(handle, profile)
+            return await self._ensure_local_daemon(handle, profile)
 
         control_token = profile.control_token
         if not control_token:
@@ -1593,7 +1593,7 @@ class OpenSolMachineBackend:
 
         raise MachineConfigError(f"Unhandled transport dial mode: {mode!r}")
 
-    async def _ensure_local_transportd(
+    async def _ensure_local_daemon(
         self,
         handle: MachineHandle,
         profile: MachineBackendProfile,
@@ -1605,21 +1605,21 @@ class OpenSolMachineBackend:
 
         if not oar_sessions_root:
             raise MachineConfigError(
-                "local_uds transportd bootstrap requires oar_sessions_root outside $HOME"
+                "local_uds daemon bootstrap requires oar_sessions_root outside $HOME"
             )
         if _is_inside_home(oar_sessions_root):
             raise MachineConfigError(
                 f"oar_sessions_root '{oar_sessions_root}' must resolve strictly outside $HOME"
             )
 
-        async with self._transportd_lock:
-            existing = self._transportd_procs.get(handle.machine_id)
+        async with self._daemon_lock:
+            existing = self._daemon_procs.get(handle.machine_id)
             if existing is not None and existing.proc.returncode is None:
                 return existing.endpoint
 
             used_ports = {
                 item.port
-                for item in self._transportd_procs.values()
+                for item in self._daemon_procs.values()
                 if item.proc.returncode is None
             }
             if profile.control_port > 0:
@@ -1638,12 +1638,12 @@ class OpenSolMachineBackend:
 
             control_token = profile.control_token or secrets.token_hex(32)
             proxy_uds, stderr_log = await anyio.to_thread.run_sync(
-                _prepare_transportd_dirs_sync, runtime_dir, oar_sessions_root
+                _prepare_daemon_dirs_sync, runtime_dir, oar_sessions_root
             )
 
             cmd = [
-                profile.transportd_binary,
-                *profile.transportd_args,
+                profile.daemon_binary,
+                *profile.daemon_args,
                 "--control-listen",
                 f"127.0.0.1:{ctrl_port}",
                 "--control-token",
@@ -1678,7 +1678,7 @@ class OpenSolMachineBackend:
                 )
             except OSError as exc:
                 raise MachineUnavailableError(
-                    f"Failed to launch machine daemon ({profile.transportd_binary!r}): {exc}"
+                    f"Failed to launch machine daemon ({profile.daemon_binary!r}): {exc}"
                 ) from exc
             finally:
                 os.close(stderr_fd)
@@ -1691,7 +1691,7 @@ class OpenSolMachineBackend:
                 proxy_uds=proxy_uds,
             )
             try:
-                await self._wait_transportd_healthy(
+                await self._wait_daemon_healthy(
                     proc,
                     endpoint,
                     stderr_log=stderr_log,
@@ -1701,12 +1701,12 @@ class OpenSolMachineBackend:
                 await _terminate_process_group(proc)
                 raise
 
-            self._transportd_procs[handle.machine_id] = _ManagedTransportd(
+            self._daemon_procs[handle.machine_id] = _ManagedDaemon(
                 proc=proc, endpoint=endpoint, port=ctrl_port
             )
             return endpoint
 
-    async def _wait_transportd_healthy(
+    async def _wait_daemon_healthy(
         self,
         proc: asyncio.subprocess.Process,
         endpoint: ControlEndpoint,
@@ -1715,16 +1715,16 @@ class OpenSolMachineBackend:
         timeout_seconds: float,
     ) -> None:
         deadline = time.monotonic() + max(0.5, timeout_seconds)
-        async with TransportdControlClient(endpoint, timeout_seconds=2.0) as td:
+        async with MachineDaemonClient(endpoint, timeout_seconds=2.0) as td:
             while time.monotonic() < deadline:
                 if proc.returncode is not None:
                     detail = await anyio.to_thread.run_sync(_read_stderr_tail_sync, stderr_log)
                     raise MachineUnavailableError(
-                        f"voltagent-transportd exited early (code={proc.returncode}): {detail}"
+                        f"machine daemon exited early (code={proc.returncode}): {detail}"
                     )
                 if await td.healthz():
                     # Verify authenticated control-plane ownership using our own token so we
-                    # can never attach to a foreign transportd bound to the same port.
+                    # can never attach to a foreign daemon bound to the same port.
                     try:
                         await td.list_files(".")
                     except Exception as exc:
@@ -1733,7 +1733,7 @@ class OpenSolMachineBackend:
                                 _read_stderr_tail_sync, stderr_log
                             )
                             raise MachineUnavailableError(
-                                f"voltagent-transportd exited early (code={proc.returncode}): "
+                                f"machine daemon exited early (code={proc.returncode}): "
                                 f"{detail}"
                             ) from exc
                         raise MachineUnavailableError(
@@ -1743,7 +1743,7 @@ class OpenSolMachineBackend:
                     if proc.returncode is not None:
                         detail = await anyio.to_thread.run_sync(_read_stderr_tail_sync, stderr_log)
                         raise MachineUnavailableError(
-                            f"voltagent-transportd exited during startup verification "
+                            f"machine daemon exited during startup verification "
                             f"(code={proc.returncode}): {detail}"
                         )
                     return
@@ -1751,7 +1751,7 @@ class OpenSolMachineBackend:
 
         detail = await anyio.to_thread.run_sync(_read_stderr_tail_sync, stderr_log)
         raise MachineUnavailableError(
-            f"Timed out waiting for voltagent-transportd /healthz at {endpoint.control_url}: "
+            f"Timed out waiting for machine daemon /healthz at {endpoint.control_url}: "
             f"{detail}"
         )
 
@@ -1760,9 +1760,9 @@ class OpenSolMachineBackend:
     # ------------------------------------------------------------------
 
     async def destroy(self, handle: MachineHandle) -> None:
-        """Idempotently stop any local transportd, destroy the Machine, and confirm removal."""
+        """Idempotently stop any local daemon, destroy the Machine, and confirm removal."""
         self._assert_handle_backend(handle)
-        await self._stop_managed_transportd(handle.machine_id)
+        await self._stop_managed_daemon(handle.machine_id)
 
         profile = self._resolve_profile(machine_id=handle.machine_id, profile_id=handle.profile_id)
         try:
@@ -1824,17 +1824,17 @@ class OpenSolMachineBackend:
         finally:
             self._profiles_by_machine.pop(handle.machine_id, None)
 
-    async def _stop_managed_transportd(self, machine_id: str) -> None:
-        async with self._transportd_lock:
-            managed = self._transportd_procs.pop(machine_id, None)
+    async def _stop_managed_daemon(self, machine_id: str) -> None:
+        async with self._daemon_lock:
+            managed = self._daemon_procs.pop(machine_id, None)
         if managed is not None:
             await _terminate_process_group(managed.proc, grace=5.0)
 
     async def aclose(self) -> None:
-        """Stop all locally managed ``voltagent-transportd`` subprocesses."""
-        async with self._transportd_lock:
-            items = list(self._transportd_procs.values())
-            self._transportd_procs.clear()
+        """Stop all locally managed Machine daemon subprocesses."""
+        async with self._daemon_lock:
+            items = list(self._daemon_procs.values())
+            self._daemon_procs.clear()
         for managed in items:
             await _terminate_process_group(managed.proc, grace=5.0)
 

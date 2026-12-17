@@ -11,7 +11,7 @@ import (
 	"github.com/coder/websocket"
 	"golang.org/x/net/http2"
 
-	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/httpx"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-machine/httpx"
 )
 
 // Tunnel represents a single allocated Reverse-H2-over-WS TransportTunnel.
