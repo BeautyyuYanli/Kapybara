@@ -1,6 +1,6 @@
 # Moved from VoltAgent: Dify `Enterprise` Machine Backend & v2 Migration Deltas
 
-Back to Moved-from-VoltAgent Index: [README.md](./README.md) · Dify Integration Overview: [../README.md](../README.md) · Standalone `v3` Machine Contract: [../../v3/04-machine-and-stub.md](../../voltagent/04-machine-and-stub.md) · OpenSOL Shared Backend: [../../v3/07-machine-opensol-and-transport.md](../../voltagent/07-machine-opensol-and-transport.md)
+Back to Moved-from-VoltAgent Index: [README.md](./README.md) · Dify Integration Overview: [../README.md](../README.md) · Standalone `v3` Machine Contract: [../../voltagent/04-machine-and-stub.md](../../voltagent/04-machine-and-stub.md) · OpenSOL Shared Runtime: [../../voltagent/07-machine-opensol-and-transport.md](../../voltagent/07-machine-opensol-and-transport.md)
 
 ---
 
@@ -10,7 +10,7 @@ Earlier drafts of `design/voltagent/` embedded two Dify-specific topics directly
 1. Dify's proprietary **`Enterprise` Sandbox Gateway backend** (`dify-agent/src/dify_agent/runtime_backend/enterprise.py`);
 2. Code-level migration deltas from Dify's legacy **v2 `dify-agent` / `dify-agent-runtime` codebase** (`protocols.py`, `local.py`, `e2b.py`, `openshell.py`, `compaction.py`, `event_coalescer.py`, `close_tool_admission()`, `agent-stub`, `/difyctl/*`, and `shellctl`).
 
-In clean VoltAgent, standard multi-backend sandboxes are provided by the host-agnostic `OpenSolMachineBackend` (`packages/opensol`: `local`, `docker`, `e2b`, `openshell`, `agent-sandbox`, `ssh`), while `MachineBackend` remains an open pluggable registry. Dify's proprietary `EnterpriseMachineBackend` and Dify v2 migration notes therefore belong here in `voltagent_dify_integration/`.
+In clean VoltAgent, standard multi-backend sandboxes are provided by the host-agnostic generic `OpenSolMachineRuntime` (`packages/opensol`, capability-driven with zero vendor hardcoding), while `MachineBackend` remains an open pluggable registry. Dify's proprietary `EnterpriseMachineBackend` and Dify v2 migration notes therefore belong here in `voltagent_dify_integration/`.
 
 ---
 
@@ -35,8 +35,8 @@ For teams migrating from Dify's legacy v2 codebase to VoltAgent, the code-level 
 | Legacy Dify v2 Artifact | Disposition in VoltAgent + `voltagent_dify_integration` |
 | --- | --- |
 | `dify-agent/Dockerfile` single-process `uvicorn` + in-process `RunScheduler` | Replaced by `apps/voltagent/server` (`MODE=gateway \| worker \| all`) with PG `SKIP LOCKED` + `Lease/Fencing Token` |
-| `dify-agent/src/dify_agent/runtime_backend/protocols.py` (`existing_workspace_ref`, `workspace_ref`, `destroy_workspace`, `ExecutionBindingAllocation`, `SharedWorkspaceUnsupportedError`, `WorkspacePreservationUnsupportedError`) | Dropped completely; replaced by flat `ResourceGroup` + purely logical `Machine` + 4-method `MachineBackend` ([voltagent/04](../../voltagent/04-machine-and-stub.md)) |
-| `dify-agent/src/dify_agent/runtime_backend/{local,e2b,openshell}.py` | Replaced by VoltAgent's shared `OpenSolMachineBackend` ([voltagent/07](../../voltagent/07-machine-opensol-and-transport.md)); Dify's `enterprise.py` stays as a Dify-registered `MachineBackend` plugin (§2) |
+| `dify-agent/src/dify_agent/runtime_backend/protocols.py` (`existing_workspace_ref`, `workspace_ref`, `destroy_workspace`, `ExecutionBindingAllocation`, `SharedWorkspaceUnsupportedError`, `WorkspacePreservationUnsupportedError`) | Dropped completely; replaced by flat `ResourceGroup` + logical `Machine` (`managed \| attached`) + unified `Fork`/`Snapshot` contract ([voltagent/04](../../voltagent/04-machine-and-stub.md)) |
+| `dify-agent/src/dify_agent/runtime_backend/{local,e2b,openshell}.py` | Replaced by VoltAgent's shared generic `OpenSolMachineRuntime` ([voltagent/07](../../voltagent/07-machine-opensol-and-transport.md)); Dify's `enterprise.py` stays as a Dify-registered `MachineBackend` plugin (§2) |
 | `dify-agent/src/dify_agent/agent_stub/tunnel/` & `dify-agent-runtime/internal/tunnel/tunnel.go` | Pure Reverse-H2 transport extracted into the reusable Go library `packages/voltagent-machine` (embedded into host Machine executables such as Kapy's `apps/kapy/daemon` -> `kapy` or a Dify-packaged daemon); all legacy `shellctl` `/v1/jobs/*`, `tmux.go`, SQLite job ledger, and `agent-stub` business logic (`/agent-stub/*`, `/difyctl/*`, JWE `channel_mode="direct"`, `/_catalog`, `/_version`) are excluded from VoltAgent. Dify mounts its reverse OpenAPI routes (`/difyctl` -> `/openapi/v1/*`) via VoltAgent's pluggable `/host/*` ASGI hook |
 | `dify-agent/src/dify_agent/runtime/compaction.py` (`TieredCompaction`) | Concepts carried forward in VoltAgent `TieredCompaction` (`ClearToolResults(exclude_tools={"reply_to", "deliver_draft"})` + boundary-only `SummarizingCompaction`) |
 | `dify-agent/src/dify_agent/runtime/event_coalescer.py` & `close_tool_admission()` | Concepts carried forward in `voltagent-worker` delta coalescing (100ms / 4096 chars) and cooperative cancel tool-admission closing |

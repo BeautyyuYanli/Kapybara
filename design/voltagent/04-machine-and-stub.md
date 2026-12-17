@@ -1,129 +1,234 @@
-# VoltAgent Runtime Design 04: `ResourceGroup`, Logical `Machine` Abstraction, and Zero-Secrets Transport Boundary
+# VoltAgent Runtime Design 04: `ResourceGroup`, Logical `Machine` Abstraction, Unified `Fork` / `Snapshot`, and Zero-Secrets Transport Boundary
 
-Back to VoltAgent Overview: [README.md](./README.md) | Core Concepts: [concepts.md](./concepts.md) | Transport, MCP & OAR: [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) | OpenSOL Shared Implementation: [07-machine-opensol-and-transport.md](./07-machine-opensol-and-transport.md) §2 | Global Decision Log: [../decisions.md](../decisions.md) (Related: **LD-5 / LD-6 / LD-7 / LD-9 / LD-12 / LD-13**)
+Back to VoltAgent Overview: [README.md](./README.md) | Core Concepts: [concepts.md](./concepts.md) | Transport, MCP & OAR: [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) | OpenSOL Shared Implementation: [07-machine-opensol-and-transport.md](./07-machine-opensol-and-transport.md) | OpenSOL Upstream Evolution: [../opensol/README.md](../opensol/README.md) | Global Decision Log: [../decisions.md](../decisions.md) (Related: **LD-5 / LD-6 / LD-7 / LD-9 / LD-12 / LD-13**)
 
 ---
 
-## 1. Resource Model: `ResourceGroup` + Logical `Machine` (LD-7)
+## 1. Resource Model: `ResourceGroup` + Logical `Machine` + Pure Logical `Snapshot` (LD-7)
 
 Many runtime systems attempt to detach a mutable working directory from its compute instance + `$HOME` and hot-plug it independently across distinct VMs. In real sandbox backends, however:
 - **Self-contained VM/container backends** (Docker, E2B, OpenShell, Kubernetes `agent-sandbox`, and managed cloud VMs) bind filesystem and compute into a single isolated instance and cannot cleanly detach or share mutable volumes across arbitrary independent VMs;
+- **Pre-existing external hosts** (SSH hosts, standalone `envd`/`sandboxd` endpoints) have no sandbox lifecycle APIs and must never be forced into create/destroy semantics;
 - Meanwhile, real-world workloads genuinely require **multiple agents collaborating inside the same physical sandbox** (e.g., main agent + subagent coding and running tests in the same repository) as well as **a single `Thread` mounting multiple execution environments** (e.g., a standard app machine + a GPU machine, or an ephemeral working machine + a long-lived persistent machine).
 
-VoltAgent avoids the false abstraction of "hot-plugging volumes across independent VMs" and establishes a 100% backend-homogeneous resource abstraction and mapping following [concepts.md](./concepts.md) §2-3:
+VoltAgent avoids false volume-hotplug abstractions and establishes a backend-homogeneous, capability-driven resource model aligned with `packages/opensol` and [concepts.md](./concepts.md) §2–3:
 
 | Entity | Definition & Role | Typical Backend Mapping |
 | --- | --- | --- |
 | **`ResourceGroup`** | **Purely logical, flat lifecycle and risk-control group** (analogous to a Kubernetes Namespace or Linux process group, with no parent-child hierarchy between groups): bundles 1..N `Thread`s, 0..N owned `Machine`s, and `Channel`s belonging to the same host unit into a single fate-sharing reclamation boundary, and holds `auto_wake_paused` plus optional `auto_wake_credits` | Exists solely in VoltAgent PostgreSQL (corresponds to no physical disk directory) |
-| **`Machine`** | **Logically isolated execution and tool space** (strictly owned by a **single owner `ResourceGroup`**; not equivalent to bare-metal hardware): atomically encapsulates a complete runtime environment, `$HOME`, `/workspace`, and command execution entrypoint; **operable independently of any `Thread` via Direct APIs**, with an **M:N mount relationship** to `Thread`s (same-group mounting only by default; supports host-explicit `allow_cross_group_mount` for controlled cross-group mounts) | - **Local**: A Landlock-isolated `(home_dir, workspace_dir)` logical space on the local host;<br/>- **Docker / E2B / OpenShell / Kubernetes (`agent-sandbox`)**: 1 independent container / microVM / sandbox CR instance;<br/>- **SSH / Custom backends**: Remote managed execution host or host-registered backend plugin |
-| **`Snapshot`** | Immutable initial filesystem seed (`snapshot_ref`), scoped to `namespace` (optionally tagged by caller metadata) | Portable `ArtifactStore` archive / Local CoW snapshot / native backend snapshot; backends without snapshot support honestly return `None` |
+| **`Machine`** | **Logical execution and tool space** strictly owned by a **single owner `ResourceGroup`** with immutable **`ownership_mode: managed \| attached`** and 4 honest states (**`active \| retired \| destroyed \| detached`**); **operable independently of any `Thread` via Direct APIs**, with an **M:N mount relationship** to `Thread`s (same-group mounting only by default; supports host-explicit `allow_cross_group_mount` within the same `namespace`) | - **`managed`**: isolated container / microVM / sandbox CR (e.g., Docker, E2B, OpenShell, Kubernetes `agent-sandbox`) or VoltAgent-managed local directory pair `(home_dir, workspace_dir)`;<br/>- **`attached`**: pre-existing external host/endpoint (e.g., SSH, standalone `envd`/`sandboxd`, or an explicitly attached external container) |
+| **`Snapshot`** | **Pure logical immutable fork point** derived from a `Machine` (`Machine -> Snapshot -> 0..N Machine`), decoupled from the source `Machine`'s lifetime and reusable 1:N to derive new `Machine`s (scoped to `namespace`) | Conceptually **implementation-agnostic**; backed honestly by whatever native immutable-point or fallback mechanism the runtime supports, declared via `ForkFidelity` (`memory_and_fs \| filesystem_only \| none`) |
 
 ---
 
-## 2. Purely Logical `Machine`, Transparent Physical Liveness, and the `MachineBackend` Contract
+## 2. Logical `Machine` Lifecycle, `ownership_mode`, Physical Liveness, and Unified Derivation
 
-### 2.1 Consolidated 4-Method Backend Protocol
+### 2.1 Ownership Mode Separation (`managed` vs. `attached`) and Honest Four States
 
-VoltAgent defines a single, minimal, 100% backend-homogeneous 4-method `MachineBackend` protocol with no backend-specific workspace detachment or volume-preservation flags:
+Aligned 1:1 with OpenSOL `BackendCapabilities.sandboxes`, every `voltagent_machines` row carries an immutable **`ownership_mode: "managed" | "attached"`** and honest four-state **`status: "active" | "retired" | "destroyed" | "detached"`**:
+
+| Dimension | `ownership_mode = "managed"` | `ownership_mode = "attached"` |
+| --- | --- | --- |
+| **OpenSOL Capability Alignment** | `BackendCapabilities.sandboxes != None` (e.g., `docker`, `e2b`, `openshell`, `agent-sandbox`) or VoltAgent-managed isolated `local` directory pair | `BackendCapabilities.sandboxes == None` (e.g., `ssh`, standalone `envd`/`sandboxd`) or explicit attachment to a pre-existing external host/container |
+| **State Transitions** | `active -> retired -> destroyed` (Worker GC asynchronously deletes the physical sandbox and confirms `NotFound`) | `active -> detached` (`retire` synchronously detaches all mounts and releases handles; **never destroys the external host**) |
+| **Creation Semantics** | Calls `SandboxManager.create(spec)` (or allocates an isolated `(home_dir, workspace_dir)` for `local`), polls readiness, and compensates with `delete()` on failure | Validates profile configuration and reachability, writes a credential-free `machine_ref`, and creates no physical host |
+| **Dormancy & `keep_awake`** | Projects `sleep_behavior` (`hibernate_on_idle \| ephemeral \| never`) from `SandboxCapabilities.stop`; sleeping backends support bounded Layer-1 `keep_awake` | Fixed `sleep_behavior = "never"`, `supports_keep_awake = false` |
+| **Failure Mapping** | `NotFoundError` / `failed` / `completed` -> **`MachineLostError`** | Network/auth failure -> **`MachineUnavailableError`** (never misreported as destroyed) |
+
+VoltAgent's backend contract is completely homogeneous across open backend names (`backend_type: TEXT`) and uses a single structured creation `source`:
 
 ```text
-MachineBackend (100% homogeneous across Local Landlock / Docker / E2B / OpenShell / K8s / SSH / Custom backends):
-  - create_machine(namespace, resource_group_id, machine_id, snapshot_ref: str | None) -> machine_ref: str
-  - acquire(machine_ref: str) -> MachineLease   # Transparently wakes underlying instance (if sleeping) and starts in-memory keepalive to refresh active TTL
-  - release(lease: MachineLease) -> None        # Stops only this caller's keepalive and closes local client/tunnel; may send an optional best-effort idle hint, never forces a hard pause
-  - destroy_machine(machine_ref: str) -> None   # Unconditionally and idempotently destroys the entire Machine (used only for retire / tombstone)
-
-SnapshotBackend:
-  - create_from_runtime(spec, source: MachineLease) -> snapshot_ref: str | None
-  - delete(snapshot_ref: str) -> None
+MachineRuntime / MachineBackend (open backend registry; built-in generic OpenSolMachineRuntime):
+  - create_machine(namespace, resource_group_id, machine_id, source: MachineSource, ...) -> machine_ref: str
+  - acquire(machine_ref: str) -> MachineLease    # Transparently wakes sleeping managed instances & starts in-memory keepalive
+  - release(lease: MachineLease) -> None         # Stops only this caller's keepalive & local handles; never forces hard stop
+  - destroy_machine(machine_ref: str) -> None    # Managed only: unconditionally & idempotently destroys physical sandbox (retire / tombstone)
+  - detach_machine(machine_ref: str) -> None     # Attached only: releases local handles/bindings without touching external host
+  - fork_machine(source_ref, target_machine_id, fidelity) -> (machine_ref, actual_fidelity)
+  - create_snapshot(source_ref, snapshot_id, fidelity) -> (snapshot_ref, actual_fidelity)
+  - delete_snapshot(snapshot_ref) -> None
 ```
 
-- **Local backend homogeneous alignment**: Each `machine_id` receives an isolated `(home_dir, workspace_dir)` pair bounded by Landlock; `destroy_machine` atomically cleans up both in one shot, eliminating cross-Machine directory reuse semantics.
+### 2.2 Transparent Physical Liveness, Unified `sleep_behavior`, and Dormancy Patterns
 
-### 2.2 Transparent Physical Liveness, Single-Tier Physical Idle-Sleep TTL, and Backend Dormancy Patterns
-
-VoltAgent explicitly defines that **a `Machine` always appears to upper layers (`Thread`, Direct API, host) as a purely logical entity (only 3 states: `active | retired | destroyed`; its logical lifespan strictly follows its owner `ResourceGroup` or explicit single-machine `retire`, with no automatic cold eviction). Whether the underlying physical instance is currently running hot or sleeping is 100% transparent to callers**.
+VoltAgent maintains that **a `Machine` always appears to upper layers (`Thread`, Direct API, host) as a purely logical entity whose lifespan strictly follows its owner `ResourceGroup` or explicit single-machine `retire` (with no automatic cold eviction). Underlying physical hot/sleeping transitions are 100% transparent to callers**.
 
 - **No `pause`/`resume` control APIs exposed, and no distributed Machine lease refcount table maintained**:
-  - Any access calls `acquire(machine_ref)`, which transparently wakes a sleeping instance and updates `voltagent_machines.last_used_at`;
-  - While holding a `MachineLease`, the Worker runs a periodic in-memory keepalive to renew the backend's inactivity timeout;
-  - `release(lease)` only stops this caller's keepalive and closes the local client and `tunnel_id` (at most sending an optional best-effort `idle` hint to backends that support safe cooperative hinting; **never forces a hard `pause`**);
-  - **Only a single physical idle-sleep TTL (minute-scale) exists system-wide**: once all concurrent callers release or a Worker crashes and nobody renews the keepalive, the instance automatically sleeps (releasing CPU/memory while preserving `$HOME` and `/workspace`, with logical status remaining `active`);
-  - **Honest error on unilateral external reclamation (`MachineLostError`)**: if an external cloud provider unilaterally purges a long-paused instance (e.g., E2B exceeding its 30-day pause retention limit, or a managed sandbox provider returning a permanent expiry / `NotFound` error), `acquire()` honestly raises `MachineLostError` instead of silently fabricating a blank machine, allowing the host or user to explicitly decide whether to rebuild.
+  - Any access calls `acquire(machine_ref)`, transparently waking a sleeping `managed` instance and updating `voltagent_machines.last_used_at`;
+  - While holding a `MachineLease`, the Worker runs a periodic in-memory keepalive to refresh the backend's inactivity timeout (or `last_used_at`);
+  - `release(lease)` stops only this caller's keepalive and closes local handles/tunnels — **never calling `sandbox.stop()` on `release()`**;
+  - Once all concurrent callers release (or a Worker crashes), physical sleep is governed by the backend's inactivity TTL or the Generalized Worker Idle Stopper while logical `status` remains `active`;
+  - Unilateral external cloud reclamation on a `managed` Machine raises **`MachineLostError`** (never silently fabricating a blank machine); transient reachability/auth errors on `attached` Machines raise **`MachineUnavailableError`**.
 
-All backends fit into one of three uniform physical dormancy patterns (see [07-machine-opensol-and-transport.md](./07-machine-opensol-and-transport.md) §2.3 for the concrete 6-backend built-in `OpenSolMachineBackend` matrix; host-registered custom `MachineBackend` plugins follow the exact same rules):
+`sleep_behavior` is projected directly from OpenSOL `SandboxCapabilities.stop` (zero hand-maintained static tables):
 
-| Dormancy Pattern | Typical Backends | Execution & Keepalive Behavior |
+| OpenSOL `capabilities.sandbox.stop` | Unified `sleep_behavior` | `supports_keep_awake` | Physical Liveness & Dormancy Mechanism |
+| --- | --- | --- | --- |
+| `None` (including all `attached`) | **`never`** | `false` | Always-on / non-sleeping; `keep_awake` honestly returns `supported: false` |
+| `{"preserves_memory": true}` | **`hibernate_on_idle`** | `true` | Native memory-preserving hibernation (e.g., E2B `auto_pause`); `keep_awake` calls native `set_timeout` ([../opensol/README.md](../opensol/README.md) **O1**) |
+| `{"preserves_memory": false}` | **`ephemeral`** | `true` | Generalized Worker Idle Stopper scans `status = 'active' AND last_used_at < now() - idle_stop_ttl AND (awake_until IS NULL OR awake_until < now())` and invokes `sandbox.stop()` while leaving logical `status = 'active'` (`keep_awake` exempts from stopping until `awake_until`) |
+
+### 2.3 Optional Bounded `keep_awake` (Layer 1 Physical Liveness) and Static `MachineCapabilities`
+
+**Strict Layer-1 orthogonality**: `keep_awake` controls **Layer-1 physical sandbox liveness / dormancy** (preventing idle sleep/stop until `voltagent_machines.awake_until`), and is **strictly orthogonal to Layer-3 `ProcessManager`**. A sandbox does not need Layer-3 `ProcessManager` enabled to support `keep_awake`.
+
+- **Invocation surface**: Optional creation/fork/exec parameter (`keep_awake_seconds`), standalone endpoint `POST /v3/machines/{machine_id}/keep-awake`, and Agent tool `machine_keep_awake(duration_seconds, machine?)` (`0` cancels early; unsupported backends return `supported: false`).
+- **Mandatory guardrails**: Enforces `max_keep_awake_seconds` cap (e.g., default `1800–3600s`) and namespace quotas; single-machine or group `retire` immediately overrides `awake_until`.
+
+While hiding `start`/`stop` and exposing **no synchronous real-time physical online-state query**, VoltAgent projects immutable static **`MachineCapabilities`** directly from OpenSOL `.capabilities()` and (when Tier-2 daemon is enabled) `GET /v1/capabilities` on `GET /v3/machines/{machine_id}` and create/fork responses:
+
+```json
+{
+  "ownership_mode": "managed",
+  "sleep_behavior": "hibernate_on_idle",
+  "supports_keep_awake": true,
+  "default_idle_sleep_seconds": 300,
+  "max_keep_awake_seconds": 3600,
+  "fork_fidelity": "memory_and_fs",
+  "snapshot_fidelity": "memory_and_fs",
+  "exec": {
+    "supports_stdin": true,
+    "cancellation": "no_target_termination_guarantee"
+  },
+  "files": {
+    "enabled": true,
+    "mode": "rw",
+    "supports_list": true,
+    "via": "machine_daemon"
+  },
+  "processes": {
+    "enabled": false
+  },
+  "daemon": {
+    "enabled": true,
+    "supports_reverse_tunnel": true,
+    "supports_oar": true
+  },
+  "opensol_raw": {}
+}
+```
+
+When parsing OpenSOL capability trees, VoltAgent **never uses `extra="forbid"`**: fields introduced by newer `opensol` versions flow transparently into `opensol_raw`, while fields absent in older versions fail closed to `false`/`None`.
+
+### 2.4 Unified `Fork` Model, Pure Logical `Snapshot`, and Derivation Hygiene (LD-9 / LD-12)
+
+#### 1) Implementation-Agnostic Logical Derivation Graph
+
+VoltAgent models **live `Fork`** and **`Snapshot`** as two forms of one unified logical derivation system without coupling the conceptual model to any specific filesystem packaging or CoW mechanism:
+
+- **Live `Fork` (`Machine A -> Machine B`)**: Directly derives a new mutable `Machine B` from mutable `Machine A` (`parent_machine_id = A`).
+- **Logical `Snapshot` (`Machine A -> Snapshot S -> 0..N Machine`)**: An **immutable logical fork point** derived from `Machine A`, decoupled from `Machine A`'s lifetime and reusable 1:N to derive new `Machine`s (`base_snapshot_id = S`) as template baselines or rollback checkpoints.
+
+```text
+Unified Logical Derivation Graph (Implementation-Agnostic):
+  Machine A ──[fork]──────────────────────> Machine B (mutable, parent_machine_id = A)
+  Machine A ──[snapshot (immutable point)]─> Snapshot S (immutable logical point, decoupled from A)
+                                               └──[create / fork]──> Machine C, D, ... (base_snapshot_id = S)
+```
+
+Whether a given backend realizes `Fork` / `Snapshot` via native cloud sandbox cloning/templates or degrades to CoW / filesystem packaging on backends lacking native primitives is strictly a backend-internal detail outside VoltAgent's conceptual definition.
+
+#### 2) Honest `ForkFidelity` Contract
+
+Both `POST /v3/machines/{machine_id}/fork` and `POST /v3/machines/{machine_id}/snapshots` share the same honest **`ForkFidelity`** contract:
+
+| `ForkFidelity` | Logical State Preserved | Explicitly Not Preserved |
 | --- | --- | --- |
-| **Always-on / Non-sleeping (`sleep_behavior = none`)** | `local` (Landlock dirs), `ssh` | No physical sleep/stop state; `acquire` validates target reachability and `release` closes local handles |
-| **Native idle-sleep TTL (`native_idle_ttl = true`)** | `e2b` (`auto_pause` full memory freeze), managed cloud gateways with native inactivity timers | `acquire` transparently wakes the instance and attaches an in-memory `_keepalive` coroutine to refresh the provider's inactivity TTL while leased; `release` stops `_keepalive` and delegates sleep to the provider's native TTL |
-| **Generalized Worker Idle Stopper (`native_idle_ttl = false`, stop supported)** | `docker`, `openshell`, Kubernetes `agent-sandbox` | `acquire` transparently starts stopped instances and `_keepalive` periodically refreshes `voltagent_machines.last_used_at`; a background Worker sweep queries `status = 'active' AND last_used_at < now() - idle_stop_ttl AND (awake_until IS NULL OR awake_until < now())` and calls `stop` while leaving logical `voltagent_machines.status = 'active'` (rare `acquire`/`stop` races retry once) |
+| **`memory_and_fs`** | Full running memory, processes, and disk state (backends with native full-state derivation) | Worker in-memory credentials and revoked prior `TransportTunnel`s |
+| **`filesystem_only`** | Workspace disk state only (no memory or running processes) | Memory state, running processes, OAR private session dirs, and tunnel tokens |
+| **`none`** | Derivation unsupported (e.g., `attached` external hosts) | Fails closed with `400 unsupported` |
 
-### 2.3 Optional Bounded Keep-Awake (`keep_awake`)
+- Both endpoints accept optional `fidelity: "auto" | "memory_and_fs" | "filesystem_only"` (default `"auto"`):
+  - `"auto"` selects the backend's best supported fidelity and explicitly reports **`actual_fidelity`** in the response;
+  - Requesting a fidelity unsupported by the backend **fails closed with `400 unsupported`** — never silently downgrading.
 
-Phase 1 **does not expose physical sleep/restart awareness and provides no read-only synchronous live runtime-status query API**. Each backend's static capabilities (`sleep_behavior: none | freeze_memory | terminate_processes`, `default_idle_sleep_seconds`, `supports_keep_awake`, `max_keep_awake_seconds`) can be supplied to the model alongside mount descriptions. For workloads that need asynchronous background processes (builds, test suites, temporary servers), VoltAgent provides only one minimalist **optional bounded keep-awake (`keep_awake`)** primitive:
+#### 3) Unified Creation Source, Config Evolution, and Derivation Hygiene Guardrails
 
-- **Unified semantics**: Until `voltagent_machines.awake_until` expires, the backend will not trigger physical sleep/stop, guaranteeing continuous CPU execution so async background processes keep running;
-- **Invocation surface**: Exposed as an optional Direct API parameter (`keep_awake_seconds`), a standalone endpoint `POST /v3/machines/{machine_id}/keep-awake`, and an optional model-facing tool `machine_keep_awake(duration_seconds, machine?)` (passing `0` cancels early; unsupported backends honestly return `supported: false`);
-- **Backend implementation & hard guardrails**: Backends with native inactivity timeouts (e.g., E2B) extend their native timeout via `set_timeout` / keepalive sweeps; backends managed by the Generalized Worker Idle Stopper (e.g., Docker, OpenShell, Kubernetes `agent-sandbox`) check `awake_until` and skip stopping; custom backends extend native timers or rely on lightweight Worker sweeps until `awake_until`; non-sleeping backends (`local`, `ssh`) are no-ops;
-- **Mandatory upper bound & retirement precedence**: Must enforce a hard `max_keep_awake_seconds` cap (e.g., default 1800-3600s) and namespace quotas; as soon as the `ResourceGroup` or the `Machine` itself is retired, destruction proceeds immediately regardless of `awake_until`.
-
-### 2.4 Configuration Version Evolution, Single-Machine Retirement, and `Snapshot` Decoupling (LD-9 / LD-12)
-
-- **Routine config publishes do not recreate existing `Machine`s**: Newly created `Machine`s are seeded from the requested `snapshot_ref` (recorded factually in `voltagent_machines.base_snapshot_id`); already-active `Machine`s are never forcibly recreated on routine config updates so in-progress `/workspace` files remain protected;
-- **Explicit Machine rebuild / rotation**: Whether an existing `Machine` should be rebuilt onto a newer `Snapshot` or base image is a host-side policy decision (hosts can compare `voltagent_machines.base_snapshot_id` against their current target snapshot or react to an explicit "Rebuild Machine" action). When rebuilding, the host explicitly retires the old `Machine` (`POST /v3/machines/{machine_id}/retire`), creates a replacement `Machine` with the new `snapshot_ref`, and updates `voltagent_thread_machines` mounts;
-- **Transparent context notification & `Snapshot` hygiene**: Whenever a single `Machine` is explicitly retired, replaced, or unilaterally lost by the underlying cloud (`MachineLostError`), affected `Thread`s receive a clear notification in context or an explicit error (see [02-agent-loop.md](./02-agent-loop.md) §2.2; if that `Machine` also hosted a `machine_local` OAR Checkpoint, the Checkpoint pointer is invalidated and rebuilt via `Channel Replay Projection`). In addition, `Snapshot` capture (`POST /v3/machines/{machine_id}/snapshots`) strictly excludes per-`Thread` isolated OAR harness session directories (`/var/lib/voltagent/harness-sessions/*`, see [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) §3.4) so private conversation state never leaks into shared Agent templates.
+- **Unified `source` field on creation**: `CreateMachineRequest` uses a single structured `source` field:
+  ```python
+  MachineSource = (
+      {"kind": "machine", "machine_id": str, "fidelity": "auto" | "memory_and_fs" | "filesystem_only"}
+      | {"kind": "snapshot", "snapshot_id": str}
+      | None  # Clean initial environment
+  )
+  ```
+- **Non-cascading provenance**: `voltagent_machines` records factual provenance `parent_machine_id: str | None` and `base_snapshot_id: str | None` (non-cascading; destroying a source `Machine` or deleting a `Snapshot` never breaks derived `Machine`s).
+- **Routine config publishes never recreate active `Machine`s**: Rotating a `Machine` to a newer `Snapshot` is always an explicit host decision (`retire` old + `create` with `source={"kind": "snapshot", "snapshot_id": ...}` + update mounts).
+- **Full-state derivation hygiene guardrails**:
+  1. Before executing a `memory_and_fs` `fork` or `Snapshot`, Worker checks daemon active state (`GET /v1/state`): if an active OAR Turn holds a `TransportTunnel`, the request fails closed with **`409 machine_busy`** by default;
+  2. When Worker first takes over a `memory_and_fs`-derived child `Machine` with a Tier-2 daemon, it immediately invokes **`POST /v1/reset-ephemeral`** ([07-machine-opensol-and-transport.md](./07-machine-opensol-and-transport.md) §3.2) to revoke cloned tunnel tokens, terminate any cloned OAR child process groups, and purge inherited `<OARSessionsRoot>/*` directories so the child never inherits another `Thread`'s `machine_local` Checkpoint;
+  3. Any `filesystem_only` derivation strictly excludes OAR per-`Thread` session directories and `<runtime_dir>/tunnels/*`;
+  4. When a `Machine` is retired, detached, replaced, or lost (`MachineLostError`), affected `Thread`s receive explicit state notification (and any invalidated `machine_local` OAR Checkpoint rebuilds cleanly via `Channel Replay Projection`, [02-agent-loop.md](./02-agent-loop.md) §2.3).
 
 ---
 
-## 3. `Thread <-> Machine` M:N Mounting and Multi-Agent Collaboration Model
+## 3. `Thread <-> Machine` M:N Mounting, Stable Tools, and Prompt State Injection
 
-`voltagent_thread_machines(thread_id, machine_id, alias, is_default, is_execution_host, permissions: rw | ro, mounted_at)` covers all topologies (`0`, `1:1`, `1:N`, `N:1`, and `M:N`) with a single join table (`is_execution_host` designates the sole `rw` host machine for `machine_local` OAR harnesses; see [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) §3.4):
+`voltagent_thread_machines(thread_id, machine_id, alias, is_default, is_execution_host, permissions: rw | ro, mounted_at)` covers all topologies (`0`, `1:1`, `1:N`, `N:1`, and `M:N`) with a single join table (`is_execution_host` designates the sole `rw` host machine for `machine_local` OAR harnesses; see [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) §3.4).
 
-### 3.1 Zero-Friction LLM Tool Ergonomics and Lazy Per-Machine `acquire`
+### 3.1 Stable Tool Definitions, Prompt State Delta Injection, and Lazy Per-Machine `acquire`
 
-1. **Adaptive tool surface by mount count**:
-   - **0 mounts**: Shell and file tools are not exposed; if auto-provisioning on demand is enabled in config, the first shell tool call lazily creates 1 `Machine` in the same `ResourceGroup` with `alias = "default"` and `is_default = true` and mounts it;
-   - **1 mount (95% of common cases)**: Tool calls omit the `machine` parameter and automatically route to the `is_default = true` `Machine`;
-   - **2+ mounts**: The system prompt lists every mounted `Machine`'s `alias`, summary, and read/write permissions (`rw | ro`), and tools accept an explicit `machine="<alias>"` parameter (defaulting to the default machine when omitted).
-2. **Lazy per-machine `acquire`**:
-   - When a `Thread` wakes into `running`, it **does not preemptively wake all of its mounted `Machine`s**; only when the current turn actually invokes a tool targeting a specific `Machine` does it call `acquire(machine_ref)` (transparently waking the backend and starting in-memory keepalive) and establish a dedicated reverse tunnel;
-   - On turn completion or cancellation, `release(lease)` is called for all acquired machines to stop this turn's keepalive and close local clients/tunnels (physical sleep is left to the backend's inactivity TTL).
+1. **Declarative capability tool catalog — frozen `tools` JSON Schema per session (Prompt Cache preservation)**:
+   - VoltAgent maps OpenSOL capability facets declaratively into canonical tool families (shared across Worker-hosted `pydantic-ai` loops and OAR `/mcp/runtime`):
+     - **Execution (OpenSOL Layer 2)**: `machine_exec` (`remote_machine_exec`);
+     - **Workspace files (`kapy daemon` `/v1/files/*` or OpenSOL `Connection.transfer`)**: `machine_files_{list,read,write}`;
+     - **Layer-1 liveness & derivation (OpenSOL Layer 1)**: `machine_keep_awake`, `machine_fork`, `machine_snapshot`;
+     - **Background processes & terminals (OpenSOL Layer 3, registered per capability facet)**: `machine_process_{spawn,inspect,wait,list,input,signal,kill,output_read}`, `machine_terminal_{screen,tail}`.
+   - For an active `Thread` / `Checkpoint` session, once the initial `tools` definitions (determined by `runtime_config.tool_policies` and enabled capability families) are established, **the `tools` JSON Schema sent to the LLM remains frozen and stable** — VoltAgent **does not** dynamically add/remove tool definitions or rewrite parameter `enum`s when mounts are added/removed, permissions toggle between `rw` and `ro`, or a `Machine` is retired/detached/lost. This preserves byte-stable `system + tools` prefixes for Anthropic/OpenAI/Gemini **KV Prompt Cache** hit rates and prevents historical tool calls from referencing vanished tools.
+2. **Runtime mount & capability changes -> `<machine_state_update>` Prompt delta injection**:
+   - Each `Thread` records **`last_machine_state_digest`** (a canonical digest of all mounted `(machine_id, alias, is_default, permissions, ownership_mode, status, capabilities)`) in Checkpoint metadata.
+   - On the **first mounted turn** or whenever the digest changes (mount/unmount, `rw`/`ro` change, `retire`/`detached`/`lost`, newly forked machine mounted), VoltAgent appends a concise structured state update block to the current turn input without mutating the system prompt prefix or `tools` JSON:
+     ```xml
+     <machine_state_update reason="mount_changed">
+     Current mounted machines:
+     - alias="dev" (default, rw, managed): sleep=hibernate_on_idle, keep_awake(max=3600s), fork=memory_and_fs, snapshot=memory_and_fs, exec(stdin=true), files=rw, processes=disabled
+     - alias="docs" (ro, attached): sleep=never, keep_awake=unsupported, fork=none, snapshot=none, exec(stdin=true), files=ro, processes=disabled
+     Removed since last turn:
+     - alias="tmp-gpu" (retired)
+     </machine_state_update>
+     ```
+   - **Zero tokens injected when unchanged.**
+   - **Fail-closed runtime enforcement**: Even if the LLM ignores the state update and calls an unsupported operation or writes to an `ro` mount, the runtime strictly validates `machine.capabilities ∩ mount.permissions ∩ tool_policies` and returns a clear machine-readable error (e.g., `capability_unsupported: fork(memory_and_fs) is not supported on alias="docs" (fork_fidelity=none)`).
+   - **Ergonomic addressing**: Tools omit `machine` to target the `is_default = true` mount (defaulting to the single mount when only 1 exists) or pass `machine="<alias>"` for multi-machine mounts; 0-mount auto-provisioning (when enabled in config) lazily creates 1 same-group `managed` `Machine` (`alias = "default"`, `is_default = true`) on first demand.
+3. **Lazy per-machine `acquire`**:
+   - Waking a `Thread` into `running` **never preemptively wakes all mounted `Machine`s**; `acquire(machine_ref)` runs lazily only when a tool actually targets that `Machine`;
+   - On turn completion or cancellation, `release(lease)` stops this turn's keepalive and closes local clients/tunnels without forcing physical stop.
 
 ### 3.2 Security and Concurrency Boundaries for Multiple `Thread`s Sharing One `Machine`
 
 1. **Single-owner ownership and cross-group mount red lines (default same-group hard isolation + explicit opt-in cross-group mount)**:
-   - **Unique owner `ResourceGroup` (preserving group-wide synchronous lifecycle)**: Every `Machine` strictly belongs to a single owner `voltagent_machines.resource_group_id`. When a borrowing `ResourceGroup` is retired, it only detaches mounts (`DELETE FROM voltagent_thread_machines`) and **never destroys** the external owner's `Machine`. Only when the owner `ResourceGroup` is retired (or on explicit single-machine `retire`) is the physical `Machine` destroyed, forcefully detaching all `voltagent_thread_machines` pointing to it (including cross-group borrowers, reusing the §2.4 retirement notification mechanism);
-   - **Default same-group hard isolation (`allow_cross_group_mount = false`)**: All standard ephemeral/private `Machine`s default to `allow_cross_group_mount = false`, enforcing `thread.resource_group_id == machine.resource_group_id` at the VoltAgent DB layer (violations return `403`);
-   - **Controlled explicit cross-group mount (`allow_cross_group_mount = true`)**: Only when the host explicitly declares `allow_cross_group_mount = true` when creating a long-lived shareable/persistent `Machine` may the host -- after performing its own authorization checks -- mount it across groups onto `Thread`s in other `ResourceGroup`s within the **same `namespace`** (`thread.namespace == machine.namespace`, supporting `rw | ro`). The LLM cannot initiate cross-group mounts on its own, and lazy default machine creation always provisions inside `thread.resource_group_id`;
-   - **Billing attribution**: `Machine` usage during cross-group borrowing (reported via `TelemetrySink`) is uniformly attributed to the `Machine`'s owner `ResourceGroup` and `namespace`.
+   - **Unique owner `ResourceGroup`**: Every `Machine` belongs to strictly one owner `voltagent_machines.resource_group_id`. Retiring a borrowing `ResourceGroup` only detaches mounts (`DELETE FROM voltagent_thread_machines`) and **never destroys or detaches** the external owner's `Machine`. Retiring the owner `ResourceGroup` or the individual `Machine` destroys (`managed`) or detaches (`attached`) the `Machine` and forcefully detaches all mounts pointing to it (including cross-group borrowers);
+   - **Default same-group hard isolation (`allow_cross_group_mount = false`)**: Standard ephemeral/private `Machine`s enforce `thread.resource_group_id == machine.resource_group_id` at the DB layer (`403` on violation);
+   - **Controlled explicit cross-group mount (`allow_cross_group_mount = true`)**: Allowed only when explicitly opted in at creation time within the **same `namespace`** (`thread.namespace == machine.namespace`, `rw | ro`) under host authorization. Agents cannot initiate cross-group mounts or cross-group forks;
+   - **Billing attribution**: `Machine` usage reported via `TelemetrySink` is attributed to the `Machine`'s owner `ResourceGroup` and `namespace`.
 2. **Shared-container trust domain and command/tunnel isolation**:
-   - Every `(thread, machine)` execution allocates an isolated `TransportTunnel` (`tunnel_id` + 256-bit `tunnel_token` scoped per process under Landlock on Linux) and an isolated process group / OAR runner session (with zero shared job-queue or terminal-multiplexer coupling; see [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) §1, §3.4): when `Thread` A is `force`-cancelled, the Worker terminates only `Thread` A's active process group and deletes its `tunnel_id`, **never interfering with `Thread` B's active execution or tunnels on the same `Machine`**;
-   - However, processes and filesystems inside the same Linux container / OS UID share OS-level visibility: sharing a `Machine` is appropriate only for **same-trust-domain collaboration** (e.g., main agent + delegated subagent working in the same repository, or same-namespace collaborative group chat). If multiple agents hold vastly different external privileges and require strong isolation, they should mount separate `Machine`s by default.
-3. **`Snapshot` and image consistency**:
-   - A single physical VM/container can only be initialized from one base image / `Snapshot`; `Thread`s sharing a `Machine` share its environment and `/workspace`. If two agents depend on mutually incompatible toolchain images, each should use its own `Machine` (and exchange files via the §4 Artifact Bus).
+   - Every `(thread, machine)` execution allocates an isolated `TransportTunnel` (`tunnel_id` + 256-bit `tunnel_token` written `0600` to `<runtime_dir>/tunnels/<tunnel_id>/token`, indexed only by SHA-256 hash) and an isolated Unix process group (`Setpgid`) / OAR runner session ([06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) §1, §3.4): `force`-cancelling `Thread` A terminates only `Thread` A's process group and deletes its `tunnel_id`, **never interfering with `Thread` B on the same `Machine`**;
+   - Processes inside the same OS container/UID share OS-level visibility; sharing one `Machine` is appropriate only for **same-trust-domain collaboration**. Agents requiring strong privilege isolation must mount separate `Machine`s.
+3. **Environment consistency**:
+   - A single `Machine` shares one OS image and `/workspace`. Incompatible toolchains should run on separate `Machine`s and exchange files via §4.
 4. **Concurrent read/write control**:
-   - Mounts support declaring `permissions = "ro"` (e.g., a code-review or audit agent mounting a shared `Machine` read-only, enforced by the tool layer and backends supporting Landlock / read-only policies);
-   - `voltagent_machines.access_mode` supports `concurrent` (default, allowing parallel read/write on the same machine, e.g., one agent editing code while another analyzes logs) and `exclusive_shell` (optional, serializing shell commands on the same machine to prevent file overwrites).
+   - Mounts support `permissions = "ro"` (enforced fail-closed by the tool layer, daemon `files_mode = "ro"`, and read-only policies);
+   - `voltagent_machines.access_mode` supports `concurrent` (default) and `exclusive_shell` (serializing shell execution on the same `Machine`).
 
 ---
 
-## 4. Cross-`Machine` File Collaboration (Artifact / File Bus)
+## 4. Layered File Transfer: `ArtifactStore` Bus × OpenSOL `Connection.transfer` × Machine Daemon File Surface
 
-When two agents each mount separate `Machine`s (e.g., across different `ResourceGroup`s without explicit cross-group mounting, or an agent collaborating with an external orchestrator node), file transfer goes uniformly through the **`ArtifactStore` SPI** ([05-interfaces.md](./05-interfaces.md) §3) using **immutable managed file references (generic Artifact URIs, such as S3/MinIO URIs in standalone mode or a host-customized scheme)**:
+File movement across VoltAgent is cleanly split into **object bus** vs. **sandbox last-mile transport** (complementary layers, not competing replacements):
 
-1. **Artifact upload**: Agent A uploads files as immutable managed objects through `ArtifactStore` via `reply_to(..., attachments=["/workspace/report.pdf"])` or a file upload tool, obtaining a generic `artifact_uri` (e.g., `artifact://<id>` or a host-defined prefix);
-2. **Metadata envelope transfer**: `MessageEnvelope.content.attachments` carries only immutable references and metadata (`uri`, `name`, `mime`, `size`; binary data is never stored in VoltAgent PostgreSQL);
-3. **On-demand pull**: Agent B (or an external orchestrator node) pulls the file on demand into its own `Machine` via a pre-signed download URL from `ArtifactStore`.
+| Scenario | Primary Carrier | Last-Mile Pathway (Capability-Routed) |
+| --- | --- | --- |
+| **Cross-`Machine` file transfer / Agent attachments / large files** | **`ArtifactStore` SPI** ([05-interfaces.md](./05-interfaces.md) §3) carrying immutable `artifact://` references & metadata (`uri`, `name`, `mime`, `size`; never binary blobs in PG/Redis) | 1. **Preferred (large files / Tier-2 daemon or direct storage egress)**: Direct pre-signed URLs from inside the sandbox, or unbuffered streaming via `kapy daemon` Reverse-H2 `/artifacts/*` (zero Worker memory buffering);<br/>2. **Pure OpenSOL air-gapped / daemonless sandbox**: Worker streams directly between **OpenSOL `Connection.{download,upload}_file` / `{export,import}_archive`** ([../opensol/README.md](../opensol/README.md) **O4**) and `ArtifactStore` |
+| **Interactive workspace browsing & editing (`files/{list,read,write,upload,download}`)** | Live workspace operation (does not persist to `ArtifactStore`) | 1. **Tier-2 daemon (`packages/voltagent-machine/files`) enabled**: Uses `/v1/files/*` (full `list`, bounded `offset`/`limit` preview, `write`/`upload`/`download`, and `os.Root` symlink-escape protection);<br/>2. **No Tier-2 daemon**: If OpenSOL `Connection` declares `transfer.file`, provides capability-gated single-file read/write/upload/download and honestly declares `capabilities.files.supports_list = false` |
 
 ---
 
 ## 5. Standalone Reverse-H2 Transport (`TransportTunnel`) and Zero-Secrets-at-Rest Memory Model (LD-5 / LD-6 / LD-13)
 
-1. **Dedicated pure Reverse-H2 transport**: VoltAgent isolates all Machine-to-Worker reverse communication into a standalone, host-agnostic **`Machine Reverse-H2 Transport`** layer (`TransportTunnel`, strictly scoped to transport, local proxying, streaming files, and OAR control; full wire protocol, loopback TCP/UDS listeners, MCP-over-Tunnel, and OAR integration are detailed in [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) §1-2). The lease-holding `voltagent-worker` lazily dials an isolated `tunnel_id` per `(thread, machine)` to serve `/llm/*`, `/mcp/*`, `/artifacts/*`, and optional host-mounted `/host/*` routes inside the `Machine`; **Workers never expose any inbound listening ports**.
+1. **Dedicated pure Reverse-H2 transport**: VoltAgent isolates all Machine-to-Worker reverse communication into a standalone, host-agnostic **`Machine Reverse-H2 Transport`** layer (`TransportTunnel`, strictly scoped to transport, local proxying, optional streaming files, and optional OAR control; full wire protocol, loopback TCP/UDS listeners, MCP-over-Tunnel, and OAR integration are detailed in [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) §1–2). The lease-holding `voltagent-worker` lazily dials an isolated `tunnel_id` per `(thread, machine)` to serve `/llm/*`, `/mcp/*`, `/artifacts/*`, and optional host-mounted `/host/*` routes inside the `Machine`; **Workers never expose any inbound listening ports**.
 2. **Zero secrets at rest**: VoltAgent PostgreSQL and Redis strictly prohibit persisting any plaintext tokens, API keys, or signing keys.
-3. **Wake admission exchanges for short-lived in-memory credentials**: Before a Worker claims an `idle` / `interrupted` `Thread` to start a turn or execute an approved `PendingAction`, it must invoke the `AdmissionProvider` SPI (see [05-interfaces.md](./05-interfaces.md) §3) to obtain short-lived runtime credentials with a 15-30 minute TTL. These reside exclusively in Worker process memory inside `TunnelContext` and are never written to `Machine` environment variables or disk; processes inside the `Machine` see only the ephemeral local `tunnel_token` bound to their `TransportTunnel`.
+3. **Wake admission exchanges for short-lived in-memory credentials**: Before a Worker claims an `idle` / `interrupted` `Thread` to start a turn or execute an approved `PendingAction`, it must invoke the `AdmissionProvider` SPI ([05-interfaces.md](./05-interfaces.md) §3) to obtain short-lived runtime credentials with a 15–30 minute TTL. These reside exclusively in Worker process memory inside `TunnelContext` and are never written to `Machine` environment variables or disk; processes inside the `Machine` see only the ephemeral local `tunnel_token` bound to their `TransportTunnel`.
 4. **Permanent denial vs. transient backoff**:
-   - `401 / 403 / 404` (revocation, invalid credentials, archived agent, tombstone): writes an `admission_denied(reason)` fact, marks pending `voltagent_inbox_deliveries` as `dropped(reason="admission_denied")`, clears `has_pending_work`, and releases the lease -- **never retrying infinitely**;
+   - `401 / 403 / 404` (revocation, invalid credentials, archived agent, tombstone): writes an `admission_denied(reason)` fact, marks pending `voltagent_inbox_deliveries` as `dropped(reason="admission_denied")`, clears `has_pending_work`, and releases the lease — **never retrying infinitely**;
    - `5xx` or timeout: schedules retries using bounded exponential backoff via `voltagent_threads.next_wake_at`.
-5. **Proactive renewal for long turns and dual-layer revocation**: Before a single turn approaches the credential TTL (e.g., 15 minutes), the Worker proactively renews and re-verifies permissions via `AdmissionProvider`, immediately issuing a `force` cancel and tearing down the `TransportTunnel` if renewal is denied. Simultaneously, `POST /v3/revocations` nudges the lease-holding Worker to re-verify/abort immediately, reinforced by real-time host-side authorization on every outbound call.
+5. **Proactive renewal for long turns and dual-layer revocation**: Before a single turn approaches the credential TTL (e.g., 15 minutes), the Worker proactively renews and re-verifies permissions via `AdmissionProvider`, immediately issuing a `force` cancel and tearing down the `TransportTunnel` if renewal is denied. Simultaneously, `POST /v3/revocations` nudges the lease-holding Worker to re-verify/abort immediately (and evicts pooled `AsyncBackend` handles bound to revoked credentials), reinforced by real-time host-side authorization on every outbound call.

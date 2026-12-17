@@ -31,7 +31,7 @@ apps/kapy/backend/
   - `ResourceGroup`：`create` / `get` / `update_credits` / `retire`
   - `Channel`：`create` / `get` / `patch` / `members` / `deliver` / `list_messages` / `search_messages` / `archive`
   - `Thread`：`create` / `get` / `events` / `mount_machine` / `unmount_machine` / `cancel` / `withdraw` / `compact` / `rebuild_context` / `resolve_action` / `archive`
-  - `Machine`：`create` / `list` / `get` / `exec` / `keep_awake` / `files/{list,read,write,upload,download}` / `create_snapshot` / `retire`
+  - `Machine`：`create`（统一 `source`）/ `list` / `get`（含静态 `capabilities`）/ `fork` / `exec` / `keep_awake` / `files/{list,read,write,upload,download}` / `create_snapshot` / `delete_snapshot` / `retire`
   - `Governance`：`tombstones` / `revocations` / `healthz`
 - **WebSocket 转发（`/api/stream` -> 外部 `WS /v3/stream`）**：
   - Vue 前端连接 `kapy-backend` 的 `WS /api/stream`（不直接暴露 `KAPY_VOLTAGENT_API_TOKEN` 给浏览器）；
@@ -47,7 +47,7 @@ apps/kapy/backend/
 | 表名（SQLModel） | 核心字段 | 职责 |
 | --- | --- | --- |
 | `kapy_providers` | `id` PK, `name` UNIQUE, `kind`, `base_url`, `api_key_ref`（`env://...` 或加密值）, `updated_at` | LLM Provider 配置 |
-| `kapy_machine_profiles` | `id` PK, `name` UNIQUE, `backend` (`local \| docker \| e2b \| openshell \| agent-sandbox \| ssh`), `config_json`, `default_spec_json`, `idle_stop_ttl_seconds`, `max_keep_awake_seconds`, `transport_dial_mode` | OpenSOL `MachineBackendProfile` 模板 |
+| `kapy_machine_profiles` | `id` PK, `name` UNIQUE, `backend`（开放字符串，直接对齐 OpenSOL `list_backends()`，无硬编码后端枚举）, `ownership_mode`（`managed \| attached`）, `opensol_config_json`, `default_sandbox_spec_json`, `opensol_connection_config_json`, `opensol_process_manager_config_json`, `daemon_dial_json`（`DaemonDialConfig`，不含 Landlock 字段）, `idle_stop_ttl_seconds`, `max_keep_awake_seconds` | 三段正交结构的 OpenSOL `MachineBackendProfile` 模板（见 [../voltagent/07-machine-opensol-and-transport.md](../voltagent/07-machine-opensol-and-transport.md) §2.1） |
 | `kapy_agents` | `id` PK, `name` UNIQUE, `provider_id` FK, `model`, `harness` (`pydantic_ai \| oar`), `machine_profile_id` FK (nullable), `system_prompt`, `tool_policies_json`, `active_snapshot_hash`, `status` | 简洁的 Kapy Agent 定义（创建 VoltAgent `Thread` 时作为不透明 `profile_id` 传入）；每次编辑重新计算确定性 `active_snapshot_hash`（`sha256`），下次 `wake-admission` 返回新 `config_hash` 与 `runtime_config` 即在 Turn 边界自然生效（**LD-9**） |
 | `kapy_channel_bookmarks` | `channel_id` PK, `resource_group_id`, `title`, `created_at`, `updated_at` | 极薄的前端侧边栏索引（仅存 `channel_id`/`resource_group_id` 与标题，**不存任何消息或事件**） |
 

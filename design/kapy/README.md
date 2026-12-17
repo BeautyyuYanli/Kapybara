@@ -15,7 +15,7 @@ Kapy（`apps/kapy/`）是一个**独立的前后端 Web 应用**（`FastAPI` 后
 
 | 维度 | Kapy 包含 | 明确排除（Non-Goals） |
 | --- | --- | --- |
-| **核心能力呈现** | 直接 1:1 呈现 VoltAgent 原语：`ResourceGroup`、`Channel`（1:1 & 多 Agent `@mention`）、`Thread`（`steer`/`cancel`/`withdraw`/`compact`/`rebuild-context`）、非阻塞 `PendingAction`、`Machine`（OpenSOL 挂载/`exec`/`files`/`keep-awake`/`snapshot`）、`WS /v3/stream` | 不在 Kapy 中二次造一套复杂产品概念，不向 Kapy DB 双写聊天消息正文或执行事件 |
+| **核心能力呈现** | 直接 1:1 呈现 VoltAgent 原语：`ResourceGroup`、`Channel`（1:1 & 多 Agent `@mention`）、`Thread`（`steer`/`cancel`/`withdraw`/`compact`/`rebuild-context`）、非阻塞 `PendingAction`、`Machine`（OpenSOL `managed`/`attached` 挂载/`exec`/`files`/`keep-awake`/`fork`/逻辑 `snapshot`）、`WS /v3/stream` | 不在 Kapy 中二次造一套复杂产品概念，不向 Kapy DB 双写聊天消息正文或执行事件 |
 | **用户与鉴权** | 单命名空间（默认 `namespace = "default"`）+ 简单单口令/Token 鉴权（本机开发可无鉴权） | 多租户工作空间、复杂 RBAC、OAuth 账号中心、`CallerScope`、KMS 密钥托管 |
 | **生态扩展** | 仅保留 Kapy 自身前后端 | IM 连接器矩阵（Telegram / Slack / Lark）、`packages/mcp_gateway`（已延后，见 [../memos/mcp-gateway-persistent-sessions.md](../memos/mcp-gateway-persistent-sessions.md)）、Temporal、`shellctl` |
 
@@ -37,7 +37,7 @@ flowchart TB
 
     subgraph VoltApp["apps/voltagent（独立运行时服务 · 独立 PG & Redis · API v3）"]
         GW["apps/voltagent/server (VOLTAGENT_MODE=gateway | all)<br/>FastAPI: /v3/* + WS /v3/stream"]
-        WK["apps/voltagent/server (VOLTAGENT_MODE=worker | all)<br/>加载 packages/kapy_integration (VOLTAGENT_INTEGRATION=kapy)<br/>OpenSolMachineBackend (packages/opensol)"]
+        WK["apps/voltagent/server (VOLTAGENT_MODE=worker | all)<br/>加载 packages/kapy_integration (VOLTAGENT_INTEGRATION=kapy)<br/>OpenSolMachineRuntime (packages/opensol)"]
         VDB[("VoltAgent 独立 PostgreSQL<br/>SQLModel + Alembic · 14 张运行时表")]
         VRD[("VoltAgent 独立 Redis / Valkey")]
 
@@ -61,7 +61,7 @@ flowchart TB
 | 服务 | 镜像 / 进程 | 专属依赖 |
 | --- | --- | --- |
 | **VoltAgent（`apps/voltagent/server`）** | FastAPI（`VOLTAGENT_MODE=all`，生产可拆 `gateway` + `worker`），配置 `VOLTAGENT_INTEGRATION=kapy` | 独立 VoltAgent PostgreSQL + 独立 VoltAgent Redis/Valkey + `packages/opensol` + （Tier 2）由 Kapy 打包的 Go `kapy` 二进制（`VOLTAGENT_MACHINE_DAEMON_BINARY=/usr/local/bin/kapy`、`VOLTAGENT_MACHINE_DAEMON_ARGS=daemon`） |
-| **`kapy` Machine 守护进程（`apps/kapy/daemon`）** | 静态 Go 二进制 `kapy`（入口 `kapy daemon`，独立镜像 `deploy/docker/kapy-machine.Dockerfile`） | 导入纯库 `packages/voltagent-machine`；容器与沙盒内运行的是 `kapy` 而非独立 `voltagent` 进程 |
+| **`kapy` Machine 守护进程（`apps/kapy/daemon`）** | 静态 Go 二进制 `kapy`（入口 `kapy daemon`，独立镜像 `deploy/docker/kapy-machine.Dockerfile`） | 导入纯库 `packages/voltagent-machine`（含 `/v1/capabilities`、`/v1/state`、`/v1/reset-ephemeral` 与可插拔 `files`/`oar`，不含 Landlock 与 `/v1/exec`）；容器与沙盒内运行的是 `kapy` 而非独立 `voltagent` 进程 |
 | **`kapy-backend`（`apps/kapy/backend`）** | FastAPI | 仅通过 `KAPY_VOLTAGENT_BASE_URL` + `KAPY_VOLTAGENT_API_TOKEN` 连接外部 VoltAgent（API v3）；独立轻数据库（SQLite 或独立 PostgreSQL DB） |
 | **`kapy-frontend`（`apps/kapy/frontend`）** | Vue 3 静态产物（开发期 `vite dev` 代理到 `kapy-backend`） | 仅连接 `kapy-backend` |
 

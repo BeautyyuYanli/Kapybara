@@ -92,7 +92,7 @@ Exposed to `voltagent-worker` (protected by `X-Inner-Api-Key`) as the Dify imple
    - Decrypts and validates the real-time `AgentDifyctlPatHealth` of the bound PAT;
    - Resolves the version policy (`upgrade_on_turn_boundary` vs. `pinned`, see §5) and loads the effective `AgentConfigSnapshot`.
 2. **Response contract**:
-   - Allowed: returns the effective `config_hash` (e.g., `AgentConfigSnapshot.id`), `runtime_config`, optional `snapshot_ref`, and short-lived runtime credentials with a 15-30 minute TTL (held exclusively in Worker memory); Dify tracks `env_generation` on `api` side per [../moved_from_voltagent/release-env-generation.md](../moved_from_voltagent/release-env-generation.md);
+   - Allowed: returns the effective `config_hash` (e.g., `AgentConfigSnapshot.id`), `runtime_config` (including optional default `Snapshot` creation `source`), and short-lived runtime credentials with a 15-30 minute TTL (held exclusively in Worker memory); Dify tracks `env_generation` on `api` side per [../moved_from_voltagent/release-env-generation.md](../moved_from_voltagent/release-env-generation.md);
    - Permanent denial (`401/403/404` + `reason`, such as `agent_pat_unhealthy` / `member_removed` / `agent_archived` / `tombstoned`): instructs the Worker to terminate and drop this delivery, never retrying indefinitely;
    - Transient error (`5xx`): retried by the Worker with bounded exponential backoff.
 
