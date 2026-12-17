@@ -21,8 +21,8 @@ import (
 	"github.com/coder/websocket"
 	"golang.org/x/net/http2"
 
-	"github.com/BeautyyuYanli/Kapybara/apps/voltagent/transportd/internal/proxy"
-	"github.com/BeautyyuYanli/Kapybara/apps/voltagent/transportd/internal/tunnel"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/proxy"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/tunnel"
 )
 
 func dialWorkerH2(t *testing.T, wsURL string, handler http.Handler) func() {

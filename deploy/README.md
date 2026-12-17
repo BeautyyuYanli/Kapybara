@@ -79,17 +79,22 @@ docker compose down -v
 
 ## Image & Isolation Verification
 
-Verify non-root execution, real Rust `opensol` + Go `voltagent-transportd`, zero-port Worker, and strict `kapy-backend` isolation:
+Verify non-root execution, real Rust `opensol` + Go `kapy` binary (packaged from `apps/kapy/daemon` + `packages/voltagent-transportd`, with no `voltagent-transportd` executable), zero-port Worker, and strict `kapy-backend` isolation:
 
 ```bash
 # Confirm fail-closed secret enforcement against .env.example (must exit non-zero)
 docker compose --env-file .env.example config
 
-# Confirm voltagent-worker runs non-root, imports real opensol + kapy SPI, and ships transportd
+# Confirm voltagent-worker runs non-root, imports real opensol + kapy SPI, and ships `kapy`
 docker compose exec voltagent-worker id -u
 docker compose exec voltagent-worker python -c \
   "import opensol, voltagent, kapy_integration; from voltagent.spi.loader import load_integration; print(load_integration('kapy').name)"
-docker compose exec voltagent-worker voltagent-transportd --help
+docker compose exec voltagent-worker kapy --help
+docker compose exec voltagent-worker kapy daemon --help
+
+# Build the standalone Kapy Machine sandbox image (runs `kapy daemon` inside containers)
+docker build -f deploy/docker/kapy-machine.Dockerfile -t kapy-machine:local .
+docker run --rm kapy-machine:local --help
 
 # Confirm kapy-backend has zero VoltAgent or kapy_integration packages installed
 docker compose exec kapy-backend python -c "import importlib.util; assert importlib.util.find_spec('voltagent') is None and importlib.util.find_spec('kapy_integration') is None; print('isolated')"

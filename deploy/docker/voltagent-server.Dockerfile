@@ -1,24 +1,28 @@
 # syntax=docker/dockerfile:1.7
 # Production multi-stage image for voltagent-migrate, voltagent-gateway, and voltagent-worker.
-# Compiles static Go voltagent-transportd and real Rust-backed opensol wheel (cp312-abi3),
-# installs voltagent-server + kapy-integration + opensol into /opt/venv with zero dev/build
-# toolchains in the final runtime layer, and runs as non-root UID 10001.
+# Compiles static Go `kapy` executable (apps/kapy/daemon embedding packages/voltagent-transportd)
+# and real Rust-backed opensol wheel (cp312-abi3), installs voltagent-server + kapy-integration +
+# opensol into /opt/venv with zero dev/build toolchains in the final runtime layer, and runs as
+# non-root UID 10001.
 
 # ---------------------------------------------------------------------------
-# Stage 1: Static Go voltagent-transportd builder (CGO_ENABLED=0)
+# Stage 1: Static Go `kapy` Machine executable builder (CGO_ENABLED=0)
 # ---------------------------------------------------------------------------
-FROM golang:1.25-alpine AS transportd-builder
+FROM golang:1.25-alpine AS kapy-daemon-builder
 
-WORKDIR /src/apps/voltagent/transportd
-COPY apps/voltagent/transportd/go.mod apps/voltagent/transportd/go.sum ./
+WORKDIR /src
+COPY packages/voltagent-transportd/go.mod packages/voltagent-transportd/go.sum /src/packages/voltagent-transportd/
+COPY apps/kapy/daemon/go.mod apps/kapy/daemon/go.sum /src/apps/kapy/daemon/
+WORKDIR /src/apps/kapy/daemon
 RUN go mod download
 
-COPY apps/voltagent/transportd/ ./
+COPY packages/voltagent-transportd/ /src/packages/voltagent-transportd/
+COPY apps/kapy/daemon/ /src/apps/kapy/daemon/
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath \
     -ldflags="-s -w" \
-    -o /out/voltagent-transportd \
-    ./cmd/voltagent-transportd
+    -o /out/kapy \
+    ./cmd/kapy
 
 # ---------------------------------------------------------------------------
 # Stage 2: Rust-backed opensol Python wheel builder (abi3-py312 on Debian trixie)
@@ -68,7 +72,7 @@ RUN uv venv --python /usr/local/bin/python3.12 /opt/venv \
 FROM python:3.12-slim-trixie AS runtime
 
 # Keep runtime state (/var/lib/voltagent/* and /var/run/voltagent) strictly outside
-# $HOME (/home/voltagent) and outside /tmp to satisfy Go voltagent-transportd startup
+# $HOME (/home/voltagent) and outside /tmp to satisfy Go `kapy daemon` startup
 # checks and per-thread Linux Landlock filesystem isolation.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -100,7 +104,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         /var/run/voltagent
 
 COPY --from=python-builder /opt/venv /opt/venv
-COPY --from=transportd-builder --chmod=0755 /out/voltagent-transportd /usr/local/bin/voltagent-transportd
+COPY --from=kapy-daemon-builder --chmod=0755 /out/kapy /usr/local/bin/kapy
 COPY --chown=voltagent:voltagent apps/voltagent/server/alembic.ini /app/apps/voltagent/server/alembic.ini
 COPY --chown=voltagent:voltagent apps/voltagent/server/migrations /app/apps/voltagent/server/migrations
 

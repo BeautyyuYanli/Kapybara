@@ -2,7 +2,7 @@
 
 Back to VoltAgent Overview: [README.md](./README.md) · Core Concepts: [concepts.md](./concepts.md) · Machine Abstraction: [04-machine-and-stub.md](./04-machine-and-stub.md) · Transport, MCP & OAR: [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) · Global Decision Ledger: [../decisions.md](../decisions.md) (Related: **LD-2 / LD-3 / LD-5 / LD-6 / LD-7 / LD-9 / LD-12 / LD-13**)
 
-> **Shared Scope**: This document specifies the **host-agnostic runtime implementations** built directly into the VoltAgent product and **shared by all hosts**: `OpenSolMachineBackend` (`packages/opensol`) and host-neutral Tier 2 `voltagent-transportd` / `voltagent-oar-runner` wiring. External host integration packages supply configuration profiles and ephemeral credentials via `AdmissionProvider` (and optionally register proprietary `MachineBackend` or `/host/*` plugins), without duplicating sandbox clients or reverse-tunnel daemons.
+> **Shared Scope**: This document specifies the **host-agnostic runtime implementations** built directly into the VoltAgent product and **shared by all hosts**: `OpenSolMachineBackend` (`packages/opensol`) and the reusable Go Machine library `packages/voltagent-transportd` (embedded by host-packaged Machine binaries such as Kapy's `kapy daemon`) / `voltagent-oar-runner` wiring. External host integration packages supply configuration profiles and ephemeral credentials via `AdmissionProvider` (and optionally register proprietary `MachineBackend` or `/host/*` plugins), without duplicating sandbox clients or reverse-tunnel internals.
 >
 > **Deferred Scope (`mcp_gateway`)**: Integrating `packages/mcp_gateway` is **explicitly out of current VoltAgent scope**. Worker-hosted `pydantic-ai` loops connect to configured upstream MCP servers directly via native MCP clients, and Tier 2 `/mcp/ext/*` proxying uses direct per-server forwarding inside `voltagent-worker`. Future adoption of `packages/mcp_gateway` is deferred until resident/persistent upstream session support lands (tracked separately in [../memos/mcp-gateway-persistent-sessions.md](../memos/mcp-gateway-persistent-sessions.md)).
 
@@ -14,11 +14,12 @@ Back to VoltAgent Overview: [README.md](./README.md) · Core Concepts: [concepts
 Host Control Plane (External Host Applications / Custom Clients)
   └── connects to VoltAgent via external HTTP (/v3/*) + WS (/v3/stream)
 
-VoltAgent Runtime Core & Shared Integrations (apps/voltagent/)
+VoltAgent Runtime Core & Shared Libraries
   ├── apps/voltagent/server (FastAPI + SQLModel/Alembic + Redis, uv + pyrefly)
   │     ├── OpenSolMachineBackend  ──> packages/opensol (Rust async core + Python Async* SDK; zero VoltAgent/DB deps)
   │     └── voltagent.spi.loader          ──> startup-configured SPI plugin (standalone | installed voltagent.integrations pkg | module:factory)
-  └── apps/voltagent/transportd           ──> independent Go static binary inside Machine (Reverse-H2 + proxy + files + OAR ctrl)
+  └── packages/voltagent-transportd       ──> pure Go library (Reverse-H2 + proxy + files + OAR ctrl; zero internal/ or cmd/)
+                                              embedded by host Machine executables (e.g. apps/kapy/daemon -> `kapy daemon`)
 ```
 
 Three strict boundary rules apply across every host:
@@ -115,10 +116,10 @@ Verified against [../../packages/opensol/crates/adapters/src/](../../packages/op
 
 Implementing [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) across `OpenSolMachineBackend` with host-neutral naming (uniform across every host deployment):
 
-### 3.1 Independent Go Daemon (`apps/voltagent/transportd`) & Per-OpenSOL-Backend Dial Matrix
+### 3.1 Reusable Go Library (`packages/voltagent-transportd`), Host Executables, & Per-OpenSOL-Backend Dial Matrix
 
-- **Independent Go Program (`apps/voltagent/transportd/`)**: Implemented in **Go** and compiled as a zero-dependency static binary (`CGO_ENABLED=0`) for minimal footprint inside any Linux container/microVM (`net/http` + `h2c` over WebSocket + `httputil.ReverseProxy{FlushInterval: -1}` + Linux Landlock syscalls). Provides Forward Control Plane (`/v1/tunnels`, streaming `/v1/files/*`, OAR runner launch/control) and dual Loopback TCP / UDS local reverse proxy; strictly excludes daemon-side job-queue APIs, terminal multiplexers, and host-specific business routes.
-- **Per-`Thread` OAR session isolation path**: `/var/lib/voltagent/harness-sessions/<thread_id>` (excluded from `Snapshot`, removed on `Thread` archive or `Machine` detach).
+- **Pure Go Library (`packages/voltagent-transportd/`)**: Implemented in **Go** as an importable library (zero `internal/` isolation and zero `cmd/` entrypoint) so host products package and ship their own branded static Machine executable (`CGO_ENABLED=0`) — for example, Kapy compiles `apps/kapy/daemon` -> `/usr/local/bin/kapy` (invoked as `kapy daemon` in `deploy/docker/kapy-machine.Dockerfile` and via `VOLTAGENT_TRANSPORTD_BINARY=/usr/local/bin/kapy` + `VOLTAGENT_TRANSPORTD_ARGS=daemon` on `voltagent-worker`). The library provides Forward Control Plane (`/v1/tunnels`, streaming `/v1/files/*`, OAR runner launch/control), dual Loopback TCP / UDS local reverse proxy (`httputil.ReverseProxy{FlushInterval: -1}`), `h2c` over WebSocket tunneling, Linux Landlock scoping, host-configurable env prefixes, and an optional `ExtraControlRoutes` hook; strictly excludes daemon-side job-queue APIs, terminal multiplexers, and vendor business routes.
+- **Per-`Thread` OAR session isolation path**: `/var/lib/voltagent/harness-sessions/<thread_id>` (or host default such as `/var/lib/kapy/harness-sessions/<thread_id>`; both excluded from `Snapshot`, removed on `Thread` archive or `Machine` detach).
 
 | OpenSOL Backend | `transport_dial_mode` | Worker Outbound Dial Target (Zero Worker Inbound Ports) |
 | --- | --- | --- |

@@ -1,7 +1,7 @@
-"""Async HTTP client for N2's Go ``voltagent-transportd`` Forward Control Plane.
+"""Async HTTP client for the Go ``packages/voltagent-transportd`` Forward Control Plane.
 
 Speaks the exact HTTP/SSE wire contracts implemented in
-``apps/voltagent/transportd``:
+``packages/voltagent-transportd`` (embedded by host executables such as ``kapy daemon``):
 - ``GET /healthz`` (unauthenticated)
 - ``POST /v1/tunnels``, ``DELETE /v1/tunnels/{id}``
 - ``GET /v1/files/list``, ``GET /v1/files/read``, ``PUT /v1/files/write``,

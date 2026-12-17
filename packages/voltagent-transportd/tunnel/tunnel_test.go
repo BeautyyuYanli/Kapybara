@@ -22,7 +22,7 @@ import (
 	"github.com/coder/websocket"
 	"golang.org/x/net/http2"
 
-	"github.com/BeautyyuYanli/Kapybara/apps/voltagent/transportd/internal/tunnel"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/tunnel"
 )
 
 // dialReverseH2Worker connects as a simulated voltagent-worker to

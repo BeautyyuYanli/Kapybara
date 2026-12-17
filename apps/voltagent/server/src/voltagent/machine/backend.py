@@ -130,7 +130,7 @@ class SnapshotError(MachineError):
 
 
 class TransportdError(MachineError):
-    """HTTP error returned by the Machine-side ``voltagent-transportd`` control plane."""
+    """HTTP error returned by the Machine-side transportd control plane."""
 
     default_code: ClassVar[str] = "transportd_error"
 
@@ -202,6 +202,7 @@ class MachineBackendProfile:
     local_root: str | None = None
     oar_sessions_root: str | None = None
     transportd_binary: str = "voltagent-transportd"
+    transportd_args: tuple[str, ...] = ()
     oar_runner_cmd: str = "voltagent-oar-runner"
     oar_landlock: bool = True
     readiness_timeout_seconds: float = 30.0

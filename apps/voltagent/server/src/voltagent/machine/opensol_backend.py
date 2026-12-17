@@ -1626,7 +1626,7 @@ class OpenSolMachineBackend:
                 if profile.control_port in used_ports:
                     raise MachineUnavailableError(
                         f"Requested local_uds control_port {profile.control_port} is already "
-                        "assigned to another managed voltagent-transportd instance",
+                        "assigned to another managed machine daemon instance",
                         details={"control_port": profile.control_port},
                     )
                 await anyio.to_thread.run_sync(
@@ -1643,6 +1643,7 @@ class OpenSolMachineBackend:
 
             cmd = [
                 profile.transportd_binary,
+                *profile.transportd_args,
                 "--control-listen",
                 f"127.0.0.1:{ctrl_port}",
                 "--control-token",
@@ -1677,7 +1678,7 @@ class OpenSolMachineBackend:
                 )
             except OSError as exc:
                 raise MachineUnavailableError(
-                    f"Failed to launch voltagent-transportd ({profile.transportd_binary!r}): {exc}"
+                    f"Failed to launch machine daemon ({profile.transportd_binary!r}): {exc}"
                 ) from exc
             finally:
                 os.close(stderr_fd)

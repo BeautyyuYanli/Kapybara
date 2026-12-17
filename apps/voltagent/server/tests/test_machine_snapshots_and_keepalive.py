@@ -112,10 +112,14 @@ def _setup_hygiene_source_tree(src: Path, outside_dir: Path) -> None:
     # Safe relative directory symlink inside workspace MUST be archived as symlink (not traversed).
     os.symlink("src", src / "src_alias")
 
-    # Excluded sensitive/private trees:
+    # Excluded sensitive/private trees (both generic voltagent and host kapy layouts):
     (src / "var" / "lib" / "voltagent" / "harness-sessions" / "th_1").mkdir(parents=True)
     (src / "var" / "lib" / "voltagent" / "harness-sessions" / "th_1" / "chat.db").write_text(
         "private-conversation", encoding="utf-8"
+    )
+    (src / "var" / "lib" / "kapy" / "harness-sessions" / "th_k1").mkdir(parents=True)
+    (src / "var" / "lib" / "kapy" / "harness-sessions" / "th_k1" / "chat.db").write_text(
+        "private-kapy-conversation", encoding="utf-8"
     )
     (src / "harness-sessions" / "th_2").mkdir(parents=True)
     (src / "harness-sessions" / "th_2" / "state.json").write_text("secret", encoding="utf-8")
@@ -126,6 +130,10 @@ def _setup_hygiene_source_tree(src: Path, outside_dir: Path) -> None:
     (src / "runtime" / "tunnels" / "tun_2").mkdir(parents=True)
     (src / "runtime" / "tunnels" / "tun_2" / "token").write_text(
         "tunnel-secret-2", encoding="utf-8"
+    )
+    (src / "run" / "kapy" / "tunnels" / "tun_k1").mkdir(parents=True)
+    (src / "run" / "kapy" / "tunnels" / "tun_k1" / "token").write_text(
+        "kapy-tunnel-secret", encoding="utf-8"
     )
     (src / "cache").mkdir()
     (src / "cache" / "tmp.bin").write_bytes(b"skip-me")
@@ -141,10 +149,12 @@ def _verify_hygiene_restored(dest: Path) -> None:
     assert os.readlink(dest / "src_alias") == "src"
 
     assert not (dest / "var" / "lib" / "voltagent" / "harness-sessions").exists()
+    assert not (dest / "var" / "lib" / "kapy" / "harness-sessions").exists()
     assert not (dest / "harness-sessions").exists()
     assert not (dest / "oar-sessions").exists()
     assert not (dest / "tunnels").exists()
     assert not (dest / "runtime" / "tunnels").exists()
+    assert not (dest / "run" / "kapy" / "tunnels").exists()
     assert not (dest / "cache").exists()
     assert not (dest / "pipe.fifo").exists()
 

@@ -25,10 +25,11 @@ Kapy（`apps/kapy/`）是一个**独立的前后端 Web 应用**（`FastAPI` 后
 
 ```mermaid
 flowchart TB
-    subgraph KapyApp["apps/kapy（独立前后端应用 · 独立 DB）"]
+    subgraph KapyApp["apps/kapy（独立前后端应用 + Machine 可执行体 · 独立 DB）"]
         FE["apps/kapy/frontend<br/>Vue 3 + Vite + TypeScript SPA<br/>4 个 VoltAgent 原生视图 + 极简配置页"]
         BE["apps/kapy/backend<br/>FastAPI + SQLModel/Alembic (uv + pyrefly)<br/>• /api/* & /api/stream (面向前端)<br/>• voltagent_client (纯外部 HTTP /v3/* + WS /v3/stream 客户端)<br/>• /internal/voltagent/* (供 kapy_integration 调用)"]
         KDB[("Kapy 独立数据库（可选）<br/>SQLModel + Alembic<br/>仅存 Providers / MachineProfiles / Agents / Bookmarks<br/>绝不双写 VoltAgent 消息或事件")]
+        KD["apps/kapy/daemon (Go -> kapy 可执行体)<br/>内嵌纯库 packages/voltagent-transportd<br/>容器与 Machine 内运行 kapy daemon"]
 
         FE <--> BE
         BE <--> KDB
@@ -39,17 +40,16 @@ flowchart TB
         WK["apps/voltagent/server (VOLTAGENT_MODE=worker | all)<br/>加载 packages/kapy_integration (VOLTAGENT_INTEGRATION=kapy)<br/>OpenSolMachineBackend (packages/opensol)"]
         VDB[("VoltAgent 独立 PostgreSQL<br/>SQLModel + Alembic · 14 张运行时表")]
         VRD[("VoltAgent 独立 Redis / Valkey")]
-        TD["apps/voltagent/transportd (Go)<br/>Tier 2 Machine 内守护进程"]
 
         GW <--> VDB
         GW <--> VRD
         WK <--> VDB
         WK <--> VRD
-        WK -. "Tier 2 Reverse-H2" .-> TD
     end
 
     BE -- "外部服务调用: HTTP /v3/* + WS /v3/stream<br/>Authorization: Bearer KAPY_VOLTAGENT_API_TOKEN" --> GW
     WK -- "SPI 出站 (packages/kapy_integration)<br/>POST /internal/voltagent/wake-admission" --> BE
+    WK -. "Tier 2 Reverse-H2 (kapy daemon)" .-> KD
 ```
 
 ---
@@ -60,7 +60,8 @@ flowchart TB
 
 | 服务 | 镜像 / 进程 | 专属依赖 |
 | --- | --- | --- |
-| **VoltAgent（`apps/voltagent/server`）** | FastAPI（`VOLTAGENT_MODE=all`，生产可拆 `gateway` + `worker`），配置 `VOLTAGENT_INTEGRATION=kapy` | 独立 VoltAgent PostgreSQL + 独立 VoltAgent Redis/Valkey + `packages/opensol` + （Tier 2）Go `apps/voltagent/transportd` |
+| **VoltAgent（`apps/voltagent/server`）** | FastAPI（`VOLTAGENT_MODE=all`，生产可拆 `gateway` + `worker`），配置 `VOLTAGENT_INTEGRATION=kapy` | 独立 VoltAgent PostgreSQL + 独立 VoltAgent Redis/Valkey + `packages/opensol` + （Tier 2）由 Kapy 打包的 Go `kapy` 二进制（`VOLTAGENT_TRANSPORTD_BINARY=/usr/local/bin/kapy`、`VOLTAGENT_TRANSPORTD_ARGS=daemon`） |
+| **`kapy` Machine 守护进程（`apps/kapy/daemon`）** | 静态 Go 二进制 `kapy`（入口 `kapy daemon`，独立镜像 `deploy/docker/kapy-machine.Dockerfile`） | 导入纯库 `packages/voltagent-transportd`；容器与沙盒内运行的是 `kapy` 而非 `voltagent-transportd` |
 | **`kapy-backend`（`apps/kapy/backend`）** | FastAPI | 仅通过 `KAPY_VOLTAGENT_BASE_URL` + `KAPY_VOLTAGENT_API_TOKEN` 连接外部 VoltAgent（API v3）；独立轻数据库（SQLite 或独立 PostgreSQL DB） |
 | **`kapy-frontend`（`apps/kapy/frontend`）** | Vue 3 静态产物（开发期 `vite dev` 代理到 `kapy-backend`） | 仅连接 `kapy-backend` |
 

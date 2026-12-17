@@ -178,7 +178,8 @@ services:
       VOLTAGENT_WORKER_CONCURRENCY: ${VOLTAGENT_WORKER_CONCURRENCY:-8}
       VOLTAGENT_WORKER_DRAIN_GRACE_SECONDS: "35"
       VOLTAGENT_WORKER_HEALTH_FILE: /var/run/voltagent/worker-healthy
-      VOLTAGENT_TRANSPORTD_BINARY: /usr/local/bin/voltagent-transportd
+      VOLTAGENT_TRANSPORTD_BINARY: /usr/local/bin/kapy
+      VOLTAGENT_TRANSPORTD_ARGS: daemon
       VOLTAGENT_MACHINE_LOCAL_ROOT: /var/lib/voltagent/machines
       VOLTAGENT_MACHINE_OAR_SESSIONS_ROOT: /var/lib/voltagent/harness-sessions
       KAPY_INTEGRATION_BASE_URL: http://kapy-backend:8001

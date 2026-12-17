@@ -10,12 +10,12 @@
 
 Verifies a running production Compose stack strictly through the public Nginx edge
 (`http://<host>:<port>`) plus Docker topology, isolation, artifact-volume sharing,
-and Go `voltagent-transportd` / zero-port Worker invariants via `docker inspect` /
-`docker exec`:
+and Go `kapy daemon` (embedding `packages/voltagent-transportd`) / zero-port Worker
+invariants via `docker inspect` / `docker exec`:
 1. Topology & isolation invariants (7 healthy services, 2 exited-0 migration jobs,
    non-root runtimes, zero dev/build toolchains, zero-port `voltagent-worker`,
-   real `opensol` + `kapy_integration` + Go `voltagent-transportd`, isolated
-   `kapy-backend`, zero host ports on backend/data services).
+   real `opensol` + `kapy_integration` + Go `kapy` binary with no `voltagent-transportd`,
+   isolated `kapy-backend`, zero host ports on backend/data services).
 2. Frontend Vue SPA delivery (root + nested SPA route fallback), single immutable
    `Cache-Control` & security headers, and `/api/healthz` + `/api/readyz?check_voltagent=true`.
 3. Ephemeral mock OpenAI streaming container on `<project>_worker-egress` validating
@@ -25,7 +25,7 @@ and Go `voltagent-transportd` / zero-port Worker invariants via `docker inspect`
    - Encrypted/masked Kapy Provider, Machine Profile, Agents, ResourceGroup, Channel,
      Bookmark auto-sync, and Member Threads.
    - Direct Machine E2E across split `gateway -> Redis RPC -> worker` (`opensol` +
-     live Go `voltagent-transportd` process & `proxy.sock` proof): create, mount, exec,
+     live Go `kapy daemon` process & `proxy.sock` proof): create, mount, exec,
      files write/list/read/upload/download, keep-awake, snapshot create, cross-container
      HMAC blob download through `voltagent-gateway`, and snapshot delete.
    - Live Agent Turn E2E across all containers: deliver -> Worker `SKIP LOCKED` claim ->
@@ -34,7 +34,7 @@ and Go `voltagent-transportd` / zero-port Worker invariants via `docker inspect`
      `thread_b` stays idle -> reconnect `after_seq` lossless replay -> FTS search ->
      credits `auto_wake_paused` toggle/restore -> `PATCH /api/agents/{id}` `config_changed`.
    - Stage 2 `retire` (`409 channel_retired` + Worker Leader GC `retired -> destroyed` +
-     no lingering `voltagent-transportd` process) and Stage 3 `tombstones`
+     no lingering `kapy daemon` process) and Stage 3 `tombstones`
      (`artifacts_purged=True` + `410 tombstoned` + automatic Kapy bookmark cleanup).
 """
 
@@ -476,10 +476,25 @@ def verify_topology_and_isolation(
         ],
     ).stdout.strip()
     check(import_out == "kapy", f"Unexpected integration name: {import_out!r}")
-    docker_exec(worker_cid, ["voltagent-transportd", "--help"])
+    docker_exec(worker_cid, ["kapy", "--help"])
+    docker_exec(worker_cid, ["kapy", "daemon", "--help"])
+    absent_out = docker_exec(
+        worker_cid,
+        [
+            "python",
+            "-c",
+            (
+                "import shutil\n"
+                "if shutil.which('voltagent-transportd') is not None:\n"
+                "    raise SystemExit('Forbidden binary voltagent-transportd found in worker')\n"
+                "print('NO_VOLTAGENT_TRANSPORTD')\n"
+            ),
+        ],
+    ).stdout.strip()
+    check(absent_out == "NO_VOLTAGENT_TRANSPORTD", f"Unexpected binary check: {absent_out!r}")
     tracker.ok(
         "topology.worker_zero_port_and_binaries",
-        "0 LISTEN sockets, opensol + kapy_integration + voltagent-transportd OK",
+        "0 LISTEN sockets, opensol + kapy_integration + kapy daemon (no voltagent-transportd) OK",
     )
 
     # 5. kapy-backend isolation: verify both find_spec is None AND direct ModuleNotFoundError.name.
@@ -669,7 +684,7 @@ async def verify_edge_and_probes(client: httpx.AsyncClient, tracker: CheckTracke
 def _verify_worker_transportd_running(
     worker_cid: str, *, namespace: str, machine_id: str
 ) -> None:
-    """Prove Go voltagent-transportd is running for ``machine_id`` with live UDS & clean log."""
+    """Prove Go `kapy daemon` is running for ``machine_id`` with live UDS & clean log."""
     probe = (
         "import os, pathlib, stat, sys\n"
         "ns, mid = sys.argv[1], sys.argv[2]\n"
@@ -679,14 +694,14 @@ def _verify_worker_transportd_running(
         "if not sock_path.exists() or not stat.S_ISSOCK(sock_path.stat().st_mode):\n"
         "    raise SystemExit(f'Missing or non-socket proxy.sock at {sock_path}')\n"
         "if not log_path.is_file():\n"
-        "    raise SystemExit(f'Missing transportd stderr log at {log_path}')\n"
+        "    raise SystemExit(f'Missing daemon stderr log at {log_path}')\n"
         "log_text = log_path.read_text(encoding='utf-8', errors='replace')\n"
-        "if 'voltagent-transportd listening' not in log_text:\n"
-        "    raise SystemExit(f'transportd log missing listening banner: {log_text!r}')\n"
+        "if 'kapy daemon listening' not in log_text:\n"
+        "    raise SystemExit(f'daemon log missing kapy listening banner: {log_text!r}')\n"
         "lower_log = log_text.lower()\n"
         "for bad in ('fatal', 'panic:', 'failed to start'):\n"
         "    if bad in lower_log:\n"
-        "        raise SystemExit(f'transportd log contains {bad!r}: {log_text!r}')\n"
+        "        raise SystemExit(f'daemon log contains {bad!r}: {log_text!r}')\n"
         "sock_str = str(sock_path)\n"
         "self_pid = str(os.getpid())\n"
         "matched_pids = []\n"
@@ -699,21 +714,22 @@ def _verify_worker_transportd_running(
         "    except OSError:\n"
         "        continue\n"
         "    if (\n"
-        "        parts\n"
-        "        and pathlib.Path(parts[0]).name == 'voltagent-transportd'\n"
+        "        len(parts) >= 2\n"
+        "        and pathlib.Path(parts[0]).name == 'kapy'\n"
+        "        and parts[1] == 'daemon'\n"
         "        and sock_str in parts\n"
         "    ):\n"
         "        matched_pids.append(proc.name)\n"
         "if not matched_pids:\n"
-        "    raise SystemExit(f'No live voltagent-transportd process found for {sock_str}')\n"
+        "    raise SystemExit(f'No live kapy daemon process found for {sock_str}')\n"
         "print(f'TRANSPORTD_OK:{matched_pids[0]}')\n"
     )
     out = docker_exec(worker_cid, ["python", "-c", probe, namespace, machine_id]).stdout.strip()
-    check(out.startswith("TRANSPORTD_OK:"), f"Unexpected transportd check output: {out!r}")
+    check(out.startswith("TRANSPORTD_OK:"), f"Unexpected daemon check output: {out!r}")
 
 
 def _verify_worker_transportd_stopped(worker_cid: str, *, machine_id: str) -> None:
-    """Assert no live ``voltagent-transportd`` process remains for ``machine_id``."""
+    """Assert no live ``kapy daemon`` (or legacy transportd) process remains for ``machine_id``."""
     probe = (
         "import os, pathlib, sys\n"
         "mid = sys.argv[1]\n"
@@ -729,16 +745,16 @@ def _verify_worker_transportd_stopped(worker_cid: str, *, machine_id: str) -> No
         "        continue\n"
         "    if (\n"
         "        parts\n"
-        "        and pathlib.Path(parts[0]).name == 'voltagent-transportd'\n"
+        "        and pathlib.Path(parts[0]).name in ('kapy', 'voltagent-transportd')\n"
         "        and any(mid in arg for arg in parts)\n"
         "    ):\n"
         "        leaked.append((proc.name, parts))\n"
         "if leaked:\n"
-        "    raise SystemExit(f'Lingering voltagent-transportd process(es) for {mid}: {leaked}')\n"
+        "    raise SystemExit(f'Lingering kapy daemon process(es) for {mid}: {leaked}')\n"
         "print('TRANSPORTD_STOPPED')\n"
     )
     out = docker_exec(worker_cid, ["python", "-c", probe, machine_id]).stdout.strip()
-    check(out == "TRANSPORTD_STOPPED", f"Unexpected transportd stop check output: {out!r}")
+    check(out == "TRANSPORTD_STOPPED", f"Unexpected daemon stop check output: {out!r}")
 
 
 def _verify_cross_container_artifact_blob(

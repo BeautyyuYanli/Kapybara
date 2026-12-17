@@ -23,8 +23,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/BeautyyuYanli/Kapybara/apps/voltagent/transportd/internal/oar"
-	"github.com/BeautyyuYanli/Kapybara/apps/voltagent/transportd/internal/tunnel"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/oar"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/tunnel"
 )
 
 const helperMaxLifetime = 30 * time.Second

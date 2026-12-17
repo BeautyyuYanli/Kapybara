@@ -2,11 +2,12 @@
 
 Security and hygiene invariants (Design 04 §2.4, Design 07 §2.5, Proposal §2.6):
 - **Archive hygiene**: strictly excludes per-Thread OAR harness session directories
-  (``/var/lib/voltagent/harness-sessions/*``, ``var/lib/voltagent/harness-sessions/*``,
+  (``/var/lib/voltagent/harness-sessions/*``, ``/var/lib/kapy/harness-sessions/*``,
+  ``var/lib/voltagent/harness-sessions/*``, ``var/lib/kapy/harness-sessions/*``,
   ``harness-sessions/*``, ``oar-sessions/*``), tunnel token directories (``tunnels/*``,
-  ``runtime/tunnels/*``, ``run/voltagent-transportd/tunnels/*``), special files
-  (devices/FIFOs/sockets), and caller-specified exclude prefixes. Never follows
-  symlinks while reading the source tree (including directory symlinks).
+  ``runtime/tunnels/*``, ``run/voltagent-transportd/tunnels/*``, ``run/kapy/tunnels/*``),
+  special files (devices/FIFOs/sockets), and caller-specified exclude prefixes. Never
+  follows symlinks while reading the source tree (including directory symlinks).
 - **Restore containment**: decompresses with a hard byte cap and validates EVERY
   tar member sequentially in archive order against a virtual filesystem keyed by
   **canonical resolved paths** BEFORE writing any file or symlink to disk. Rejects
@@ -55,7 +56,17 @@ _ALLOWED_TAR_TYPES: frozenset[bytes] = frozenset(
 )
 
 _MAX_SYMLINK_DEPTH = 40
-_HARNESS_ABS_PREFIX = "/var/lib/voltagent/harness-sessions"
+_HARNESS_ABS_PREFIXES: tuple[str, ...] = (
+    "/var/lib/voltagent/harness-sessions",
+    "/var/lib/kapy/harness-sessions",
+)
+_HARNESS_REL_SEQUENCES: tuple[tuple[str, ...], ...] = (
+    ("var", "lib", "voltagent", "harness-sessions"),
+    ("var", "lib", "kapy", "harness-sessions"),
+)
+_TUNNEL_PARENT_DIRS: frozenset[str] = frozenset(
+    {"runtime", "voltagent-transportd", "voltagent", "kapy"}
+)
 
 _VfsKind = Literal["dir", "file", "symlink"]
 
@@ -81,28 +92,26 @@ def _should_exclude_path(
 ) -> bool:
     """Return True if ``rel_posix`` or ``abs_path`` must be excluded from a snapshot."""
     abs_str = str(abs_path)
-    if abs_str == _HARNESS_ABS_PREFIX or abs_str.startswith(f"{_HARNESS_ABS_PREFIX}/"):
-        return True
+    for harness_prefix in _HARNESS_ABS_PREFIXES:
+        if abs_str == harness_prefix or abs_str.startswith(f"{harness_prefix}/"):
+            return True
 
     parts = PurePosixPath(rel_posix).parts
     if not parts:
         return False
 
-    # OAR harness sessions (relative or nested under var/lib/voltagent).
+    # OAR harness sessions (relative or nested under var/lib/{voltagent,kapy}).
     if parts[0] in ("harness-sessions", "oar-sessions"):
         return True
     for idx in range(len(parts) - 3):
-        if parts[idx : idx + 4] == ("var", "lib", "voltagent", "harness-sessions"):
+        if parts[idx : idx + 4] in _HARNESS_REL_SEQUENCES:
             return True
 
-    # Tunnel token directories (top-level or nested under runtime / transportd dirs).
+    # Tunnel token directories (top-level or nested under runtime / daemon dirs).
     if parts[0] == "tunnels":
         return True
     for idx in range(len(parts) - 1):
-        if (
-            parts[idx] in ("runtime", "voltagent-transportd", "voltagent")
-            and parts[idx + 1] == "tunnels"
-        ):
+        if parts[idx] in _TUNNEL_PARENT_DIRS and parts[idx + 1] == "tunnels":
             return True
 
     for prefix in caller_prefixes:

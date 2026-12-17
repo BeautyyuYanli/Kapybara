@@ -1,7 +1,8 @@
-"""Real Go-to-Python Reverse-H2 & OAR E2E integration tests against ``apps/voltagent/transportd``.
+"""Real Go-to-Python Reverse-H2 & OAR E2E integration tests against ``apps/kapy/daemon``.
 
-Compiles and launches the real Go ``voltagent-transportd`` binary (with
-``--oar-sessions-root`` strictly outside ``$HOME``), exercising:
+Compiles and launches the real Go ``kapy`` executable (``kapy daemon ...``,
+embedding ``packages/voltagent-transportd`` with ``--oar-sessions-root`` strictly
+outside ``$HOME``), exercising:
 - ``OpenSolMachineBackend("local").get_control_endpoint(dial_mode="local_uds")``
   including foreign-daemon port-collision rejection
 - ``TransportdControlClient`` Forward Control Plane (``/healthz``, ``/v1/tunnels``,
@@ -60,7 +61,7 @@ from voltagent.transport import (
     TunnelDialConfig,
 )
 
-TRANSPORTD_GO_DIR = Path(__file__).resolve().parents[2] / "transportd"
+KAPY_DAEMON_GO_DIR = Path(__file__).resolve().parents[3] / "kapy" / "daemon"
 
 
 def _is_under_home(path: Path) -> bool:
@@ -107,19 +108,19 @@ def _free_loopback_port() -> int:
 
 @pytest.fixture(scope="module")
 def transportd_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Compile the real Go ``voltagent-transportd`` binary once per test module."""
+    """Compile the real Go ``kapy`` binary (embedding transportd) once per test module."""
     go_bin = shutil.which("go")
     if go_bin is None:
         pytest.skip("go toolchain not found on PATH")
-    assert (TRANSPORTD_GO_DIR / "cmd" / "voltagent-transportd" / "main.go").is_file()
+    assert (KAPY_DAEMON_GO_DIR / "cmd" / "kapy" / "main.go").is_file()
 
-    out_dir = tmp_path_factory.mktemp("voltagent-transportd-bin")
-    binary_path = out_dir / "voltagent-transportd"
+    out_dir = tmp_path_factory.mktemp("kapy-daemon-bin")
+    binary_path = out_dir / "kapy"
     env = dict(os.environ)
     env["CGO_ENABLED"] = "0"
     subprocess.run(
-        [go_bin, "build", "-o", str(binary_path), "./cmd/voltagent-transportd"],
-        cwd=str(TRANSPORTD_GO_DIR),
+        [go_bin, "build", "-o", str(binary_path), "./cmd/kapy"],
+        cwd=str(KAPY_DAEMON_GO_DIR),
         env=env,
         check=True,
         capture_output=True,
@@ -258,6 +259,7 @@ async def test_real_go_transportd_e2e_h2_sse_window_mcp_artifacts_files_and_trav
         local_root=str(local_root),
         oar_sessions_root=str(oar_root),
         transportd_binary=str(transportd_binary),
+        transportd_args=("daemon",),
         oar_landlock=False,
         readiness_timeout_seconds=15.0,
     )
@@ -559,6 +561,7 @@ async def test_real_go_transportd_midflight_502_reconnect_rendezvous_mux_and_rev
         local_root=str(outside_home_root / "machines"),
         oar_sessions_root=str(outside_home_root / "harness-sessions"),
         transportd_binary=str(transportd_binary),
+        transportd_args=("daemon",),
         oar_landlock=False,
         readiness_timeout_seconds=15.0,
     )
@@ -762,6 +765,7 @@ for raw_line in sys.stdin:
         local_root=str(outside_home_root / "machines"),
         oar_sessions_root=str(oar_root),
         transportd_binary=str(transportd_binary),
+        transportd_args=("daemon",),
         oar_runner_cmd=str(runner_script),
         oar_landlock=False,
         readiness_timeout_seconds=15.0,
@@ -877,6 +881,7 @@ async def test_real_go_transportd_refuses_foreign_daemon_port_collision(
 
     foreign_proc = await asyncio.create_subprocess_exec(
         str(transportd_binary),
+        "daemon",
         "--control-listen",
         f"127.0.0.1:{port}",
         "--control-token",
@@ -920,6 +925,7 @@ async def test_real_go_transportd_refuses_foreign_daemon_port_collision(
                 local_root=str(outside_home_root / "machines"),
                 oar_sessions_root=str(outside_home_root / "our-oar"),
                 transportd_binary=str(transportd_binary),
+                transportd_args=("daemon",),
                 oar_landlock=False,
                 readiness_timeout_seconds=5.0,
             ),

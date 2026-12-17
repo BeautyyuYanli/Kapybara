@@ -20,8 +20,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/BeautyyuYanli/Kapybara/apps/voltagent/transportd/internal/httpx"
-	"github.com/BeautyyuYanli/Kapybara/apps/voltagent/transportd/internal/tunnel"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/httpx"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/tunnel"
 )
 
 const (
@@ -54,6 +54,10 @@ type Config struct {
 	TunnelManager *tunnel.Manager
 	// EnableLandlock enables Linux Landlock scoping when the kernel supports it.
 	EnableLandlock bool
+	// ForbiddenEnvVars lists additional environment variable keys (beyond
+	// VOLTAGENT_TRANSPORTD_CONTROL_TOKEN) that callers may never pass and that
+	// are stripped from OAR child processes (e.g. host daemon control token vars).
+	ForbiddenEnvVars []string
 	// KillGrace bounds the SIGTERM -> SIGKILL escalation delay. Defaults to 3s.
 	KillGrace time.Duration
 	// EventBufferSize is the bounded per-session event log capacity. Defaults to 512.
@@ -112,6 +116,7 @@ type Manager struct {
 	cfg          Config
 	sessionsRoot string
 	log          *log.Logger
+	forbiddenEnv map[string]struct{}
 
 	mu       sync.RWMutex
 	sessions map[string]*Session
@@ -148,10 +153,20 @@ func NewManager(cfg Config) (*Manager, error) {
 		logger = log.Default()
 	}
 
+	forbiddenEnv := map[string]struct{}{
+		controlTokenEnvVar: {},
+	}
+	for _, k := range cfg.ForbiddenEnvVars {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			forbiddenEnv[trimmed] = struct{}{}
+		}
+	}
+
 	return &Manager{
 		cfg:          cfg,
 		sessionsRoot: sessionsRoot,
 		log:          logger,
+		forbiddenEnv: forbiddenEnv,
 		sessions:     make(map[string]*Session),
 	}, nil
 }
@@ -203,7 +218,7 @@ func (m *Manager) CreateSession(req CreateSessionRequest) (*Session, error) {
 		return nil, httpx.NewError(http.StatusNotFound, "tunnel_not_found", fmt.Sprintf("tunnel %q not found", req.TunnelID))
 	}
 
-	if err := validateCallerEnv(req.Env); err != nil {
+	if err := validateCallerEnv(req.Env, m.forbiddenEnv); err != nil {
 		return nil, httpx.NewError(http.StatusBadRequest, "invalid_env", err.Error())
 	}
 
@@ -266,6 +281,7 @@ func (m *Manager) CreateSession(req CreateSessionRequest) (*Session, error) {
 		tokenFile:        tun.TokenFilePath(),
 		proxyURL:         proxyURL,
 		callerEnv:        req.Env,
+		forbiddenEnv:     m.forbiddenEnv,
 	})
 
 	// Construct explicit os.Pipe descriptors for stdin, stdout, and stderr so
@@ -618,7 +634,7 @@ func writeSSEEvent(w io.Writer, ev Event) error {
 	return err
 }
 
-func validateCallerEnv(env map[string]string) error {
+func validateCallerEnv(env map[string]string, forbidden map[string]struct{}) error {
 	for k, v := range env {
 		if k == "" || strings.ContainsAny(k, "=\x00") {
 			return fmt.Errorf("invalid env variable key %q", k)
@@ -626,8 +642,8 @@ func validateCallerEnv(env map[string]string) error {
 		if strings.ContainsRune(v, '\x00') {
 			return fmt.Errorf("env variable %q contains NUL byte", k)
 		}
-		if k == controlTokenEnvVar {
-			return fmt.Errorf("env variable %s is forbidden", controlTokenEnvVar)
+		if _, blocked := forbidden[k]; blocked || k == controlTokenEnvVar {
+			return fmt.Errorf("env variable %s is forbidden", k)
 		}
 	}
 	return nil
@@ -643,6 +659,7 @@ type runnerEnvInput struct {
 	tokenFile        string
 	proxyURL         string
 	callerEnv        map[string]string
+	forbiddenEnv     map[string]struct{}
 }
 
 func buildRunnerEnv(in runnerEnvInput) []string {
@@ -658,7 +675,7 @@ func buildRunnerEnv(in runnerEnvInput) []string {
 	// Merge caller-supplied env before authoritative VoltAgent wiring vars so
 	// callers cannot override tunnel token paths, session_dir, or proxy URLs.
 	for k, v := range in.callerEnv {
-		if k == controlTokenEnvVar {
+		if _, blocked := in.forbiddenEnv[k]; blocked || k == controlTokenEnvVar {
 			continue
 		}
 		merged[k] = v
@@ -682,8 +699,11 @@ func buildRunnerEnv(in runnerEnvInput) []string {
 	merged["ANTHROPIC_BASE_URL"] = in.proxyURL + "/llm/anthropic"
 	merged["GEMINI_BASE_URL"] = in.proxyURL + "/llm/gemini"
 
-	// Defense-in-depth: never leak the control-plane Bearer token to child runners.
+	// Defense-in-depth: never leak control-plane Bearer tokens to child runners.
 	delete(merged, controlTokenEnvVar)
+	for k := range in.forbiddenEnv {
+		delete(merged, k)
+	}
 
 	keys := slices.Sorted(maps.Keys(merged))
 	out := make([]string, 0, len(keys))

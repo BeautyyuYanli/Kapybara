@@ -1,4 +1,4 @@
-package main
+package transportd
 
 import (
 	"bufio"
@@ -8,10 +8,12 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,9 +21,9 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/sys/unix"
 
-	"github.com/BeautyyuYanli/Kapybara/apps/voltagent/transportd/internal/files"
-	"github.com/BeautyyuYanli/Kapybara/apps/voltagent/transportd/internal/oar"
-	"github.com/BeautyyuYanli/Kapybara/apps/voltagent/transportd/internal/tunnel"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/files"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/oar"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/tunnel"
 )
 
 // TestDaemonHelperRunner acts as a real OAR runner subprocess for daemon-level
@@ -70,9 +72,39 @@ func TestParseConfigPrecedenceHelpAndFailFastValidation(t *testing.T) {
 		t.Fatalf("unexpected precedence result: %+v", cfg)
 	}
 
+	// Custom EnvPrefixes take priority over fallback prefixes and collect forbidden token env vars.
+	hostEnv := map[string]string{
+		"KAPY_DAEMON_CONTROL_TOKEN":              "kapy-token",
+		"VOLTAGENT_TRANSPORTD_CONTROL_TOKEN":     "volt-token",
+		"VOLTAGENT_TRANSPORTD_CONTROL_LISTEN":    "127.0.0.1:9100",
+		"VOLTAGENT_TRANSPORTD_OAR_SESSIONS_ROOT": validSessions,
+	}
+	hostCfg, err := ParseConfig(nil, func(k string) (string, bool) {
+		v, ok := hostEnv[k]
+		return v, ok
+	}, ParseOptions{
+		ProgramName:            "kapy daemon",
+		AppName:                "kapy daemon",
+		EnvPrefixes:            []string{"KAPY_DAEMON", "VOLTAGENT_TRANSPORTD"},
+		DefaultRuntimeDir:      "/run/kapy",
+		DefaultOARSessionsRoot: validSessions,
+	})
+	if err != nil {
+		t.Fatalf("ParseConfig with host options failed: %v", err)
+	}
+	if hostCfg.ControlToken != "kapy-token" || hostCfg.ControlListen != "127.0.0.1:9100" || hostCfg.RuntimeDir != "/run/kapy" || hostCfg.AppName != "kapy daemon" {
+		t.Fatalf("unexpected host config: %+v", hostCfg)
+	}
+	if len(hostCfg.ForbiddenOAREnvVars) != 2 || hostCfg.ForbiddenOAREnvVars[0] != "KAPY_DAEMON_CONTROL_TOKEN" {
+		t.Fatalf("expected forbidden control token env vars, got %v", hostCfg.ForbiddenOAREnvVars)
+	}
+
 	// --help prints flag usage and returns flag.ErrHelp.
 	var helpBuf bytes.Buffer
-	if _, err := parseConfigWithOutput([]string{"--help"}, func(string) (string, bool) { return "", false }, &helpBuf); !errors.Is(err, flag.ErrHelp) {
+	if _, err := ParseConfig([]string{"--help"}, func(string) (string, bool) { return "", false }, ParseOptions{
+		ProgramName: "kapy daemon",
+		UsageOutput: &helpBuf,
+	}); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("expected flag.ErrHelp, got %v", err)
 	}
 	if !strings.Contains(helpBuf.String(), "--control-token") && !strings.Contains(helpBuf.String(), "-control-token") {
@@ -111,17 +143,24 @@ func TestDaemonEndToEndAuthTunnelProxyFilesOARAndGracefulShutdown(t *testing.T) 
 	}
 
 	d, err := NewDaemon(Config{
-		ControlListen:   "127.0.0.1:0",
-		ControlToken:    controlToken,
-		ProxyListen:     "127.0.0.1:0",
-		ProxyUDS:        udsPath,
-		RuntimeDir:      runtimeDir,
-		FilesRoot:       filesRoot,
-		FilesMode:       files.ModeReadWrite,
-		OARSessionsRoot: sessionsRoot,
-		OARRunnerCmd:    exe,
-		OARRunnerArgs:   []string{"-test.run=^TestDaemonHelperRunner$"},
-		OARLandlock:     true,
+		AppName:             "kapy daemon",
+		ControlListen:       "127.0.0.1:0",
+		ControlToken:        controlToken,
+		ProxyListen:         "127.0.0.1:0",
+		ProxyUDS:            udsPath,
+		RuntimeDir:          runtimeDir,
+		FilesRoot:           filesRoot,
+		FilesMode:           files.ModeReadWrite,
+		OARSessionsRoot:     sessionsRoot,
+		OARRunnerCmd:        exe,
+		OARRunnerArgs:       []string{"-test.run=^TestDaemonHelperRunner$"},
+		OARLandlock:         true,
+		ForbiddenOAREnvVars: []string{"KAPY_DAEMON_CONTROL_TOKEN"},
+		ExtraControlRoutes: func(mux *http.ServeMux) {
+			mux.HandleFunc("GET /v1/host/ping", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "kapy-pong")
+			})
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewDaemon: %v", err)
@@ -137,9 +176,6 @@ func TestDaemonEndToEndAuthTunnelProxyFilesOARAndGracefulShutdown(t *testing.T) 
 		_ = d.Shutdown(ctx)
 	})
 
-	// Use dedicated test HTTP clients with DisableKeepAlives so speculative
-	// keepalive dials on http.DefaultClient never leave StateNew sockets parked
-	// on ctrlSrv or proxySrv during shutdown.
 	shortClient := &http.Client{
 		Transport: &http.Transport{DisableKeepAlives: true},
 	}
@@ -163,8 +199,7 @@ func TestDaemonEndToEndAuthTunnelProxyFilesOARAndGracefulShutdown(t *testing.T) 
 		}
 	}
 
-	// 2. Control-plane auth checks (including POST /healthz -> 401 unauthorized,
-	//    unauthenticated /v1/* -> 401 unauthorized, and /v1/jobs/* excluded).
+	// 2. Control-plane auth checks (including ExtraControlRoutes protected by Bearer auth).
 	for _, tc := range []struct {
 		method     string
 		path       string
@@ -177,6 +212,8 @@ func TestDaemonEndToEndAuthTunnelProxyFilesOARAndGracefulShutdown(t *testing.T) 
 		{http.MethodGet, "/v1/tunnels", "Bearer wrong", http.StatusUnauthorized, "unauthorized"},
 		{http.MethodGet, "/v1/files/list", "", http.StatusUnauthorized, "unauthorized"},
 		{http.MethodGet, "/v1/oar/sessions", "", http.StatusUnauthorized, "unauthorized"},
+		{http.MethodGet, "/v1/host/ping", "", http.StatusUnauthorized, "unauthorized"},
+		{http.MethodGet, "/v1/host/ping", "Bearer " + controlToken, http.StatusOK, ""},
 		{http.MethodGet, "/v1/jobs/run", "", http.StatusUnauthorized, "unauthorized"},
 		{http.MethodGet, "/v1/jobs/run", "Bearer " + controlToken, http.StatusNotFound, ""},
 	} {
@@ -188,14 +225,20 @@ func TestDaemonEndToEndAuthTunnelProxyFilesOARAndGracefulShutdown(t *testing.T) 
 		if err != nil {
 			t.Fatalf("control check %s %s: %v", tc.method, tc.path, err)
 		}
-		var errBody map[string]string
-		_ = json.NewDecoder(resp.Body).Decode(&errBody)
+		rawBody, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if resp.StatusCode != tc.wantStatus {
 			t.Fatalf("%s %s (auth=%q): status=%d want %d", tc.method, tc.path, tc.auth, resp.StatusCode, tc.wantStatus)
 		}
-		if tc.wantCode != "" && errBody["error"] != tc.wantCode {
-			t.Fatalf("%s %s: error code=%q want %q", tc.method, tc.path, errBody["error"], tc.wantCode)
+		if tc.wantCode != "" {
+			var errBody map[string]string
+			_ = json.Unmarshal(rawBody, &errBody)
+			if errBody["error"] != tc.wantCode {
+				t.Fatalf("%s %s: error code=%q want %q", tc.method, tc.path, errBody["error"], tc.wantCode)
+			}
+		}
+		if tc.path == "/v1/host/ping" && tc.wantStatus == http.StatusOK && string(rawBody) != "kapy-pong" {
+			t.Fatalf("unexpected extra route body: %q", string(rawBody))
 		}
 	}
 
@@ -300,6 +343,25 @@ func TestDaemonEndToEndAuthTunnelProxyFilesOARAndGracefulShutdown(t *testing.T) 
 		t.Fatalf("readback mismatch: status=%d body=%q", readResp.StatusCode, readBody)
 	}
 
+	// 5b. Forbidden host control token env var must be rejected on OAR session create.
+	badEnvBody, _ := json.Marshal(oar.CreateSessionRequest{
+		ThreadID: "thr_bad_env",
+		TunnelID: created.TunnelID,
+		Cwd:      filesRoot,
+		Env:      map[string]string{"KAPY_DAEMON_CONTROL_TOKEN": "leak"},
+	})
+	badEnvReq, _ := http.NewRequest(http.MethodPost, d.ControlURL()+"/v1/oar/sessions", bytes.NewReader(badEnvBody))
+	badEnvReq.Header.Set("Authorization", "Bearer "+controlToken)
+	badEnvReq.Header.Set("Content-Type", "application/json")
+	badEnvResp, err := shortClient.Do(badEnvReq)
+	if err != nil {
+		t.Fatalf("POST /v1/oar/sessions bad env: %v", err)
+	}
+	_ = badEnvResp.Body.Close()
+	if badEnvResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for forbidden host control token env, got %d", badEnvResp.StatusCode)
+	}
+
 	// 6. Start a real active OAR session and hold an open /v1/oar/sessions/{id}/events SSE stream.
 	oarReqBody, _ := json.Marshal(oar.CreateSessionRequest{
 		ThreadID: "thr_e2e_oar",
@@ -331,8 +393,6 @@ func TestDaemonEndToEndAuthTunnelProxyFilesOARAndGracefulShutdown(t *testing.T) 
 	}
 	defer func() { _ = sseResp.Body.Close() }()
 
-	// Drain SSE in background: wait for runner_ready before shutdown, then verify
-	// session_closed + clean EOF driven solely by Daemon.Shutdown.
 	sseReady := make(chan struct{})
 	sseClosedEOF := make(chan bool, 1)
 	go func() {
@@ -361,23 +421,19 @@ func TestDaemonEndToEndAuthTunnelProxyFilesOARAndGracefulShutdown(t *testing.T) 
 		t.Fatal("OAR helper did not emit runner_ready before shutdown")
 	}
 
-	// 7. Execute Daemon.Shutdown BEFORE wsCancel/wsConn.CloseNow so we prove
-	//    Shutdown itself terminates OAR, drains SSE, tears down the Worker WS,
-	//    removes token files, and unlinks the UDS socket!
+	// 7. Execute Daemon.Shutdown BEFORE wsCancel/wsConn.CloseNow.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer shutdownCancel()
 	if err := d.Shutdown(shutdownCtx); err != nil {
 		t.Fatalf("Daemon.Shutdown: %v", err)
 	}
 
-	// Worker WS must terminate solely from Daemon.Shutdown (BEFORE wsCancel!).
 	select {
 	case <-workerDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Worker WS H2 server did not exit automatically during Daemon.Shutdown")
 	}
 
-	// Active OAR SSE stream must have received session_closed and closed cleanly to io.EOF.
 	select {
 	case ok := <-sseClosedEOF:
 		if !ok {
@@ -387,7 +443,6 @@ func TestDaemonEndToEndAuthTunnelProxyFilesOARAndGracefulShutdown(t *testing.T) 
 		t.Fatal("OAR SSE stream did not drain on Daemon.Shutdown")
 	}
 
-	// OAR runner process group must be terminated (ESRCH).
 	if !errors.Is(unix.Kill(-oarSess.PGID, 0), unix.ESRCH) {
 		t.Fatalf("OAR runner PGID %d still alive after Daemon.Shutdown", oarSess.PGID)
 	}
@@ -400,5 +455,67 @@ func TestDaemonEndToEndAuthTunnelProxyFilesOARAndGracefulShutdown(t *testing.T) 
 	}
 	if _, err := os.Stat(udsPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected UDS socket unlinked on shutdown, err=%v", err)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestRunStartsLogsAndShutsDownOnContextCancel(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	var logBuf syncBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			AppName:         "kapy daemon",
+			ControlListen:   "127.0.0.1:0",
+			ControlToken:    "run-test-token",
+			ProxyListen:     "127.0.0.1:0",
+			RuntimeDir:      t.TempDir(),
+			FilesRoot:       t.TempDir(),
+			FilesMode:       files.ModeReadWrite,
+			OARSessionsRoot: filepath.Join(t.TempDir(), "harness-sessions"),
+			OARLandlock:     false,
+			Logger:          log.New(&logBuf, "", 0),
+		})
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logBuf.String(), "kapy daemon listening") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(logBuf.String(), "kapy daemon listening") {
+		cancel()
+		t.Fatalf("expected listening banner in logs, got %q", logBuf.String())
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned error on clean cancel: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not exit after context cancellation")
 	}
 }

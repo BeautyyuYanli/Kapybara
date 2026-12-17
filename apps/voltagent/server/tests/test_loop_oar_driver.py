@@ -74,7 +74,7 @@ from voltagent.storage.redis import RedisClient, channel_stream_key, thread_cont
 from voltagent.transport.context import TUNNEL_SCOPE_KEY, TunnelContext
 from voltagent.transport.reverse_h2 import ASGIApp, TunnelDialConfig
 
-TRANSPORTD_GO_DIR = Path(__file__).resolve().parents[2] / "transportd"
+KAPY_DAEMON_GO_DIR = Path(__file__).resolve().parents[3] / "kapy" / "daemon"
 
 
 # ---------------------------------------------------------------------------
@@ -1858,24 +1858,24 @@ def _create_dir_outside_home(prefix: str) -> tempfile.TemporaryDirectory[str]:
 
 @pytest.fixture(scope="module")
 def built_transportd_binary() -> Iterator[Path]:
-    """Compile the real Go ``voltagent-transportd`` binary once for OAR E2E tests."""
+    """Compile the real Go ``kapy`` binary (embedding transportd) once for OAR E2E tests."""
     go_bin = shutil.which("go")
     if go_bin is None:
         pytest.skip("Go toolchain not found on PATH")
-    if not (TRANSPORTD_GO_DIR / "go.mod").is_file():
-        pytest.skip(f"Go transportd directory missing at {TRANSPORTD_GO_DIR}")
+    if not (KAPY_DAEMON_GO_DIR / "go.mod").is_file():
+        pytest.skip(f"Go kapy daemon directory missing at {KAPY_DAEMON_GO_DIR}")
     with _create_dir_outside_home("va-oar-bin-") as tmp:
-        out_path = Path(tmp) / "voltagent-transportd"
+        out_path = Path(tmp) / "kapy"
         proc = subprocess.run(
-            [go_bin, "build", "-o", str(out_path), "./cmd/voltagent-transportd"],
-            cwd=str(TRANSPORTD_GO_DIR),
+            [go_bin, "build", "-o", str(out_path), "./cmd/kapy"],
+            cwd=str(KAPY_DAEMON_GO_DIR),
             capture_output=True,
             text=True,
             timeout=120,
             check=False,
         )
         if proc.returncode != 0:
-            pytest.fail(f"Failed to compile voltagent-transportd:\n{proc.stderr}")
+            pytest.fail(f"Failed to compile kapy daemon binary:\n{proc.stderr}")
         yield out_path
 
 
@@ -1957,6 +1957,7 @@ for raw_line in sys.stdin:
             local_root=str(root / "machines"),
             oar_sessions_root=str(root / "harness-sessions"),
             transportd_binary=str(built_transportd_binary),
+            transportd_args=("daemon",),
             oar_runner_cmd=str(runner_script),
             oar_landlock=False,
             readiness_timeout_seconds=15.0,

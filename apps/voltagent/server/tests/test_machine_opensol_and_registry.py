@@ -1498,8 +1498,8 @@ http.server.HTTPServer((host, int(port_s)), Handler).serve_forever()
         await wrong_backend.destroy(h_wrong)
         await wrong_backend.aclose()
 
-    # 4. Healthy stub daemon via create_default_registry(transportd_binary=...) verifies
-    #    synthesized ephemeral port allocation AND daemon reuse across repeated calls.
+    # 4. Healthy stub daemon via create_default_registry(transportd_binary=..., transportd_args=...)
+    #    verifies leading subcommand forwarding, ephemeral port allocation, and daemon reuse.
     spawn_log = tmp_path / "spawn_count.txt"
     good_td = tmp_path / "good-td"
     _write_executable(
@@ -1507,7 +1507,7 @@ http.server.HTTPServer((host, int(port_s)), Handler).serve_forever()
         f"""#!/usr/bin/env python3
 import http.server, json, pathlib, sys
 
-pathlib.Path({str(spawn_log)!r}).open("a").write("spawn\\n")
+pathlib.Path({str(spawn_log)!r}).open("a").write(f"spawn:{{sys.argv[1]}}\\n")
 addr = sys.argv[sys.argv.index("--control-listen") + 1]
 token = sys.argv[sys.argv.index("--control-token") + 1]
 host, port_s = addr.rsplit(":", 1)
@@ -1539,6 +1539,7 @@ http.server.HTTPServer((host, int(port_s)), Handler).serve_forever()
         local_root=str(tmp_path / "m-good"),
         oar_sessions_root=str(tmp_path / "oar-good"),
         transportd_binary=str(good_td),
+        transportd_args=("daemon",),
     )
     good_backend = reg.get("local")
     h_good = await good_backend.create(
@@ -1551,7 +1552,7 @@ http.server.HTTPServer((host, int(port_s)), Handler).serve_forever()
         ep2 = await good_backend.get_control_endpoint(h_good)
         assert ep1 == ep2
         assert ep1.dial_mode == "local_uds"
-        assert _read_lines(spawn_log) == ["spawn"]
+        assert _read_lines(spawn_log) == ["spawn:daemon"]
     finally:
         await good_backend.destroy(h_good)
         await reg.aclose()

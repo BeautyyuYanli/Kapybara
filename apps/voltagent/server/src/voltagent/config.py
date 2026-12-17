@@ -111,7 +111,16 @@ class VoltAgentSettings(BaseSettings):
     transportd_binary: str = Field(
         default="voltagent-transportd",
         description=(
-            "Executable name or path of the Go voltagent-transportd binary used for "
-            "local Machine control & OAR."
+            "Executable name or path of the Go Machine transport daemon binary "
+            "(e.g. a host-packaged binary embedding packages/voltagent-transportd "
+            "such as /usr/local/bin/kapy) used for local Machine control & OAR."
+        ),
+    )
+    transportd_args: str = Field(
+        default="",
+        description=(
+            "Optional shell-tokenized leading subcommand/arguments passed before "
+            "daemon flags when launching transportd_binary (e.g. 'daemon' for "
+            "'kapy daemon')."
         ),
     )

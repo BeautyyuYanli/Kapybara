@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import shlex
 import signal
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -294,6 +295,7 @@ def create_worker_runtime(
             local_root=resolved.machine_local_root,
             oar_sessions_root=resolved.machine_oar_sessions_root,
             transportd_binary=resolved.transportd_binary,
+            transportd_args=tuple(shlex.split(resolved.transportd_args)),
         )
     )
     keep_awake_manager = KeepAwakeManager(

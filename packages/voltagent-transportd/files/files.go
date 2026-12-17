@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/BeautyyuYanli/Kapybara/apps/voltagent/transportd/internal/httpx"
+	"github.com/BeautyyuYanli/Kapybara/packages/voltagent-transportd/httpx"
 )
 
 const (
