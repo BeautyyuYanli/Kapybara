@@ -1,6 +1,6 @@
 """Control-plane checkpoints, two-phase ToolEffect, interruption repair, rebuild, and compaction.
 
-Implements Design 02 §2 & §5 and Proposal §3.1:
+Implements Design 02 §2 & §5:
 - ``ContinuableSnapshot``: canonical JSONB payload persisted in
   ``kaly_thread_checkpoints.snapshot_payload`` when
   ``locality="control_plane"`` (directly compatible with
@@ -8,12 +8,16 @@ Implements Design 02 §2 & §5 and Proposal §3.1:
 - Two-phase ``ToolEffect`` persistence (``record_tool_effect_started`` /
   ``record_tool_effect_finished``) guarded by ``fencing_token``.
 - ``repair_interrupted_history``: synthesizes provider-valid ``tool-return``
-  parts for dangling ``tool-call``s, injects ``[system:recovery]`` and
-  ``[system:machine_detached]`` notices, and transitions repaired ``started``
-  ``ToolEffect`` rows to ``"interrupted"``.
-- ``rebuild_context_from_channel``: deterministic 4-step ``Channel Replay
-  Projection`` supporting cold rebuild, corruption self-healing, harness
-  switching, OAR host-machine loss recovery, and channel takeover.
+  parts for dangling ``tool-call``s, injects ``[system:recovery]`` notices,
+  and transitions repaired ``started`` ``ToolEffect`` rows to ``"interrupted"``.
+- ``rebuild_context_from_thread``: deterministic 4-step Thread Transcript
+  Projection over ``kaly_thread_events`` (``transcript_input`` /
+  ``transcript_output``) supporting cold rebuild, corruption self-healing,
+  harness switching, and OAR host-machine loss recovery even after leaving
+  Channels or archiving/tombstoning external Channels.
+- ``ingest_inbox_deliveries``: shared FIFO inbox consumer and per-Channel
+  catch-up / ``transcript_input`` recorder used by both ``ThreadLoopRunner``
+  and ``OarTurnDriver``.
 - ``TieredCompaction``: Tier 1 ``clear_tool_results`` (excluding ``reply_to``
   and ``deliver_draft``) and Tier 2 ``summarize_history`` (normalizing egress
   tool pairs/draft triples ONLY when compaction triggers to protect Prompt
@@ -27,7 +31,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -36,6 +40,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
+from kaly.egress.router import PostCommitNotification, build_thread_event_notifications
 from kaly.machine.backend import MachineCapabilities, MachineHandle, MachineOwnershipMode
 from kaly.machine.registry import extract_static_machine_capabilities
 from kaly.storage import repositories
@@ -48,6 +53,7 @@ from kaly.storage.models import (
     HarnessType,
     InboxDelivery,
     Machine,
+    Thread,
     ThreadCheckpoint,
     ThreadEvent,
     ThreadMachine,
@@ -636,110 +642,110 @@ async def repair_interrupted_history(
 
 
 # ---------------------------------------------------------------------------
-# Channel Visibility & 4-Step Channel Replay Projection
+# Thread Transcript Projection & 4-Step rebuild_context_from_thread
 # ---------------------------------------------------------------------------
 
+TRANSCRIPT_EVENT_TYPES: tuple[str, str] = ("transcript_input", "transcript_output")
 
-def is_message_visible_to_thread(
-    msg: ChannelMessage,
+
+def format_inbound_message_block(
     *,
-    thread_id: str,
-    thread_role: str,
-) -> bool:
-    """Return ``True`` iff ``msg`` is visible to ``thread_id`` under Design 03 §4.2–4.3."""
-    if msg.from_kind == "thread" and msg.from_id == thread_id:
-        return True
-    if msg.to_kind == "thread" and msg.to_id == thread_id:
-        return True
-    if thread_role in ("member", "moderator"):
-        if msg.metadata_json.get("outbound_mirror"):
-            return False
-        if msg.to_kind == "channel" and msg.message_kind in ("chat", "action_card", "system"):
-            return True
-    return False
-
-
-async def get_thread_channel_role(
-    session: AsyncSession,
-    *,
+    from_kind: str,
+    from_id: str,
     channel_id: str,
-    thread_id: str,
+    channel_seq: int,
+    text: str,
+    origin: str = "user",
+    attachments: Sequence[Mapping[str, Any]] = (),
+    budget_remaining: int | None = None,
 ) -> str:
-    """Resolve explicit Thread role from ``kaly_channel_members`` (fail-closed ``direct``)."""
-    role = (
-        await session.execute(
-            select(col(ChannelMember.role)).where(
-                col(ChannelMember.channel_id) == channel_id,
-                col(ChannelMember.actor_kind) == "thread",
-                col(ChannelMember.actor_id) == thread_id,
-            )
+    """Single shared formatter for live inbound messages and ``transcript_input`` replay."""
+    header_parts = [
+        f"from: {from_kind}:{from_id}",
+        f"channel: {channel_id}",
+        f"seq: {channel_seq}",
+    ]
+    if origin != "user":
+        header_parts.append(f"origin: {origin}")
+    lines = [f"[{' | '.join(header_parts)}]"]
+    if isinstance(budget_remaining, int) and budget_remaining <= 2:
+        lines.append(f"[budget: {budget_remaining} auto-wakes left]")
+    if text:
+        lines.append(text)
+    if attachments:
+        lines.append(f"[attachments: {compact_json(list(attachments))}]")
+    return "\n".join(lines)
+
+
+def project_transcript_event(ev: ThreadEvent) -> dict[str, Any] | None:
+    """Project one ``transcript_input`` or ``transcript_output`` event to a canonical message."""
+    payload = ev.payload_json if isinstance(ev.payload_json, Mapping) else {}
+    raw_atts = payload.get("attachments")
+    attachments: list[dict[str, Any]] = (
+        [dict(a) for a in raw_atts if isinstance(a, Mapping)]
+        if isinstance(raw_atts, Sequence) and not isinstance(raw_atts, (str, bytes))
+        else []
+    )
+    if ev.event_type == "transcript_input":
+        raw_from = payload.get("from")
+        from_map: Mapping[str, Any] = raw_from if isinstance(raw_from, Mapping) else {}
+        from_kind = str(from_map.get("kind") or "unknown")
+        from_id = str(from_map.get("id") or "unknown")
+        channel_id = str(payload.get("channel_id") or "")
+        channel_seq = int(payload.get("channel_seq") or 0)
+        origin = str(payload.get("origin") or "user")
+        text = str(payload.get("text") or "")
+        return make_text_message(
+            "user",
+            format_inbound_message_block(
+                from_kind=from_kind,
+                from_id=from_id,
+                channel_id=channel_id,
+                channel_seq=channel_seq,
+                text=text,
+                origin=origin,
+                attachments=attachments,
+            ),
         )
-    ).scalar_one_or_none()
-    return role if role is not None else "direct"
+    if ev.event_type == "transcript_output":
+        channel_id = str(payload.get("channel_id") or "")
+        text = str(payload.get("text") or "")
+        body = f"@to: channel:{channel_id}\n{text}"
+        if attachments:
+            body = f"{body}\n[attachments: {compact_json(attachments)}]"
+        return make_text_message("assistant", body)
+    return None
 
 
-async def _fetch_all_channel_messages(
+async def load_transcript_events(
     session: AsyncSession,
-    channel_id: str,
+    thread_id: str,
     *,
     after_seq: int = 0,
     batch_size: int = 500,
-) -> list[ChannelMessage]:
-    all_messages: list[ChannelMessage] = []
+) -> list[ThreadEvent]:
+    """Paginate all ``transcript_input`` / ``transcript_output`` events after ``after_seq``."""
+    all_events: list[ThreadEvent] = []
     cursor = after_seq
     while True:
-        batch = await repositories.list_channel_messages(
+        batch = await repositories.list_thread_events(
             session,
-            channel_id,
+            thread_id,
             after_seq=cursor,
             limit=batch_size,
+            event_types=TRANSCRIPT_EVENT_TYPES,
         )
         if not batch:
             break
-        all_messages.extend(batch)
+        all_events.extend(batch)
         cursor = batch[-1].seq
         if len(batch) < batch_size:
             break
-    return all_messages
+    return all_events
 
 
-@dataclass(frozen=True)
-class ChannelRebuildResult:
-    """Output of the 4-step ``rebuild_context_from_channel`` pipeline."""
-
-    checkpoint: ThreadCheckpoint
-    snapshot: ContinuableSnapshot
-    event: ThreadEvent
-    replay_prompt_text: str
-    last_seq: int
-    visible_message_count: int
-    repaired_effect_ids: tuple[str, ...] = ()
-
-
-def _project_messages_to_canonical(
-    visible_messages: Sequence[ChannelMessage],
-    *,
-    thread_id: str,
-    takeover: bool,
-) -> list[dict[str, Any]]:
-    projected: list[dict[str, Any]] = []
-    for msg in visible_messages:
-        if takeover:
-            text = (
-                f"[from: {msg.from_kind}:{msg.from_id} -> {msg.to_kind}:{msg.to_id} "
-                f"| seq: {msg.seq}]\n{msg.body_text}"
-            )
-            projected.append(make_text_message("user", text))
-        elif msg.from_kind == "thread" and msg.from_id == thread_id:
-            text = f"@to: {msg.to_kind}:{msg.to_id}\n{msg.body_text}"
-            projected.append(make_text_message("assistant", text))
-        else:
-            text = f"[from: {msg.from_kind}:{msg.from_id} | seq: {msg.seq}]\n{msg.body_text}"
-            projected.append(make_text_message("user", text))
-    return projected
-
-
-def _render_replay_prompt_text(messages: Sequence[Mapping[str, Any]]) -> str:
+def render_replay_prompt_text(messages: Sequence[Mapping[str, Any]]) -> str:
+    """Render canonical messages into plain-text blocks for OAR session seeding."""
     blocks: list[str] = []
     for msg in messages:
         role = str(msg.get("role") or "user")
@@ -749,7 +755,20 @@ def _render_replay_prompt_text(messages: Sequence[Mapping[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
-async def rebuild_context_from_channel(
+@dataclass(frozen=True)
+class ThreadRebuildResult:
+    """Output of the 4-step ``rebuild_context_from_thread`` pipeline."""
+
+    checkpoint: ThreadCheckpoint
+    snapshot: ContinuableSnapshot
+    event: ThreadEvent
+    replay_prompt_text: str
+    last_transcript_event_seq: int
+    transcript_event_count: int
+    repaired_effect_ids: tuple[str, ...] = ()
+
+
+async def rebuild_context_from_thread(
     session: AsyncSession,
     *,
     thread_id: str,
@@ -759,7 +778,6 @@ async def rebuild_context_from_channel(
     locality: CheckpointLocality = "control_plane",
     harness_type: HarnessType = "pydantic_ai",
     checkpoint_state: CheckpointState = "complete",
-    takeover: bool = False,
     max_verbatim_messages: int = 80,
     event_type: Literal["context_rebuilt", "harness_switched", "harness_session_rebuilt"] = (
         "context_rebuilt"
@@ -770,91 +788,54 @@ async def rebuild_context_from_channel(
     host_machine_id: str | None = None,
     session_dir: str | None = None,
     summarizer: SummarizerFn | None = None,
-    exclude_message_ids: Collection[str] | None = None,
     now: datetime | None = None,
-) -> ChannelRebuildResult:
-    """Execute the 4-step ``Channel Replay Projection`` pipeline (Design 02 §2.3).
+) -> ThreadRebuildResult:
+    """Execute the 4-step ``Thread Transcript Projection`` pipeline over ``kaly_thread_events``.
 
-    Operates inside the caller's ``AsyncSession`` transaction (flush-only);
-    callers commit PostgreSQL after this returns.
-
-    Key mode parameters:
-    - ``takeover``: when ``True``, maps all visible Channel messages onto ``user``
-      turns with ``[system:channel_catchup]`` (new Thread taking over an existing
-      Channel); when ``False``, maps this Thread's own prior messages to
-      ``assistant`` turns and emits ``[system:context_rebuilt]``.
-    - ``locality``: ``"control_plane"`` persists ``snapshot.to_dict()`` into JSONB;
-      ``"machine_local"`` stores ``snapshot_payload=None`` and persists OAR columns
-      (callers pass ``replay_prompt_text`` to seed a fresh OAR session).
-    - ``checkpoint_state``: persisted ``ThreadCheckpoint.state`` (defaults to
-      ``"complete"``; callers executing idle OAR rebuilds pass ``"invalidated"``
-      so the next active OAR turn re-projects and seeds a fresh session).
-    - ``max_verbatim_messages``: maximum projected messages retained verbatim before
-      Tier 2 ``summarize_history`` compacts older entries.
-    - ``exclude_message_ids``: optional ``ChannelMessage.message_id`` values (such as
-      pending current-turn or deferred ``when_idle``/``after_turn`` deliveries) that
-      must NOT be projected yet; ``last_seq`` and projected history are capped
-      strictly below the earliest excluded message's ``seq`` so active rebuild turns
-      neither double-inject inbound messages nor leak deferred deliveries.
+    Operates strictly inside the caller's ``AsyncSession`` transaction (flush-only);
+    callers commit PostgreSQL after this returns. Because ``transcript_input`` and
+    ``transcript_output`` carry self-contained ``text``, ``attachments``, and
+    ``mentions``, a Thread remains 100% rebuildable even after leaving a Channel or
+    after an external Channel is archived or tombstoned.
     """
     thread = await repositories.get_thread(session, thread_id)
     if thread is None:
         raise NotFoundError(f"Thread '{thread_id}' not found", details={"thread_id": thread_id})
 
     ts = now if now is not None else datetime.now(UTC)
-    thread_role = await get_thread_channel_role(
-        session, channel_id=thread.channel_id, thread_id=thread_id
-    )
 
-    # Step 1: Visibility-scoped fetch capped strictly before any excluded pending deliveries.
-    all_messages = await _fetch_all_channel_messages(session, thread.channel_id)
-    exclude_set = set(exclude_message_ids) if exclude_message_ids else set()
-    min_excluded_seq: int | None = None
-    if exclude_set:
-        for m in all_messages:
-            if m.message_id in exclude_set:
-                min_excluded_seq = (
-                    m.seq if min_excluded_seq is None else min(min_excluded_seq, m.seq)
-                )
-    if min_excluded_seq is not None:
-        last_seq = max((m.seq for m in all_messages if m.seq < min_excluded_seq), default=0)
-    else:
-        last_seq = all_messages[-1].seq if all_messages else 0
-    visible_messages = [
-        m
-        for m in all_messages
-        if m.message_id not in exclude_set
-        and (min_excluded_seq is None or m.seq < min_excluded_seq)
-        and is_message_visible_to_thread(m, thread_id=thread_id, thread_role=thread_role)
-    ]
+    # Step 1: Query all transcript_input / transcript_output events for thread_id.
+    transcript_events = await load_transcript_events(session, thread_id)
+    last_seq = transcript_events[-1].seq if transcript_events else 0
 
-    # Step 2: Role mapping (+ Tier 2 summary if over window, BEFORE alternation collapse).
-    projected = _project_messages_to_canonical(
-        visible_messages,
-        thread_id=thread_id,
-        takeover=takeover,
-    )
+    # Step 2: Project transcript events (+ Tier 2 summary if over window).
+    projected: list[dict[str, Any]] = []
+    for ev in transcript_events:
+        msg = project_transcript_event(ev)
+        if msg is not None:
+            projected.append(msg)
+
     if max_verbatim_messages > 0 and len(projected) > max_verbatim_messages:
         older = projected[:-max_verbatim_messages]
         recent = projected[-max_verbatim_messages:]
         summary_text = await _run_summarizer_with_fallback(
             older,
             summarizer=summarizer,
-            log_context="Channel rebuild",
+            log_context="Thread transcript rebuild",
         )
         projected = [
             make_text_message("user", f"[system:compacted_summary]\n{summary_text}"),
             *recent,
         ]
 
-    # Step 3: Honest rebuild notice + merge/transition any unresolved started ToolEffects.
+    # Step 3: Append [system:context_rebuilt] + merge/transition unresolved ToolEffects.
     unresolved = await repositories.list_tool_effects(session, thread_id, status="started")
-    notice_tag = "[system:channel_catchup]" if takeover else "[system:context_rebuilt]"
     notice_lines = [
-        notice_tag,
+        "[system:context_rebuilt]",
         (
-            f"Context was rebuilt from Channel '{thread.channel_id}' history up to seq={last_seq}. "
-            "Earlier raw intermediate tool outputs from completed turns were omitted."
+            f"Context was rebuilt from Thread '{thread_id}' transcript history up to "
+            f"event seq={last_seq}. Earlier raw intermediate tool outputs from completed "
+            "turns were omitted."
         ),
     ]
     if reason:
@@ -890,7 +871,7 @@ async def rebuild_context_from_channel(
         interrupted_at=None,
     )
 
-    # Step 4: Fenced atomic commit of Checkpoint + last_consumed_channel_seq + ThreadEvent.
+    # Step 4: Fenced atomic save of Checkpoint(last_transcript_event_seq) + ThreadEvent.
     checkpoint = await repositories.save_checkpoint(
         session,
         thread_id=thread_id,
@@ -899,7 +880,7 @@ async def rebuild_context_from_channel(
         harness_type=harness_type,
         state=checkpoint_state,
         config_hash=config_hash,
-        last_consumed_channel_seq=last_seq,
+        last_transcript_event_seq=last_seq,
         snapshot_payload=snapshot.to_dict() if locality == "control_plane" else None,
         oar_runtime=oar_runtime if locality == "machine_local" else None,
         harness_session_id=harness_session_id if locality == "machine_local" else None,
@@ -913,10 +894,8 @@ async def rebuild_context_from_channel(
         expected_token=expected_token,
         event_type=event_type,
         payload_json={
-            "channel_id": thread.channel_id,
-            "last_consumed_channel_seq": last_seq,
-            "visible_message_count": len(visible_messages),
-            "takeover": takeover,
+            "last_transcript_event_seq": last_seq,
+            "transcript_event_count": len(transcript_events),
             "harness_type": harness_type,
             "locality": locality,
             "checkpoint_id": checkpoint.checkpoint_id,
@@ -925,14 +904,281 @@ async def rebuild_context_from_channel(
         },
         now=ts,
     )
-    return ChannelRebuildResult(
+    return ThreadRebuildResult(
         checkpoint=checkpoint,
         snapshot=snapshot,
         event=event,
-        replay_prompt_text=_render_replay_prompt_text(projected),
-        last_seq=last_seq,
-        visible_message_count=len(visible_messages),
+        replay_prompt_text=render_replay_prompt_text(projected),
+        last_transcript_event_seq=last_seq,
+        transcript_event_count=len(transcript_events),
         repaired_effect_ids=tuple(repaired_ids),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shared Multi-Channel Inbox Consumption & Transcript Recording
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class IngestDeliveriesResult:
+    """Transactional output of ``ingest_inbox_deliveries`` shared by Runner and OAR."""
+
+    consumed_deliveries: tuple[InboxDelivery, ...] = ()
+    ingested_messages: tuple[ChannelMessage, ...] = ()
+    inbound_blocks: tuple[str, ...] = ()
+    transcript_events: tuple[ThreadEvent, ...] = ()
+    post_commit_events: tuple[PostCommitNotification, ...] = ()
+    touched_channel_ids: tuple[str, ...] = ()
+    causation_message_id: str | None = None
+    has_deferred_deliveries: bool = False
+    last_transcript_event_seq: int = 0
+
+
+async def ingest_inbox_deliveries(
+    session: AsyncSession,
+    *,
+    thread: Thread,
+    expected_token: int,
+    turn_id: str,
+    mode: Literal["turn_start", "mid_turn_now_interrupt", "mid_turn_now"] = "turn_start",
+    batch_size: int = 200,
+    now: datetime | None = None,
+) -> IngestDeliveriesResult:
+    """Consume eligible FIFO deliveries, catch up touched Channels, and record ``transcript_input``.
+
+    Operates flush-only inside ``session``:
+    - Consumes eligible ``InboxDelivery`` rows in FIFO order (``created_at ASC``;
+      ``turn_start`` prefers ``now | interrupt | after_turn`` before ``when_idle``).
+    - Touches ONLY Channels present in the consumed deliveries so unrelated joined
+      Channels never inject extraneous chatter.
+    - For each touched Channel, loads ``kaly_channel_members(ch, "thread", tid)``;
+      if the membership was detached, skips catch-up and watermark advance cleanly.
+    - Runs one bounded query on ``kaly_inbox_deliveries JOIN kaly_channel_messages``
+      with ``seq > last_consumed_seq`` (excluding this call's consumed delivery IDs)
+      to compute ``skip_message_ids`` (``withdrawn`` + previously ``consumed``) and
+      ``min_pending_deferred_seq``.
+    - Paginates unread ``kaly_channel_messages`` in batches until exhausted up to
+      ``< min_pending_deferred_seq`` (skipping self-authored and skipped messages),
+      explicitly merges this call's consumed messages, appends ``transcript_input``
+      events, and advances ``kaly_channel_members.last_consumed_seq`` atomically.
+    """
+    pending = await list_pending_inbox_deliveries(session, thread.thread_id)
+    if not pending:
+        return IngestDeliveriesResult()
+
+    has_deferred = False
+    if mode == "turn_start":
+        immediate_ids = [
+            d.delivery_id for d in pending if d.when in ("now", "interrupt", "after_turn")
+        ]
+        deferred_ids = [d.delivery_id for d in pending if d.when == "when_idle"]
+        if immediate_ids:
+            target_ids = immediate_ids
+            has_deferred = bool(deferred_ids)
+        else:
+            target_ids = deferred_ids
+    elif mode == "mid_turn_now_interrupt":
+        target_ids = [d.delivery_id for d in pending if d.when in ("now", "interrupt")]
+    else:
+        target_ids = [d.delivery_id for d in pending if d.when == "now"]
+
+    if not target_ids:
+        return IngestDeliveriesResult()
+
+    consumed = await repositories.consume_inbox_deliveries(
+        session,
+        thread_id=thread.thread_id,
+        expected_token=expected_token,
+        delivery_ids=target_ids,
+        now=now,
+    )
+    if not consumed:
+        return IngestDeliveriesResult(has_deferred_deliveries=has_deferred)
+
+    consumed_delivery_ids = {d.delivery_id for d in consumed}
+    consumed_msg_ids = [d.channel_message_id for d in consumed]
+
+    loaded_consumed = await load_channel_messages_by_ids(session, consumed_msg_ids)
+    msg_by_id = {m.message_id: m for m in loaded_consumed}
+
+    # Preserve distinct channel encounter order across consumed deliveries.
+    candidate_channel_ids: list[str] = []
+    consumed_msgs_by_channel: dict[str, list[ChannelMessage]] = {}
+    for dlv in consumed:
+        msg = msg_by_id.get(dlv.channel_message_id)
+        if msg is None:
+            continue
+        if msg.channel_id not in consumed_msgs_by_channel:
+            candidate_channel_ids.append(msg.channel_id)
+            consumed_msgs_by_channel[msg.channel_id] = []
+        consumed_msgs_by_channel[msg.channel_id].append(msg)
+
+    fallback_budget_left: int | None = None
+    rg = await repositories.get_resource_group(session, thread.resource_group_id)
+    if rg is not None:
+        pool_rg = (
+            rg
+            if rg.credit_pool_group_id == rg.resource_group_id
+            else await repositories.get_resource_group(session, rg.credit_pool_group_id)
+        )
+        if (
+            pool_rg is not None
+            and pool_rg.auto_wake_credit_limit is not None
+            and pool_rg.auto_wake_credits is not None
+        ):
+            fallback_budget_left = pool_rg.auto_wake_credits
+
+    active_touched_channel_ids: list[str] = []
+    ingested_messages: list[ChannelMessage] = []
+    inbound_blocks: list[str] = []
+    transcript_events: list[ThreadEvent] = []
+    post_commit_events: list[PostCommitNotification] = []
+    last_transcript_seq = 0
+
+    for channel_id in candidate_channel_ids:
+        member = await session.get(ChannelMember, (channel_id, "thread", thread.thread_id))
+        if member is None:
+            # Detached via remove_channel_member or archive_channel: skip cleanly.
+            continue
+        active_touched_channel_ids.append(channel_id)
+
+        last_consumed_seq = member.last_consumed_seq
+
+        dlv_rows = (
+            await session.execute(
+                select(
+                    col(InboxDelivery.delivery_id),
+                    col(InboxDelivery.channel_message_id),
+                    col(InboxDelivery.status),
+                    col(ChannelMessage.seq),
+                )
+                .join(
+                    ChannelMessage,
+                    col(ChannelMessage.message_id) == col(InboxDelivery.channel_message_id),
+                )
+                .where(
+                    col(InboxDelivery.target_thread_id) == thread.thread_id,
+                    col(ChannelMessage.channel_id) == channel_id,
+                    col(InboxDelivery.status).in_(["withdrawn", "pending", "consumed"]),
+                    col(ChannelMessage.seq) > last_consumed_seq,
+                )
+            )
+        ).all()
+
+        withdrawn_ids: set[str] = set()
+        skip_message_ids: set[str] = set()
+        pending_deferred_ids: set[str] = set()
+        min_pending_deferred_seq: int | None = None
+
+        for dlv_id, msg_id, status, msg_seq in dlv_rows:
+            if dlv_id in consumed_delivery_ids:
+                continue
+            if status == "withdrawn":
+                withdrawn_ids.add(msg_id)
+                skip_message_ids.add(msg_id)
+            elif status == "consumed":
+                skip_message_ids.add(msg_id)
+            elif status == "pending":
+                pending_deferred_ids.add(msg_id)
+                min_pending_deferred_seq = (
+                    msg_seq
+                    if min_pending_deferred_seq is None
+                    else min(min_pending_deferred_seq, msg_seq)
+                )
+
+        # Paginate unread messages in batches strictly below min_pending_deferred_seq.
+        cursor = last_consumed_seq
+        contiguous_watermark = last_consumed_seq
+        selected_by_id: dict[str, ChannelMessage] = {}
+        while True:
+            stmt = (
+                select(ChannelMessage)
+                .where(
+                    col(ChannelMessage.channel_id) == channel_id,
+                    col(ChannelMessage.seq) > cursor,
+                )
+                .order_by(col(ChannelMessage.seq).asc())
+                .limit(batch_size)
+            )
+            if min_pending_deferred_seq is not None:
+                stmt = stmt.where(col(ChannelMessage.seq) < min_pending_deferred_seq)
+            batch = list((await session.execute(stmt)).scalars().all())
+            if not batch:
+                break
+            for msg in batch:
+                contiguous_watermark = max(contiguous_watermark, msg.seq)
+                if msg.message_id in skip_message_ids or msg.message_id in pending_deferred_ids:
+                    continue
+                if msg.from_kind == "thread" and msg.from_id == thread.thread_id:
+                    continue
+                selected_by_id[msg.message_id] = msg
+            cursor = batch[-1].seq
+            if len(batch) < batch_size:
+                break
+
+        # Explicitly merge this call's consumed messages (covering out-of-order now deliveries).
+        for msg in consumed_msgs_by_channel[channel_id]:
+            if msg.message_id in withdrawn_ids:
+                continue
+            selected_by_id[msg.message_id] = msg
+            if min_pending_deferred_seq is None:
+                contiguous_watermark = max(contiguous_watermark, msg.seq)
+
+        ordered = sorted(selected_by_id.values(), key=lambda m: m.seq)
+        for msg in ordered:
+            ev = await repositories.append_thread_event(
+                session,
+                thread_id=thread.thread_id,
+                expected_token=expected_token,
+                event_type="transcript_input",
+                turn_id=turn_id,
+                causation_message_id=msg.message_id,
+                payload_json={
+                    "channel_id": msg.channel_id,
+                    "channel_message_id": msg.message_id,
+                    "channel_seq": msg.seq,
+                    "from": {
+                        "kind": msg.from_kind,
+                        "id": msg.from_id,
+                        "display_name": msg.from_display_name,
+                    },
+                    "origin": msg.origin,
+                    "mentions": list(msg.mentions),
+                    "text": msg.body_text,
+                    "attachments": [dict(a) for a in msg.attachments_json],
+                },
+                now=now,
+            )
+            transcript_events.append(ev)
+            last_transcript_seq = max(last_transcript_seq, ev.seq)
+            post_commit_events.extend(build_thread_event_notifications(ev, turn_id=turn_id))
+            ingested_messages.append(msg)
+            inbound_blocks.append(
+                format_inbound_channel_message(msg, fallback_budget_left=fallback_budget_left)
+            )
+
+        if contiguous_watermark > last_consumed_seq:
+            await repositories.advance_member_watermark(
+                session,
+                channel_id=channel_id,
+                thread_id=thread.thread_id,
+                expected_token=expected_token,
+                last_consumed_seq=contiguous_watermark,
+                now=now,
+            )
+
+    causation_message_id = ingested_messages[-1].message_id if ingested_messages else None
+    return IngestDeliveriesResult(
+        consumed_deliveries=tuple(consumed),
+        ingested_messages=tuple(ingested_messages),
+        inbound_blocks=tuple(inbound_blocks),
+        transcript_events=tuple(transcript_events),
+        post_commit_events=tuple(post_commit_events),
+        touched_channel_ids=tuple(active_touched_channel_ids),
+        causation_message_id=causation_message_id,
+        has_deferred_deliveries=has_deferred,
+        last_transcript_event_seq=last_transcript_seq,
     )
 
 
@@ -1308,28 +1554,21 @@ def format_inbound_channel_message(
     *,
     fallback_budget_left: int | None = None,
 ) -> str:
-    """Render a visible ``ChannelMessage`` into the canonical model-facing inbound block."""
-    header_parts = [
-        f"from: {msg.from_kind}:{msg.from_id}",
-        f"channel: {msg.channel_id}",
-        f"seq: {msg.seq}",
-    ]
-    if msg.message_kind != "chat":
-        header_parts.append(f"kind: {msg.message_kind}")
-    if msg.origin != "user":
-        header_parts.append(f"origin: {msg.origin}")
-    lines = [f"[{' | '.join(header_parts)}]"]
+    """Render a homogeneous ``ChannelMessage`` into the canonical model-facing inbound block."""
     raw_budget = msg.metadata_json.get("budget_remaining")
     budget_left: int | None = raw_budget if isinstance(raw_budget, int) else None
     if budget_left is None and msg.origin != "user":
         budget_left = fallback_budget_left
-    if isinstance(budget_left, int) and budget_left <= 2:
-        lines.append(f"[budget: {budget_left} auto-wakes left]")
-    if msg.body_text:
-        lines.append(msg.body_text)
-    if msg.attachments_json:
-        lines.append(f"[attachments: {compact_json(msg.attachments_json)}]")
-    return "\n".join(lines)
+    return format_inbound_message_block(
+        from_kind=msg.from_kind,
+        from_id=msg.from_id,
+        channel_id=msg.channel_id,
+        channel_seq=msg.seq,
+        text=msg.body_text,
+        origin=msg.origin,
+        attachments=msg.attachments_json,
+        budget_remaining=budget_left,
+    )
 
 
 def machine_handle_from_row(machine: Machine) -> MachineHandle:
@@ -1483,7 +1722,7 @@ async def list_pending_inbox_deliveries(
     session: AsyncSession,
     thread_id: str,
 ) -> list[InboxDelivery]:
-    """Return pending ``InboxDelivery`` rows for ``thread_id`` ordered by priority desc, FIFO."""
+    """Return pending ``InboxDelivery`` rows for ``thread_id`` in FIFO order."""
     stmt = (
         select(InboxDelivery)
         .where(
@@ -1491,8 +1730,8 @@ async def list_pending_inbox_deliveries(
             col(InboxDelivery.status) == "pending",
         )
         .order_by(
-            col(InboxDelivery.priority).desc(),
             col(InboxDelivery.created_at).asc(),
+            col(InboxDelivery.delivery_id).asc(),
         )
     )
     return list((await session.execute(stmt)).scalars().all())
@@ -1516,10 +1755,12 @@ async def load_channel_messages_by_ids(
 __all__ = [
     "DEFAULT_TIER1_EXCLUDE_TOOLS",
     "SNAPSHOT_VERSION",
-    "ChannelRebuildResult",
+    "TRANSCRIPT_EVENT_TYPES",
     "CompactionResult",
     "ContinuableSnapshot",
+    "IngestDeliveriesResult",
     "SummarizerFn",
+    "ThreadRebuildResult",
     "TieredCompaction",
     "build_machine_state_entries",
     "clear_tool_results",
@@ -1529,13 +1770,14 @@ __all__ = [
     "estimate_messages_chars",
     "extract_plain_text",
     "format_inbound_channel_message",
+    "format_inbound_message_block",
     "format_machine_state_update",
     "format_recovery_notice",
-    "get_thread_channel_role",
-    "is_message_visible_to_thread",
+    "ingest_inbox_deliveries",
     "is_provider_valid",
     "list_pending_inbox_deliveries",
     "load_channel_messages_by_ids",
+    "load_transcript_events",
     "machine_handle_from_row",
     "make_interrupted_tool_return_part",
     "make_text_message",
@@ -1544,9 +1786,11 @@ __all__ = [
     "normalize_egress_tool_pairs",
     "normalize_message_alternation",
     "normalize_provider_family",
-    "rebuild_context_from_channel",
+    "project_transcript_event",
+    "rebuild_context_from_thread",
     "record_tool_effect_finished",
     "record_tool_effect_started",
+    "render_replay_prompt_text",
     "repair_interrupted_history",
     "resolve_provider_family",
     "summarize_history",

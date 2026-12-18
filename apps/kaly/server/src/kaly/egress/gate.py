@@ -4,29 +4,30 @@ Implements Design 03 §1–3 between Thread Loops (Pydantic AI or Machine-hosted
 OAR harnesses) and ``MessageRouter``:
 
 - **4-state turn lifecycle (``TurnEgressState``)**: Tracks per-turn state,
-  staged drafts, and draft delivery counts in a single bounded LRU
-  ``OrderedDict`` (``max_tracked_turns``, default 1024) across
+  staged drafts, draft delivery counts, and ``streamed_channel_ids`` in a single
+  bounded LRU ``OrderedDict`` (``max_tracked_turns``, default 1024) across
   ``STREAMING_TEXT``, ``HOLDING_FOR_TOOL``, ``FLUSHED`` (terminal), and
   ``ABORTED`` (terminal).
 - **4-state first-line addressing filter (``TurnStreamFilter``)**: Governs
-  direct plain-text output across ``HEADER_BUFFERING``,
+  direct plain-text output strictly to authorized Channels
+  (``authorized_channel_ids``) with an optional turn-scoped
+  ``default_channel_id``. Transitions across ``HEADER_BUFFERING``,
   ``STREAMING_AUTHORIZED``, ``SILENT_SUPPRESS``, and ``VIOLATION_HOLD`` with a
-  128-byte UTF-8 header bound, ``@to: <kind>:<id>`` verification and header
-  stripping, exact ``DONE`` suppression, strict ``implicit_default_recipient``
-  eligibility checks, and verbatim ``StagedDraft`` capture (preserving line
-  breaks across chunk boundaries) on violations.
+  128-byte UTF-8 header bound, ``@to: channel:<id>`` verification and header
+  stripping, exact ``DONE`` suppression, and verbatim ``StagedDraft`` capture
+  on violations.
 - **Write-ahead transaction discipline**: ``emit_text_delta`` writes strictly to
-  Redis ``channel_stream_key`` with zero PG writes and zero ``seq`` allocation.
-  Every PG-writing method (``emit_execution_step``, ``deliver_draft``,
-  ``reply_to``, ``commit_chat_message``) accepts ``auto_commit: bool = True``:
-  when ``True``, PostgreSQL commits BEFORE in-memory turn state advances and
-  BEFORE Redis notifications publish (so a commit failure leaves turn state
-  untouched and emits zero ghost events); when ``False``, only ``flush`` occurs
-  and callers own ``commit`` + ``await gate.publish(result)``.
-- **Cross-channel authorization**: Crossing ``source_channel_id -> target``
-  enforces matching ``namespace`` plus an explicit ``external_sender`` row in
-  ``kaly_channel_members``, automatically passing
-  ``mirror_source_channel_id`` so outbound mirrors persist atomically.
+  Redis (both ``channel_stream_key`` and ``thread_events_key``) with zero PG
+  writes and zero ``seq`` allocation. Every PG-writing method
+  (``emit_execution_step``, ``deliver_draft``, ``reply_to``,
+  ``commit_chat_message``) requires non-optional ``expected_token: int`` and
+  accepts ``auto_commit: bool = True``: when ``True``, PostgreSQL commits
+  BEFORE in-memory turn state advances and BEFORE Redis notifications publish.
+- **Pure-Channel Thread egress & atomic transcript**: All Thread outbound
+  messages target a joined writable ``Channel`` via ``MessageRouter.deliver``
+  and atomically persist a fenced ``transcript_output`` ``ThreadEvent`` (plus
+  an ``auto_wake_blocked`` ``ThreadEvent`` when any wake target is blocked by
+  anti-loop credits/pause) inside the same transaction.
 """
 
 from __future__ import annotations
@@ -41,21 +42,11 @@ from enum import StrEnum
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col, select
 
 from kaly.storage import repositories
-from kaly.storage.errors import ConflictError, ForbiddenError, NotFoundError
+from kaly.storage.errors import ConflictError, NotFoundError
 from kaly.storage.ids import new_id
-from kaly.storage.models import (
-    Channel,
-    ChannelMember,
-    DeliveryWhen,
-    MessageKind,
-    MessageOrigin,
-    Thread,
-    ThreadAddressingMode,
-    ThreadEvent,
-)
+from kaly.storage.models import DeliveryWhen, MessageOrigin, ThreadEvent
 from kaly.storage.redis import (
     RedisClient,
     channel_stream_key,
@@ -69,8 +60,8 @@ from .router import (
     MessageContent,
     MessageRouter,
     PostCommitNotification,
+    build_thread_event_notifications,
     publish_notifications_best_effort,
-    serialize_thread_event,
 )
 
 logger = logging.getLogger(__name__)
@@ -126,64 +117,7 @@ class _TurnRecord:
     state: TurnEgressState
     staged_drafts: dict[str, StagedDraft] = field(default_factory=dict)
     draft_delivery_count: int = 0
-
-
-def is_implicit_default_eligible(
-    members: Sequence[ChannelMember],
-    active_thread_ids: Collection[str],
-) -> bool:
-    """Return ``True`` iff a Channel satisfies strict 1:1 ``implicit_default_recipient`` rules.
-
-    Per Design 03 §1.4, implicit default addressing is permitted ONLY when the
-    owning Channel contains:
-    - exactly 1 active Thread, registered with role ``"member"`` (no other
-      active ``member``, ``moderator``, or ``direct`` Threads),
-    - exactly 1 authorized human ``chat_user`` row, and
-    - zero ``external_sender`` rows.
-    """
-    active_set = set(active_thread_ids)
-    active_thread_roles: list[str] = []
-    chat_user_count = 0
-    external_sender_count = 0
-
-    for member in members:
-        if member.role == "external_sender":
-            external_sender_count += 1
-        elif member.role == "chat_user":
-            chat_user_count += 1
-        elif member.actor_kind == "thread" and member.actor_id in active_set:
-            active_thread_roles.append(member.role)
-
-    return (
-        len(active_thread_roles) == 1
-        and active_thread_roles[0] == "member"
-        and chat_user_count == 1
-        and external_sender_count == 0
-    )
-
-
-def _normalize_target_map(
-    authorized_targets: Sequence[ActorRef | str] | Mapping[str, ActorRef],
-) -> dict[str, ActorRef]:
-    if isinstance(authorized_targets, Mapping):
-        result: dict[str, ActorRef] = {}
-        for key, actor in authorized_targets.items():
-            result[key] = actor
-            result[actor.compact()] = actor
-        return result
-
-    result = {}
-    for entry in authorized_targets:
-        if isinstance(entry, ActorRef):
-            result[entry.compact()] = entry
-        elif ":" in entry:
-            kind, actor_id = entry.split(":", 1)
-            actor = ActorRef(kind=kind.strip(), id=actor_id.strip())
-            result[actor.compact()] = actor
-        else:
-            token = entry.strip()
-            result[token] = ActorRef(kind="actor", id=token)
-    return result
+    streamed_channel_ids: set[str] = field(default_factory=set)
 
 
 def _could_be_header_or_done_prefix(text: str) -> bool:
@@ -196,8 +130,6 @@ def _could_be_header_or_done_prefix(text: str) -> bool:
         return True
     if text.startswith(_DONE_TOKEN):
         rest = text[len(_DONE_TOKEN) :]
-        # Still a valid DONE line candidate only if everything after DONE on the
-        # first line so far is horizontal whitespace or newline.
         return all(ch in (" ", "\t", "\r", "\n") for ch in rest)
     return False
 
@@ -205,55 +137,38 @@ def _could_be_header_or_done_prefix(text: str) -> bool:
 class TurnStreamFilter:
     """Standalone 4-state first-line addressing filter for direct plain-text harness output.
 
-    Initialization preconditions:
-    - ``authorized_targets`` accepts ``ActorRef`` instances, compact
-      ``"kind:id"`` strings, bare actor tokens (mapped to
-      ``ActorRef("actor", token)``), or an explicit ``Mapping[str, ActorRef]``.
-    - Implicit default recipient streaming activates ONLY when ALL three
-      conditions hold: ``addressing_mode == "implicit_default_recipient"``,
-      ``implicit_default_eligible is True`` (verified via
-      ``is_implicit_default_eligible``), and ``default_target is not None``.
-      Otherwise the filter enforces ``strict_addressed`` behavior.
-
-    Runtime contract:
-    - Call ``feed(delta)`` for each incremental text chunk from any harness and
-      ``finish()`` when the stream ends.
-    - In ``HEADER_BUFFERING``, ``feed`` returns ``""`` while buffering up to
-      ``max_header_bytes`` (default 128 UTF-8 bytes) or until the first ``\\n``.
-    - Upon transitioning to ``STREAMING_AUTHORIZED``, strips the ``@to:`` line
-      and emits only authorized body text.
-    - Upon matching exact ``DONE``, transitions to ``SILENT_SUPPRESS`` and emits
-      nothing; any unexpected non-whitespace trailing content causes ``finish()``
-      to escalate to ``VIOLATION_HOLD`` and stage a ``StagedDraft`` containing
-      the trailing text.
-    - Upon any header violation, transitions to ``VIOLATION_HOLD`` with zero
-      chat-channel emission and captures the complete raw output (preserving the
-      first-line ``\\n`` across chunk boundaries) into ``staged_draft`` when
-      ``finish()`` is called.
+    Accepts strictly ``authorized_channel_ids`` and an optional
+    ``default_channel_id`` (which must belong to ``authorized_channel_ids`` when
+    set):
+    - When ``default_channel_id is not None``, transitions to
+      ``STREAMING_AUTHORIZED(default_channel_id)`` as soon as leading tokens
+      cannot form ``@to:`` or ``DONE``.
+    - When ``default_channel_id is None``, requires explicit
+      ``@to: channel:<id>`` (with ``<id> in authorized_channel_ids``) or exact
+      ``DONE``.
+    - Exposes ``target_channel_id: str | None`` once authorized.
     """
 
     def __init__(
         self,
         *,
         turn_id: str,
-        authorized_targets: Sequence[ActorRef | str] | Mapping[str, ActorRef],
-        addressing_mode: ThreadAddressingMode = "strict_addressed",
-        default_target: ActorRef | None = None,
-        implicit_default_eligible: bool = False,
+        authorized_channel_ids: Collection[str],
+        default_channel_id: str | None = None,
         max_header_bytes: int = _DEFAULT_MAX_HEADER_BYTES,
     ) -> None:
+        authorized = frozenset(authorized_channel_ids)
+        if default_channel_id is not None and default_channel_id not in authorized:
+            raise ValueError(
+                f"default_channel_id '{default_channel_id}' must be in authorized_channel_ids"
+            )
         self._turn_id = turn_id
-        self._authorized = _normalize_target_map(authorized_targets)
-        self._default_target = default_target
-        self._implicit_enabled = (
-            addressing_mode == "implicit_default_recipient"
-            and implicit_default_eligible
-            and default_target is not None
-        )
+        self._authorized_channel_ids = authorized
+        self._default_channel_id = default_channel_id
         self._max_header_bytes = max(1, max_header_bytes)
 
         self._state: FirstLineFilterState = FirstLineFilterState.HEADER_BUFFERING
-        self._target: ActorRef | None = None
+        self._target_channel_id: str | None = None
         self._buffer = ""
         self._saw_non_ws = False
         self._authorized_parts: list[str] = []
@@ -269,9 +184,9 @@ class TurnStreamFilter:
         return self._state
 
     @property
-    def target(self) -> ActorRef | None:
-        """Authorized recipient once in ``STREAMING_AUTHORIZED``, else ``None``."""
-        return self._target
+    def target_channel_id(self) -> str | None:
+        """Authorized target ``channel_id`` once in ``STREAMING_AUTHORIZED``, else ``None``."""
+        return self._target_channel_id
 
     @property
     def body(self) -> str:
@@ -316,7 +231,6 @@ class TurnStreamFilter:
             self._held_parts.append(delta)
             return ""
 
-        # State == HEADER_BUFFERING: skip leading whitespace before first token.
         chunk = delta
         if not self._saw_non_ws:
             stripped = chunk.lstrip()
@@ -332,12 +246,13 @@ class TurnStreamFilter:
             self._buffer = ""
             return self._resolve_first_line(first_line, remainder, has_newline=True)
 
-        # No newline yet: check fast implicit-default release before byte bound.
-        if self._implicit_enabled and not _could_be_header_or_done_prefix(self._buffer):
+        if self._default_channel_id is not None and not _could_be_header_or_done_prefix(
+            self._buffer
+        ):
             released = self._buffer
             self._buffer = ""
             self._state = FirstLineFilterState.STREAMING_AUTHORIZED
-            self._target = self._default_target
+            self._target_channel_id = self._default_channel_id
             self._authorized_parts.append(released)
             return released
 
@@ -347,11 +262,7 @@ class TurnStreamFilter:
         return ""
 
     def finish(self) -> str:
-        """Finalize stream processing at turn end and return any remaining authorized text.
-
-        Stages a ``StagedDraft`` (accessible via ``self.staged_draft``) whenever
-        the filter ends in ``VIOLATION_HOLD``.
-        """
+        """Finalize stream processing at turn end and return any remaining authorized text."""
         if self._finished:
             return ""
         self._finished = True
@@ -365,9 +276,9 @@ class TurnStreamFilter:
                 self._state = FirstLineFilterState.SILENT_SUPPRESS
             elif stripped.startswith(_HEADER_PREFIX):
                 emitted = self._resolve_first_line(buf, "", has_newline=False)
-            elif self._implicit_enabled and self._default_target is not None:
+            elif self._default_channel_id is not None:
                 self._state = FirstLineFilterState.STREAMING_AUTHORIZED
-                self._target = self._default_target
+                self._target_channel_id = self._default_channel_id
                 self._authorized_parts.append(buf)
                 emitted = buf
             else:
@@ -409,11 +320,13 @@ class TurnStreamFilter:
         match = _ADDRESS_HEADER_RE.match(stripped)
         if match is not None:
             raw_target = match.group(1)
-            resolved = self._authorized.get(raw_target)
-            if resolved is None:
+            if not raw_target.startswith("channel:"):
+                return self._enter_violation("unauthorized_target", full)
+            channel_id = raw_target.removeprefix("channel:")
+            if not channel_id or channel_id not in self._authorized_channel_ids:
                 return self._enter_violation("unauthorized_target", full)
             self._state = FirstLineFilterState.STREAMING_AUTHORIZED
-            self._target = resolved
+            self._target_channel_id = channel_id
             if remainder:
                 self._authorized_parts.append(remainder)
             return remainder
@@ -421,9 +334,9 @@ class TurnStreamFilter:
         if stripped.startswith(_HEADER_PREFIX):
             return self._enter_violation("invalid_addressing_header", full)
 
-        if self._implicit_enabled and self._default_target is not None:
+        if self._default_channel_id is not None:
             self._state = FirstLineFilterState.STREAMING_AUTHORIZED
-            self._target = self._default_target
+            self._target_channel_id = self._default_channel_id
             self._authorized_parts.append(full)
             return full
 
@@ -443,20 +356,12 @@ class EgressGate:
 
     State & transaction caveats:
     - Maintains a single bounded LRU ``OrderedDict`` (``max_tracked_turns``)
-      tracking each ``turn_id``'s ``TurnEgressState``, staged drafts, and draft
-      delivery count. When ``redis`` is omitted, defaults to ``router.redis``.
-    - All PG-writing methods follow a strict single ``auto_commit: bool = True``
-      contract:
-      - When ``auto_commit=True``, PostgreSQL commits BEFORE in-memory turn
-        state transitions (e.g. ``FLUSHED``) and BEFORE Redis notifications are
-        published, ensuring a failed commit leaves turn state intact and emits
-        zero ghost events.
-      - When ``auto_commit=False``, PostgreSQL is flushed without committing or
-        publishing, and in-memory turn state advances immediately upon flush;
-        if the caller subsequently rolls back the outer DB transaction, this
-        in-memory state is NOT automatically reverted, so callers should use
-        ``auto_commit=False`` only when the outer transaction commits atomically
-        or abandon the ``turn_id`` on rollback.
+      tracking each ``turn_id``'s ``TurnEgressState``, staged drafts, draft
+      delivery count, and ``streamed_channel_ids``.
+    - All PG-writing methods require non-optional ``expected_token: int`` and
+      follow a strict ``auto_commit: bool = True`` contract: when ``True``,
+      PostgreSQL commits BEFORE in-memory turn state transitions and BEFORE
+      Redis notifications publish.
     """
 
     def __init__(
@@ -484,7 +389,7 @@ class EgressGate:
 
     @property
     def router(self) -> MessageRouter:
-        """Underlying scoped ``MessageRouter``."""
+        """Underlying homogeneous ``MessageRouter``."""
         return self._router
 
     def get_turn_state(self, turn_id: str) -> TurnEgressState | None:
@@ -535,13 +440,15 @@ class EgressGate:
         *,
         part_index: int = 0,
     ) -> bool:
-        """Emit an ephemeral authorized text delta strictly to Redis ``channel_stream_key``.
+        """Emit an ephemeral authorized text delta to both channel and thread Redis streams.
 
-        Performs zero PostgreSQL writes and allocates zero ``seq`` numbers.
-        Rejects turns already in ``FLUSHED`` or ``ABORTED`` state.
+        Records ``channel_id`` in ``_TurnRecord.streamed_channel_ids`` so
+        ``reset_draft`` and ``abort_turn`` automatically clean up all streamed
+        targets. Performs zero PostgreSQL writes and allocates zero ``seq``.
         """
         self._ensure_not_terminal(turn_id, "emit text delta")
-        self._touch_or_create_turn(turn_id, state=TurnEgressState.STREAMING_TEXT)
+        rec = self._touch_or_create_turn(turn_id, state=TurnEgressState.STREAMING_TEXT)
+        rec.streamed_channel_ids.add(channel_id)
         if self._redis is None:
             return False
         frame = {
@@ -552,17 +459,19 @@ class EgressGate:
             "part_index": part_index,
             "delta": {"kind": "text_delta", "text": delta},
         }
-        try:
-            await self._redis.publish_json(channel_stream_key(channel_id), frame)
-        except Exception:
-            logger.warning(
-                "Failed to publish ephemeral text delta for turn %s on channel %s",
-                turn_id,
-                channel_id,
-                exc_info=True,
-            )
-            return False
-        return True
+        published_any = False
+        for topic in (channel_stream_key(channel_id), thread_events_key(thread_id)):
+            try:
+                await self._redis.publish_json(topic, frame)
+                published_any = True
+            except Exception:
+                logger.warning(
+                    "Failed to publish ephemeral text delta for turn %s to %s",
+                    turn_id,
+                    topic,
+                    exc_info=True,
+                )
+        return published_any
 
     def hold_for_tool(self, turn_id: str) -> TurnEgressState:
         """Transition a non-terminal turn into ``HOLDING_FOR_TOOL`` during tool execution."""
@@ -573,23 +482,22 @@ class EgressGate:
         self,
         session: AsyncSession,
         *,
-        channel_id: str,
         thread_id: str,
         expected_token: int,
         turn_id: str,
         event_type: str,
         payload: Mapping[str, Any] | None = None,
+        origin_channel_id: str | None = None,
         causation_message_id: str | None = None,
         auto_commit: bool = True,
         now: datetime | None = None,
     ) -> ExecutionStepResult:
-        """Persist a fenced ``ThreadEvent`` and schedule live ``execution_step`` fan-out.
+        """Persist a fenced ``ThreadEvent`` and schedule live Redis fan-out.
 
-        Transitions the turn to ``HOLDING_FOR_TOOL``. When ``auto_commit=True``,
-        commits ``session`` before advancing in-memory turn state and publishing
-        to ``channel_stream_key`` and ``thread_events_key``; when
-        ``auto_commit=False``, flushes only and returns notifications for
-        caller-managed post-commit publication.
+        Always publishes ``live_event`` to ``thread_events_key(thread_id)``.
+        Fans out ``execution_step`` to ``channel_stream_key(origin_channel_id)``
+        ONLY when ``origin_channel_id is not None`` and ``event_type`` is not a
+        ``transcript_*`` event.
         """
         self._ensure_not_terminal(turn_id, "emit execution step")
         event = await repositories.append_thread_event(
@@ -602,38 +510,20 @@ class EgressGate:
             causation_message_id=causation_message_id,
             now=now,
         )
-        serialized = serialize_thread_event(event)
-        notifications = (
-            PostCommitNotification(
-                topic=channel_stream_key(channel_id),
-                payload={
-                    "type": "execution_step",
-                    "channel_id": channel_id,
-                    "thread_id": thread_id,
-                    "thread_seq": event.seq,
-                    "turn_id": turn_id,
-                    "causation_message_id": causation_message_id,
-                    "event": serialized,
-                },
-            ),
-            PostCommitNotification(
-                topic=thread_events_key(thread_id),
-                payload={
-                    "type": "live_event",
-                    "thread_id": thread_id,
-                    "seq": event.seq,
-                    "turn_id": turn_id,
-                    "event": serialized,
-                },
-            ),
+        notes = build_thread_event_notifications(
+            event,
+            channel_id=origin_channel_id,
+            causation_message_id=causation_message_id,
+            turn_id=turn_id,
         )
+
         if auto_commit:
             await session.commit()
         state = self._touch_or_create_turn(turn_id, state=TurnEgressState.HOLDING_FOR_TOOL).state
         result = ExecutionStepResult(
             event=event,
             state=state,
-            post_commit_events=notifications,
+            post_commit_events=tuple(notes),
         )
         if auto_commit:
             await self.publish(result)
@@ -682,17 +572,15 @@ class EgressGate:
         self,
         session: AsyncSession,
         *,
-        channel_id: str,
+        target_channel_id: str,
         thread_id: str,
         turn_id: str,
+        expected_token: int,
         content: str | None = None,
         draft_id: str | None = None,
-        to_kind: str = "channel",
-        to_id: str | None = None,
-        expected_token: int | None = None,
+        mentions: Sequence[str] = (),
         metadata: Mapping[str, Any] | None = None,
         attachments: Sequence[Mapping[str, Any]] | None = None,
-        message_kind: MessageKind = "chat",
         origin: MessageOrigin = "automation",
         causation_id: str | None = None,
         correlation_id: str | None = None,
@@ -701,11 +589,7 @@ class EgressGate:
         auto_commit: bool = True,
         now: datetime | None = None,
     ) -> DeliveryResult:
-        """Promote a staged ``draft_id`` or publish bounded direct draft ``content``.
-
-        Enforces ``max_drafts_per_turn`` (``ConflictError(code="draft_limit_exceeded")``),
-        ``max_draft_bytes`` (``ValueError``), and cross-channel authorization.
-        """
+        """Promote a staged ``draft_id`` or publish direct draft ``content`` to a Channel."""
         self._ensure_not_terminal(turn_id, "deliver draft")
 
         existing_rec = self._turns.get(turn_id)
@@ -746,15 +630,13 @@ class EgressGate:
 
         result = await self._deliver_from_thread(
             session,
-            source_channel_id=channel_id,
+            target_channel_id=target_channel_id,
             thread_id=thread_id,
             turn_id=turn_id,
-            to_kind=to_kind,
-            to_id=to_id if to_id is not None else channel_id,
-            content=MessageContent(text=body_text, attachments=attachments or ()),
             expected_token=expected_token,
+            content=MessageContent(text=body_text, attachments=attachments or ()),
+            mentions=mentions,
             metadata=extra_meta,
-            message_kind=message_kind,
             origin=origin,
             causation_id=causation_id,
             correlation_id=correlation_id,
@@ -779,16 +661,14 @@ class EgressGate:
         self,
         session: AsyncSession,
         *,
-        source_channel_id: str,
+        target_channel_id: str,
         thread_id: str,
         turn_id: str,
-        to_kind: str,
-        to_id: str,
+        expected_token: int,
         content: str | MessageContent,
-        expected_token: int | None = None,
+        mentions: Sequence[str] = (),
         attachments: Sequence[Mapping[str, Any]] | None = None,
         metadata: Mapping[str, Any] | None = None,
-        message_kind: MessageKind = "chat",
         origin: MessageOrigin = "automation",
         causation_id: str | None = None,
         correlation_id: str | None = None,
@@ -797,19 +677,17 @@ class EgressGate:
         auto_commit: bool = True,
         now: datetime | None = None,
     ) -> DeliveryResult:
-        """Synchronous tool egress enforcing cross-channel authorization and atomic mirroring."""
+        """Synchronous tool egress posting strictly to a joined writable ``Channel``."""
         self._ensure_not_terminal(turn_id, "reply_to")
         result = await self._deliver_from_thread(
             session,
-            source_channel_id=source_channel_id,
+            target_channel_id=target_channel_id,
             thread_id=thread_id,
             turn_id=turn_id,
-            to_kind=to_kind,
-            to_id=to_id,
-            content=_normalize_content(content, attachments),
             expected_token=expected_token,
+            content=_normalize_content(content, attachments),
+            mentions=mentions,
             metadata=metadata,
-            message_kind=message_kind,
             origin=origin,
             causation_id=causation_id,
             correlation_id=correlation_id,
@@ -826,17 +704,15 @@ class EgressGate:
         self,
         session: AsyncSession,
         *,
-        channel_id: str,
+        target_channel_id: str,
         thread_id: str,
         turn_id: str,
+        expected_token: int,
         content: str | MessageContent,
+        mentions: Sequence[str] = (),
         metadata: Mapping[str, Any] | None = None,
         attachments: Sequence[Mapping[str, Any]] | None = None,
-        to_kind: str = "channel",
-        to_id: str | None = None,
-        message_kind: MessageKind = "chat",
         origin: MessageOrigin = "automation",
-        expected_token: int | None = None,
         causation_id: str | None = None,
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
@@ -844,24 +720,17 @@ class EgressGate:
         auto_commit: bool = True,
         now: datetime | None = None,
     ) -> DeliveryResult:
-        """Persist the turn's final chat message, route wakes, and transition turn to ``FLUSHED``.
-
-        Injects ``turn_id`` into ``metadata_json`` so downstream WebSocket
-        clients match the committed ``live_event`` to their ephemeral draft
-        buffer and clear it cleanly.
-        """
+        """Persist the turn's final message, record transcript, and transition to ``FLUSHED``."""
         self._ensure_not_terminal(turn_id, "commit chat message")
         result = await self._deliver_from_thread(
             session,
-            source_channel_id=channel_id,
+            target_channel_id=target_channel_id,
             thread_id=thread_id,
             turn_id=turn_id,
-            to_kind=to_kind,
-            to_id=to_id if to_id is not None else channel_id,
-            content=_normalize_content(content, attachments),
             expected_token=expected_token,
+            content=_normalize_content(content, attachments),
+            mentions=mentions,
             metadata=metadata,
-            message_kind=message_kind,
             origin=origin,
             causation_id=causation_id,
             correlation_id=correlation_id,
@@ -875,23 +744,79 @@ class EgressGate:
 
         rec = self._touch_or_create_turn(turn_id, state=TurnEgressState.FLUSHED)
         rec.staged_drafts.clear()
+        rec.streamed_channel_ids.clear()
 
         if auto_commit:
             await self.publish(result)
         return result
 
+    async def _broadcast_ephemeral_delta(
+        self,
+        *,
+        thread_id: str,
+        turn_id: str,
+        channel_ids: Sequence[str],
+        delta: Mapping[str, Any],
+    ) -> None:
+        delta_payload = dict(delta)
+        notifications: list[PostCommitNotification] = [
+            PostCommitNotification(
+                topic=thread_events_key(thread_id),
+                payload={
+                    "type": "ephemeral_delta",
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "part_index": 0,
+                    "delta": delta_payload,
+                },
+            )
+        ]
+        for cid in channel_ids:
+            notifications.append(
+                PostCommitNotification(
+                    topic=channel_stream_key(cid),
+                    payload={
+                        "type": "ephemeral_delta",
+                        "channel_id": cid,
+                        "thread_id": thread_id,
+                        "turn_id": turn_id,
+                        "part_index": 0,
+                        "delta": delta_payload,
+                    },
+                )
+            )
+        await publish_notifications_best_effort(self._redis, notifications)
+
+    async def reset_draft(
+        self,
+        thread_id: str,
+        turn_id: str,
+        *,
+        reason: str = "tool_call",
+    ) -> None:
+        """Broadcast ``draft_reset`` to the Thread stream and every streamed Channel this turn."""
+        rec = self._turns.get(turn_id)
+        streamed_channels = sorted(rec.streamed_channel_ids) if rec is not None else []
+        if rec is not None:
+            rec.streamed_channel_ids.clear()
+
+        await self._broadcast_ephemeral_delta(
+            thread_id=thread_id,
+            turn_id=turn_id,
+            channel_ids=streamed_channels,
+            delta={"kind": "draft_reset", "reason": reason},
+        )
+
     async def abort_turn(
         self,
-        channel_id: str,
         thread_id: str,
         turn_id: str,
         reason: str = "aborted",
     ) -> TurnEgressState:
-        """Idempotently abort a non-flushed turn and broadcast terminal ``turn_aborted`` deltas.
+        """Idempotently abort a non-flushed turn and broadcast ``turn_aborted`` deltas.
 
-        Raises ``ConflictError(code="invalid_state")`` if ``turn_id`` is already
-        ``FLUSHED``. Returns ``TurnEgressState.ABORTED`` without republishing if
-        already ``ABORTED``.
+        Publishes to ``thread_events_key(thread_id)`` and every ``channel_id``
+        recorded in ``_TurnRecord.streamed_channel_ids``.
         """
         rec = self._turns.get(turn_id)
         if rec is not None and rec.state == TurnEgressState.FLUSHED:
@@ -904,23 +829,16 @@ class EgressGate:
             self._turns.move_to_end(turn_id)
             return TurnEgressState.ABORTED
 
+        streamed_channels = sorted(rec.streamed_channel_ids) if rec is not None else []
         updated = self._touch_or_create_turn(turn_id, state=TurnEgressState.ABORTED)
         updated.staged_drafts.clear()
+        updated.streamed_channel_ids.clear()
 
-        frame = {
-            "type": "ephemeral_delta",
-            "channel_id": channel_id,
-            "thread_id": thread_id,
-            "turn_id": turn_id,
-            "part_index": 0,
-            "delta": {"kind": "turn_aborted", "reason": reason},
-        }
-        await publish_notifications_best_effort(
-            self._redis,
-            (
-                PostCommitNotification(topic=channel_stream_key(channel_id), payload=frame),
-                PostCommitNotification(topic=thread_events_key(thread_id), payload=frame),
-            ),
+        await self._broadcast_ephemeral_delta(
+            thread_id=thread_id,
+            turn_id=turn_id,
+            channel_ids=streamed_channels,
+            delta={"kind": "turn_aborted", "reason": reason},
         )
         return TurnEgressState.ABORTED
 
@@ -928,15 +846,13 @@ class EgressGate:
         self,
         session: AsyncSession,
         *,
-        source_channel_id: str,
+        target_channel_id: str,
         thread_id: str,
         turn_id: str,
-        to_kind: str,
-        to_id: str,
+        expected_token: int,
         content: MessageContent,
-        expected_token: int | None,
+        mentions: Sequence[str],
         metadata: Mapping[str, Any] | None,
-        message_kind: MessageKind,
         origin: MessageOrigin,
         causation_id: str | None,
         correlation_id: str | None,
@@ -944,154 +860,85 @@ class EgressGate:
         when: DeliveryWhen,
         now: datetime | None,
     ) -> DeliveryResult:
-        (
-            target_channel_id,
-            target_thread_id,
-            mirror_source,
-        ) = await self._resolve_and_authorize_target(
-            session,
-            source_channel_id=source_channel_id,
-            thread_id=thread_id,
-            to_kind=to_kind,
-            to_id=to_id,
-        )
         merged_meta = dict(metadata) if metadata is not None else {}
         merged_meta["turn_id"] = turn_id
 
-        return await self._router.deliver(
+        result = await self._router.deliver(
             session,
             DeliverInput(
                 channel_id=target_channel_id,
                 from_actor=ActorRef(kind="thread", id=thread_id),
-                to_actor=ActorRef(kind=to_kind, id=to_id),
                 content=content,
-                message_kind=message_kind,
                 origin=origin,
                 when=when,
                 idempotency_key=idempotency_key,
                 causation_id=causation_id,
                 correlation_id=correlation_id,
                 metadata=merged_meta,
-                target_thread_id=target_thread_id,
-                expected_thread_fencing=(
-                    (thread_id, expected_token) if expected_token is not None else None
-                ),
-                mirror_source_channel_id=mirror_source,
+                mentions=mentions,
+                expected_thread_fencing=(thread_id, expected_token),
             ),
             now=now,
         )
+        if not result.created:
+            return result
 
-    async def _resolve_and_authorize_target(
-        self,
-        session: AsyncSession,
-        *,
-        source_channel_id: str,
-        thread_id: str,
-        to_kind: str,
-        to_id: str,
-    ) -> tuple[str, str | None, str | None]:
-        """Resolve ``(target_channel_id, target_thread_id, mirror_source_channel_id)``.
+        msg = result.message
+        extra_notifications: list[PostCommitNotification] = []
 
-        Uses scalar selects (avoiding unlocked ORM identity-map caching ahead
-        of ``FOR UPDATE`` locks in ``repositories``) and enforces Design 03
-        §4.3: cross-channel delivery requires matching ``namespace`` AND an
-        explicit ``external_sender`` entry in ``kaly_channel_members``.
-        """
-        sender_row = (
-            await session.execute(
-                select(col(Thread.channel_id), col(Thread.namespace)).where(
-                    col(Thread.thread_id) == thread_id
-                )
-            )
-        ).one_or_none()
-        if sender_row is None:
-            raise NotFoundError(
-                f"Thread '{thread_id}' not found",
-                details={"thread_id": thread_id},
-            )
-        sender_channel_id, sender_namespace = sender_row
-        if sender_channel_id != source_channel_id:
-            raise ConflictError(
-                f"Thread '{thread_id}' belongs to Channel '{sender_channel_id}', "
-                f"not '{source_channel_id}'",
-                code="invalid_state",
-                details={
-                    "thread_id": thread_id,
-                    "source_channel_id": source_channel_id,
-                    "thread_channel_id": sender_channel_id,
+        transcript_event = await repositories.append_thread_event(
+            session,
+            thread_id=thread_id,
+            expected_token=expected_token,
+            event_type="transcript_output",
+            turn_id=turn_id,
+            causation_message_id=msg.message_id,
+            payload_json={
+                "channel_id": msg.channel_id,
+                "channel_message_id": msg.message_id,
+                "channel_seq": msg.seq,
+                "mentions": list(msg.mentions),
+                "text": msg.body_text,
+                "attachments": [dict(a) for a in msg.attachments_json],
+            },
+            now=now,
+        )
+        extra_notifications.extend(
+            build_thread_event_notifications(transcript_event, turn_id=turn_id)
+        )
+
+        if result.blocked_threads:
+            blocked_event = await repositories.append_thread_event(
+                session,
+                thread_id=thread_id,
+                expected_token=expected_token,
+                event_type="auto_wake_blocked",
+                turn_id=turn_id,
+                causation_message_id=msg.message_id,
+                payload_json={
+                    "channel_id": target_channel_id,
+                    "blocked_threads": [b.to_dict() for b in result.blocked_threads],
                 },
+                now=now,
             )
-
-        if to_kind == "channel":
-            target_channel_id = to_id
-            target_thread_id: str | None = None
-        elif to_kind == "thread":
-            target_row = (
-                await session.execute(
-                    select(col(Thread.thread_id), col(Thread.channel_id)).where(
-                        col(Thread.thread_id) == to_id
-                    )
-                )
-            ).one_or_none()
-            if target_row is None:
-                raise NotFoundError(
-                    f"Target Thread '{to_id}' not found",
-                    details={"thread_id": to_id},
-                )
-            target_thread_id, target_channel_id = target_row
-        elif to_kind == "external_actor":
-            return source_channel_id, None, None
-        else:
-            raise ValueError(f"Unsupported recipient kind '{to_kind}'")
-
-        if target_channel_id == source_channel_id:
-            return target_channel_id, target_thread_id, None
-
-        target_namespace = (
-            await session.execute(
-                select(col(Channel.namespace)).where(col(Channel.channel_id) == target_channel_id)
-            )
-        ).scalar_one_or_none()
-        if target_namespace is None:
-            raise NotFoundError(
-                f"Target Channel '{target_channel_id}' not found",
-                details={"channel_id": target_channel_id},
-            )
-        if target_namespace != sender_namespace:
-            raise ForbiddenError(
-                f"Thread '{thread_id}' cannot send across namespaces "
-                f"('{sender_namespace}' -> '{target_namespace}')",
-                code="cross_namespace_forbidden",
-                details={
-                    "thread_id": thread_id,
-                    "source_namespace": sender_namespace,
-                    "target_namespace": target_namespace,
-                },
-            )
-
-        edge_exists = (
-            await session.execute(
-                select(col(ChannelMember.channel_id)).where(
-                    col(ChannelMember.channel_id) == target_channel_id,
-                    col(ChannelMember.actor_kind) == "thread",
-                    col(ChannelMember.actor_id) == thread_id,
-                    col(ChannelMember.role) == "external_sender",
+            extra_notifications.extend(
+                build_thread_event_notifications(
+                    blocked_event,
+                    channel_id=target_channel_id,
+                    causation_message_id=msg.message_id,
+                    turn_id=turn_id,
                 )
             )
-        ).scalar_one_or_none()
-        if edge_exists is None:
-            raise ForbiddenError(
-                f"Thread '{thread_id}' lacks external_sender authorization on "
-                f"Channel '{target_channel_id}'",
-                code="cross_channel_forbidden",
-                details={
-                    "thread_id": thread_id,
-                    "source_channel_id": source_channel_id,
-                    "target_channel_id": target_channel_id,
-                },
-            )
 
-        return target_channel_id, target_thread_id, source_channel_id
+        return DeliveryResult(
+            message=result.message,
+            created=result.created,
+            deliveries=result.deliveries,
+            woken_thread_ids=result.woken_thread_ids,
+            blocked_threads=result.blocked_threads,
+            budget_hints=result.budget_hints,
+            post_commit_events=(*result.post_commit_events, *extra_notifications),
+        )
 
 
 def _normalize_content(
@@ -1113,5 +960,4 @@ __all__ = [
     "StagedDraft",
     "TurnEgressState",
     "TurnStreamFilter",
-    "is_implicit_default_eligible",
 ]

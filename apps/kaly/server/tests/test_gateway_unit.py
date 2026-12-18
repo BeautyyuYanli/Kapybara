@@ -32,6 +32,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient
+from pydantic import BaseModel, field_validator
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from kaly.gateway import (
@@ -228,6 +229,17 @@ def test_authenticate_ws_upgrade_checks_header_only_and_closes_4001() -> None:
             assert ws.receive_json() == {"ok": True}
 
 
+class _CustomValidatorModel(BaseModel):
+    value: str
+
+    @field_validator("value")
+    @classmethod
+    def _reject_bad(cls, v: str) -> str:
+        if v == "boom":
+            raise ValueError("custom validator boom")
+        return v
+
+
 def test_register_exception_handlers_maps_domain_and_custom_pydantic_errors() -> None:
     app = FastAPI()
     register_exception_handlers(app)
@@ -238,7 +250,7 @@ def test_register_exception_handlers_maps_domain_and_custom_pydantic_errors() ->
 
     @app.get("/forbidden")
     async def _fb() -> None:
-        raise ForbiddenError("denied", code="cross_group_mount_forbidden")
+        raise ForbiddenError("denied", code="cross_namespace_forbidden")
 
     @app.get("/tombstoned")
     async def _tb() -> None:
@@ -270,6 +282,10 @@ def test_register_exception_handlers_maps_domain_and_custom_pydantic_errors() ->
     async def _validate_member(body: ChannelMemberInput) -> dict[str, Any]:
         return body.model_dump()
 
+    @app.post("/custom-validator")
+    async def _validate_custom(body: _CustomValidatorModel) -> dict[str, Any]:
+        return body.model_dump()
+
     with TestClient(app) as client:
         r_nf = client.get("/not-found")
         assert r_nf.status_code == 404
@@ -277,7 +293,7 @@ def test_register_exception_handlers_maps_domain_and_custom_pydantic_errors() ->
 
         r_fb = client.get("/forbidden")
         assert r_fb.status_code == 403
-        assert r_fb.json()["code"] == "cross_group_mount_forbidden"
+        assert r_fb.json()["code"] == "cross_namespace_forbidden"
 
         # TombstonedError subclasses ConflictError -> MUST return 410, never 409!
         r_tb = client.get("/tombstoned")
@@ -305,9 +321,8 @@ def test_register_exception_handlers_maps_domain_and_custom_pydantic_errors() ->
         assert r_gw.headers["x-test"] == "1"
         assert r_gw.json()["details"] == {"max": 10}
 
-        # Custom Pydantic v2 validator raises ValueError inside ctx.error -> MUST return
-        # JSON-encoded 422 validation_error, NEVER HTTP 500 TypeError!
-        r_pyd = client.post("/members-validate", json={"role": "chat_user"})
+        # Missing required fields -> JSON-encoded 422 validation_error, NEVER HTTP 500!
+        r_pyd = client.post("/members-validate", json={"role": "member"})
         assert r_pyd.status_code == 422
         pyd_body = r_pyd.json()
         assert pyd_body["code"] == "validation_error"
@@ -315,26 +330,27 @@ def test_register_exception_handlers_maps_domain_and_custom_pydantic_errors() ->
         assert len(pyd_body["details"]["errors"]) >= 1
         assert "actor_id" in json.dumps(pyd_body["details"]["errors"])
 
+        # Custom Pydantic v2 @field_validator ValueError puts a raw ValueError in ctx.error;
+        # jsonable_encoder MUST serialize it cleanly as HTTP 422, NEVER HTTP 500!
+        r_val = client.post("/custom-validator", json={"value": "boom"})
+        assert r_val.status_code == 422
+        val_body = r_val.json()
+        assert val_body["code"] == "validation_error"
+        assert "custom validator boom" in json.dumps(val_body["details"]["errors"])
 
-@pytest.mark.parametrize(
-    ("role", "expected_actor_kind"),
-    [
-        ("member", "thread"),
-        ("moderator", "thread"),
-        ("direct", "thread"),
-        ("chat_user", "user"),
-        ("observer", "external"),
-        ("external_sender", "external"),
-    ],
-)
-def test_channel_member_input_infers_actor_kind_from_role(
-    role: str,
-    expected_actor_kind: str,
-) -> None:
-    """Omitted ``actor_kind`` infers canonical kind from ``role`` (Kapy ``member_id`` shape)."""
-    parsed = ChannelMemberInput.model_validate({"member_id": "actor_1", "role": role})
-    assert parsed.actor_id == "actor_1"
-    assert parsed.actor_kind == expected_actor_kind
+
+@pytest.mark.parametrize("role", ["member", "moderator", "observer"])
+def test_channel_member_input_requires_explicit_actor_kind_and_id(role: str) -> None:
+    """``ChannelMemberInput`` requires explicit ``actor_kind`` & ``actor_id`` (no shims)."""
+    parsed = ChannelMemberInput.model_validate(
+        {"actor_kind": "thread", "actor_id": "th_1", "role": role, "auto_wake": None}
+    )
+    assert parsed.actor_kind == "thread"
+    assert parsed.actor_id == "th_1"
+    assert parsed.role == role
+
+    with pytest.raises(ValueError):
+        ChannelMemberInput.model_validate({"member_id": "actor_1", "role": role})
 
 
 def test_standalone_create_gateway_router_fallback_binds_http_and_ws_deps() -> None:
@@ -637,7 +653,6 @@ def test_parse_subscribe_frame_accepts_object_and_compact_targets() -> None:
             "after_seq": 5,
             "include_ephemeral": False,
             "include_execution_steps": True,
-            "message_kinds": ["chat", "action_card"],
         }
     )
     assert parsed.sub_id == "s1"
@@ -646,7 +661,6 @@ def test_parse_subscribe_frame_accepts_object_and_compact_targets() -> None:
     assert parsed.after_seq == 5
     assert parsed.include_ephemeral is False
     assert parsed.include_execution_steps is True
-    assert parsed.message_kinds == ("chat", "action_card")
 
     bad_cases: list[tuple[dict[str, Any], str]] = [
         ({"type": "subscribe", "target": "channel:ch_1"}, "sub_id"),
@@ -658,15 +672,6 @@ def test_parse_subscribe_frame_accepts_object_and_compact_targets() -> None:
         (
             {"type": "subscribe", "sub_id": "s1", "target": "channel:ch_1", "after_seq": True},
             "after_seq",
-        ),
-        (
-            {
-                "type": "subscribe",
-                "sub_id": "s1",
-                "target": "channel:ch_1",
-                "message_kinds": ["bogus"],
-            },
-            "message_kinds",
         ),
     ]
     for bad_frame, expected_substr in bad_cases:
@@ -688,7 +693,6 @@ async def test_pubsub_pump_error_eof_and_overflow_terminate_cleanly_without_hang
         after_seq=0,
         include_ephemeral=True,
         include_execution_steps=False,
-        message_kinds=None,
     )
 
     # 1. Redis ConnectionError -> pushes _PUMP_ERROR and emits stream_interrupted (no hang).

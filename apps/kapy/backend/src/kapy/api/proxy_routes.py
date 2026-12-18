@@ -6,13 +6,11 @@ HTTP routes forward JSON and raw binary payloads directly to
 Local bookmark synchronization side effects:
 - ``POST /api/channels`` strips and validates optional ``title`` (``<= 255``
   chars) before forwarding to Kaly, then upserts ``kapy_channel_bookmarks``.
-- ``POST /api/threads`` ensures a bookmark exists if Kaly returns
-  ``channel_id`` + ``resource_group_id``, preserving any existing bookmark title.
 - ``POST /api/tombstones`` deletes local bookmarks for ``scope_id`` only when
   ``scope_type == "resource_group"``.
-- ``PATCH /api/channels/{channel_id}`` and ``POST /api/channels/{channel_id}/archive``
-  are intentionally pure pass-throughs; bookmark renaming and deletion use
-  ``/api/bookmarks/{channel_id}``.
+- ``POST /api/threads``, ``PATCH /api/channels/{channel_id}``, and
+  ``POST /api/channels/{channel_id}/archive`` are pure pass-throughs; bookmark
+  renaming and deletion use ``/api/bookmarks/{channel_id}``.
 
 HTTP and WebSocket routers are kept separate so HTTP Bearer auth
 (``require_web_auth``) does not block browser WebSocket handshakes, which
@@ -29,7 +27,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 
 from kapy.config import KapySettings
 from kapy.kaly_client import (
-    ActionDecision,
     KalyHTTPClient,
     KalyRawResponse,
     KalyStreamRelay,
@@ -94,10 +91,10 @@ def _raw_to_fastapi_response(raw: KalyRawResponse) -> Response:
     return Response(content=raw.content, status_code=raw.status_code, headers=headers)
 
 
-def _normalize_message_kinds(raw_kinds: list[str] | None) -> list[str] | None:
-    if not raw_kinds:
+def _normalize_query_csv(raw_values: list[str] | None) -> list[str] | None:
+    if not raw_values:
         return None
-    normalized = [part.strip() for item in raw_kinds for part in item.split(",") if part.strip()]
+    normalized = [part.strip() for item in raw_values for part in item.split(",") if part.strip()]
     return normalized or None
 
 
@@ -107,18 +104,11 @@ async def _sync_bookmark(
     *,
     fallback_group_id: Any = None,
     title: str | None = None,
-    allow_id_fallback: bool = False,
 ) -> None:
-    """Upsert a thin sidebar bookmark when a Kaly response identifies a channel.
-
-    By default requires an explicit ``channel_id`` key so non-channel responses
-    (such as ``POST /v3/threads`` returning a thread's own ``id``) never persist
-    a thread ID as a bookmark. Pass ``allow_id_fallback=True`` only for channel
-    creation responses where ``id`` denotes the channel itself.
-    """
+    """Upsert a thin sidebar bookmark for a newly created Channel."""
     if not isinstance(result, Mapping):
         return
-    channel_id = result.get("channel_id") or (result.get("id") if allow_id_fallback else None)
+    channel_id = result.get("channel_id") or result.get("id")
     resource_group_id = result.get("resource_group_id") or fallback_group_id
     if (
         isinstance(channel_id, str)
@@ -153,6 +143,22 @@ async def get_resource_group(
     client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.get_resource_group(group_id)
+
+
+@http_router.get("/resource-groups/{group_id}/channels")
+async def list_resource_group_channels(
+    group_id: str,
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.list_resource_group_channels(group_id)
+
+
+@http_router.get("/resource-groups/{group_id}/threads")
+async def list_resource_group_threads(
+    group_id: str,
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.list_resource_group_threads(group_id)
 
 
 @http_router.post("/resource-groups/{group_id}/credits")
@@ -215,7 +221,6 @@ async def create_channel(
         result,
         fallback_group_id=upstream_payload.get("resource_group_id"),
         title=raw_title,
-        allow_id_fallback=True,
     )
     return result
 
@@ -239,32 +244,24 @@ async def patch_channel(
 
 
 @http_router.post("/channels/{channel_id}/members")
-async def add_channel_member(
+async def upsert_channel_member(
     channel_id: str,
     payload: JsonObjectBody,
     client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
-    return await client.add_channel_member(channel_id, payload)
-
-
-@http_router.patch("/channels/{channel_id}/members")
-async def patch_channel_member(
-    channel_id: str,
-    payload: JsonObjectBody,
-    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
-) -> Any:
-    return await client.patch_channel_member(channel_id, payload)
+    return await client.upsert_channel_member(channel_id, payload)
 
 
 @http_router.delete("/channels/{channel_id}/members")
 async def delete_channel_member(
     channel_id: str,
-    request: Request,
-    payload: OptionalJsonObjectBody,
+    actor_kind: Annotated[str, Query(min_length=1)],
+    actor_id: Annotated[str, Query(min_length=1)],
     client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
-    params = list(request.query_params.multi_items()) or None
-    return await client.delete_channel_member(channel_id, payload, params=params)
+    return await client.delete_channel_member(
+        channel_id, actor_kind=actor_kind, actor_id=actor_id
+    )
 
 
 @http_router.post("/channels/{channel_id}/deliver")
@@ -282,24 +279,23 @@ async def list_channel_messages(
     client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
     after_seq: Annotated[int | None, Query()] = None,
     limit: Annotated[int | None, Query()] = None,
-    message_kinds: Annotated[list[str] | None, Query()] = None,
+    mentioned_actor: Annotated[str | None, Query()] = None,
 ) -> Any:
     return await client.list_channel_messages(
         channel_id,
         after_seq=after_seq,
         limit=limit,
-        message_kinds=_normalize_message_kinds(message_kinds),
+        mentioned_actor=mentioned_actor,
     )
 
 
 @http_router.post("/channels/{channel_id}/archive")
 async def archive_channel(
     channel_id: str,
-    payload: OptionalJsonObjectBody,
     client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     """Pure pass-through to Kaly; remove bookmarks via ``DELETE /api/bookmarks/{id}``."""
-    return await client.archive_channel(channel_id, payload)
+    return await client.archive_channel(channel_id)
 
 
 # ------------------------------------------------------------------
@@ -311,12 +307,9 @@ async def archive_channel(
 async def create_thread(
     payload: JsonObjectBody,
     client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
-    repo: Annotated[KapyRepository, Depends(get_repository)],
 ) -> Any:
-    """Create a Kaly Thread and ensure a sidebar bookmark exists for its Channel."""
-    result = await client.create_thread(payload)
-    await _sync_bookmark(repo, result, title=None)
-    return result
+    """Create an orthogonal Kaly Thread (pure pass-through; bookmarks sync via POST /channels)."""
+    return await client.create_thread(payload)
 
 
 @http_router.get("/threads/{thread_id}")
@@ -333,8 +326,14 @@ async def list_thread_events(
     client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
     after_seq: Annotated[int | None, Query()] = None,
     limit: Annotated[int | None, Query()] = None,
+    event_types: Annotated[list[str] | None, Query()] = None,
 ) -> Any:
-    return await client.list_thread_events(thread_id, after_seq=after_seq, limit=limit)
+    return await client.list_thread_events(
+        thread_id,
+        after_seq=after_seq,
+        limit=limit,
+        event_types=_normalize_query_csv(event_types),
+    )
 
 
 @http_router.post("/threads/{thread_id}/machines")
@@ -389,17 +388,6 @@ async def rebuild_thread_context(
     client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
 ) -> Any:
     return await client.rebuild_thread_context(thread_id, payload)
-
-
-@http_router.post("/threads/{thread_id}/actions/{action_id}/{decision}")
-async def resolve_thread_action(
-    thread_id: str,
-    action_id: str,
-    decision: ActionDecision,
-    payload: OptionalJsonObjectBody,
-    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
-) -> Any:
-    return await client.resolve_thread_action(thread_id, action_id, decision, payload)
 
 
 @http_router.post("/threads/{thread_id}/archive")

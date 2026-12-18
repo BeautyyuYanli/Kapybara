@@ -149,11 +149,6 @@ def _build_test_router(
     async def list_machines_handler(ctx: TunnelContext, args: Mapping[str, Any]) -> dict[str, Any]:
         return {"thread_id": ctx.thread_id, "machine_id": ctx.machine_id, "ok": True}
 
-    async def approval_handler(
-        ctx: TunnelContext, tool_name: str, args: Mapping[str, Any]
-    ) -> str:
-        return f"act_e2e_{tool_name}"
-
     async def default_host_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         path = scope["path"]
         if path == "/echo":
@@ -195,9 +190,20 @@ def _build_test_router(
         )
         await send({"type": "http.response.body", "body": payload, "more_body": False})
 
+    async def create_machine_handler(
+        ctx: TunnelContext, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "created": True,
+            "alias": args.get("alias"),
+            "resource_group_id": ctx.resource_group_id,
+        }
+
     executor = DefaultRuntimeToolExecutor(
-        handlers={"list_attached_machines": list_machines_handler},
-        approval_handler=approval_handler,
+        handlers={
+            "list_attached_machines": list_machines_handler,
+            "create_machine": create_machine_handler,
+        },
     )
     return TransportRouter(
         llm_app=LlmProxyApp(client=llm_client),
@@ -341,7 +347,7 @@ async def test_real_go_daemon_e2e_h2_sse_window_mcp_artifacts_files_and_traversa
                 fencing_token=1,
                 runtime_config={"providers": {"openai": {"base_url": "https://openai.mock/v1"}}},
                 ephemeral_credentials={"openai": "sk-real-ephemeral-worker-key"},
-                tool_policies={"create_machine": "require_approval"},
+                tool_policies={"create_machine": "allow"},
             )
 
             async with _build_mock_llm_client(
@@ -429,7 +435,7 @@ async def test_real_go_daemon_e2e_h2_sse_window_mcp_artifacts_files_and_traversa
                         assert r_after_rej.status_code == 200
                         assert r_after_rej.content == b"window-replenished-ok"
 
-                        # 4e. /mcp/runtime initialize -> tools/call (allow / deny / approval).
+                        # 4e. /mcp/runtime initialize -> tools/call (standard / deny / allow).
                         r_init = await proxy_http.post(
                             "/mcp/runtime",
                             headers=auth_hdr,
@@ -474,7 +480,7 @@ async def test_real_go_daemon_e2e_h2_sse_window_mcp_artifacts_files_and_traversa
                         deny_payload = json.loads(deny_res["content"][0]["text"])
                         assert deny_payload["error"] == "policy_denied"
 
-                        r_approval = await proxy_http.post(
+                        r_allowed_override = await proxy_http.post(
                             "/mcp/runtime",
                             headers=mcp_hdrs,
                             json={
@@ -484,13 +490,13 @@ async def test_real_go_daemon_e2e_h2_sse_window_mcp_artifacts_files_and_traversa
                                 "params": {"name": "create_machine", "arguments": {"alias": "gpu"}},
                             },
                         )
-                        assert r_approval.status_code == 200
-                        app_res = r_approval.json()["result"]
-                        assert app_res["isError"] is False
-                        assert json.loads(app_res["content"][0]["text"]) == {
-                            "status": "pending_approval",
-                            "action_id": "act_e2e_create_machine",
-                            "tool_name": "create_machine",
+                        assert r_allowed_override.status_code == 200
+                        override_res = r_allowed_override.json()["result"]
+                        assert override_res["isError"] is False
+                        assert json.loads(override_res["content"][0]["text"]) == {
+                            "created": True,
+                            "alias": "gpu",
+                            "resource_group_id": "rg_e2e",
                         }
 
                         r_del_mcp = await proxy_http.delete("/mcp/runtime", headers=mcp_hdrs)

@@ -12,9 +12,9 @@ During Layer 1 (Foundation), to avoid modifying the existing Workflow executor, 
 2. **Workflow node invokes Agent**: When a Workflow reaches `DifyAgentNode`, it dispatches work to the Agent and **immediately releases the Celery Worker** (even if the Agent runs for a long time or pauses for human approval), then asynchronously advances the Workflow upon completion;
 3. **Agent invokes Workflow, and the Workflow suspends mid-run to hand off back to the Agent**: The Agent launches a Workflow and yields -> the Workflow pauses at a node and hands off a decision request to the Agent -> the Agent wakes, processes the request, and resumes the Workflow -> the Workflow reaches a terminal state and wakes the Agent with its final report.
 
-By unifying `Thread` (Subagent), `WorkflowRun`, and `HITL / PendingAction` under a single **`ExecutionActor`** abstraction with a unique `actor_id` (`thread:<id>`, `workflow_run:<id>`, `hitl:<id>`), all three scenarios run on one 5-primitive protocol without bespoke glue code between Agents and Workflows.
+By unifying `Thread` (Subagent), `WorkflowRun`, and conversational HITL under a single **`ExecutionActor`** abstraction with a unique `actor_id` (`thread:<id>`, `workflow_run:<id>`, `hitl:<id>`), all three scenarios run on one 5-primitive protocol without bespoke glue code between Agents and Workflows.
 
-> **Wire mapping onto host-agnostic `v3`**: When Dify delivers `WorkflowRun` messages into Kaly's `POST /v3/channels/{channel_id}/deliver`, `DifyHostAdapter` encodes `workflow_run:<id>` under Kaly's generic `external_actor` participant kind (`from.kind = "external_actor"` / `to.kind = "external_actor"`, `id = "workflow_run:<id>"`), keeping Kaly's `MessageEnvelope` schema free of Dify-specific workflow types.
+> **Wire mapping onto host-agnostic `v3`**: When Dify delivers `WorkflowRun` messages into Kaly's `POST /v3/channels/{channel_id}/deliver`, `DifyHostAdapter` registers `external_actor:workflow_run:<id>` as a writable member (`role="member"`) in `kaly_channel_members` and sets `from = {kind: "external_actor", id: "workflow_run:<id>"}` with canonical `mentions: ["thread:<parent_id>"]` (pure homogeneous `ChannelMessage`, zero `to` field and zero `message_kind`), keeping Kaly's schema free of Dify-specific workflow types.
 
 ---
 
@@ -23,7 +23,7 @@ By unifying `Thread` (Subagent), `WorkflowRun`, and `HITL / PendingAction` under
 | Primitive | Direction | Cross-`dify-agent` / `api` Semantics |
 | --- | --- | --- |
 | **`spawn(spec, parent_actor_id)`** | Parent -> Child | Creates and starts a child actor, **immediately returns** `actor_id` (non-blocking), records the parent-child ownership edge in Dify `api` DB (`agent_actor_links` / `WorkflowRun` parent reference; see [../moved_from_kaly/actor-links.md](../moved_from_kaly/actor-links.md)) and causal chain (`correlation_id`), and propagates `credit_pool_group_id` |
-| **`handoff(request_id, pause_token, payload)`** | Child -> Parent | When a child actor pauses mid-execution, delivers a structured coordination request to the parent actor's `Channel` (`message_kind=actor_signal`, `to=parent_actor_id`, carrying `pause_token`) |
+| **`handoff(request_id, pause_token, payload)`** | Child -> Parent | When a child actor pauses mid-execution, delivers a structured coordination message to a joined `Channel` (where the child `external_actor` is a writable `member`, mentioning `thread:<parent_id>` and carrying `pause_token` in payload/metadata) |
 | **`resume(actor_id, pause_token, payload)`** | Parent -> Child | Parent actor responds to `handoff` and resumes the paused child actor (for a Subagent, equivalent to `deliver(reply)`; for a Workflow, equivalent to CAS-claiming `WorkflowPause` + `enqueue_resume`) |
 | **`report(actor_id, outcome, outputs)`** | Child -> Parent | When a child actor reaches a terminal state (`succeeded` / `failed` / `cancelled`), delivers a structured `ExecutionReport` to the parent (via the `ActorCallbackSink` SPI or `POST /v3/channels/{id}/deliver`) |
 | **`cancel(actor_id, mode, reason)`** | Parent -> Child | When the parent actor is cancelled or times out, Dify `api/` propagates cancellation to active child actors according to the Dify-owned `agent_actor_links` cascade policy ([../moved_from_kaly/actor-links.md](../moved_from_kaly/actor-links.md)) |
@@ -42,18 +42,18 @@ sequenceDiagram
     participant API as Dify API / Graphon (api/)
     participant WF as Workflow Run (Child Actor)
 
-    U->>Bus: deliver(to=thread:A, "Start procurement approval workflow")
+    U->>Bus: deliver(channel:C1, mentions=[thread:A], "Start procurement approval workflow")
     Bus->>A: wake Thread A
     A->>API: agent-stub -> OpenAPI: spawn_workflow(wf_id, parent=thread:A, credit_pool_group_id)
     API->>WF: start WorkflowRun (wf_run_9)
     API-->>A: ToolReturn {status: "dispatched", actor_id: "workflow_run:wf_run_9"}
-    A->>Bus: reply_to(user, "Approval workflow wf_run_9 started; awaiting progress")
+    A->>Bus: reply_to(to="channel:C1", content="Approval workflow wf_run_9 started; awaiting progress")
     A-->>A: DONE -> save Checkpoint, release Thread Lease, enter idle
 
     Note over WF: Workflow executes several nodes...<br/>Hits pause node (ExternalWait / HITL)
     WF->>API: PauseRequestedEvent(reason=ExternalWait/HitlRequired)
     API-->>API: Persist WorkflowPause (pause_token=p_77), release Celery Worker
-    API->>Bus: deliver(from=workflow_run:wf_run_9, to=thread:A, kind=handoff, pause_token=p_77)
+    API->>Bus: deliver(channel:C_wf, from=external_actor:workflow_run:wf_run_9, mentions=[thread:A], pause_token=p_77)
 
     Bus->>A: wake Thread A (refresh short-lived credentials via wake-admission)
     A-->>A: Read handoff message, reason/call tools/confirm with user if needed
@@ -64,10 +64,10 @@ sequenceDiagram
 
     Note over WF: Workflow resumes and runs to completion
     WF->>API: GraphRunSucceededEvent(outputs={...})
-    API->>Bus: deliver(from=workflow_run:wf_run_9, to=thread:A, kind=report, outcome=succeeded, outputs={...})
+    API->>Bus: deliver(channel:C_wf, from=external_actor:workflow_run:wf_run_9, mentions=[thread:A], outcome=succeeded, outputs={...})
 
     Bus->>A: wake Thread A
-    A->>Bus: @to: user:... "Workflow completed; final results..."
+    A->>Bus: @to: channel:C1 "Workflow completed; final results..."
     A-->>A: Save Checkpoint, release Lease, enter idle
 ```
 
@@ -79,19 +79,19 @@ sequenceDiagram
 
 Aligned with `api/core/workflow/nodes/agent_v2/session_store.py`, `workspace_retirement_layer.py`, and `api/services/app_task_service.py`, the asynchronous `DifyAgentNode` strictly preserves Layer 1's flat `ResourceGroup` ownership matrix (see [foundation/02-existing-products-and-storage.md](../foundation/02-existing-products-and-storage.md) §2) and enforces four critical boundaries:
 
-1. **Standard Workflow (including Trigger / Pipeline, no `conversation_id`): `1 WorkflowRun = 1 ResourceGroup` (sharing 1 primary `Channel`)**
-   - Every `DifyAgentNode` executed in the Run (sequential loops reuse the same `Thread`; parallel iterations isolate distinct `Thread`s by `session_branch`) and all of their spawned subagents belong to that `WorkflowRun`'s `ResourceGroup` and primary `Channel` (explicitly registered with `channel_role="direct"`; the Router wakes and isolates context strictly on targeted `to = thread:<self>`, giving the entire Run a single `seq` event source of truth; nodes in the same group mount independent `Machine`s by default, or may be configured to mount the same group `Machine` to hand off work);
+1. **Standard Workflow (including Trigger / Pipeline, no `conversation_id`): `1 WorkflowRun = 1 ResourceGroup`**
+   - Every `DifyAgentNode` executed in the Run (sequential loops reuse the same `Thread`; parallel iterations isolate distinct `Thread`s by `session_branch`) and all of their spawned subagents belong to that `WorkflowRun`'s `ResourceGroup`, each communicating through dedicated pairwise `Channel`s (or a shared run `Channel` with explicit `kaly_channel_members` and `mentions` routing; nodes in the same group mount independent `Machine`s by default, or may be configured to mount the same group `Machine` to hand off work);
    - **Never `retire` while `PAUSED` (`ExternalWait` / `HITL`)** (`Thread` returns to `idle`, physical `Machine` dormancy is handled transparently by backend inactivity TTL, and logical state remains `active`);
    - When the Run reaches a terminal state (`Succeeded / PartialSucceeded / Failed / Aborted`) **or is manually stopped by a user while `PAUSED`** (matching `app_task_service.py:299-309`), immediately call `POST /v3/resource-groups/{group_id}/retire` to destroy all `Machine`s and stop billing while preserving read-only execution logs for Workflow Run Logs;
    - Single-step node preview (no `workflow_run_id`) uses `node_execution_id` as its owner and calls `retire` as soon as the preview finishes.
-2. **Chatflow (`ADVANCED_CHAT`, with `conversation_id`): Unified under the `Conversation`'s `ResourceGroup` and primary `Channel`**
-   - An entire Chatflow conversation always maps to **1 `ResourceGroup` and 1 primary `Channel` owned by `Conversation`**, never splitting groups based on per-node toggles:
-     - `continue_agent_session = True` (default): Reuses persistent `Thread`s (`channel_role="direct"`, targeted routing) and `Machine`s under the primary `Channel` across turns keyed by `hash({node_id}:{binding_id}:{session_generation}[:branch])` (incrementing `session_generation` starts a new `Thread`, and the old `Thread` may be archived individually);
-     - `continue_agent_session = False`: Creates an ephemeral per-turn `Thread` under the same primary `Channel` (plus an exclusive temporary `Machine` on demand, optionally also mounting a persistent node's `Machine` read-only). When that turn's `WorkflowRun` ends or is force-stopped, only that ephemeral `Thread` is archived via `POST /v3/threads/{thread_id}/archive` (cascading `retire` to its exclusive temporary `Machine`) without retiring the `Conversation`'s group or primary `Channel`;
+2. **Chatflow (`ADVANCED_CHAT`, with `conversation_id`): Unified under the `Conversation`'s `ResourceGroup`**
+   - An entire Chatflow conversation always maps to **1 `ResourceGroup` owned by `Conversation`**, never splitting groups based on per-node toggles:
+     - `continue_agent_session = True` (default): Reuses persistent `Thread`s (joined to their dedicated `Channel`s) and `Machine`s across turns keyed by `hash({node_id}:{binding_id}:{session_generation}[:branch])` (incrementing `session_generation` starts a new `Thread`, and the old `Thread` may be archived individually);
+     - `continue_agent_session = False`: Creates an ephemeral per-turn `Thread` with a dedicated `Channel` (plus an exclusive temporary `Machine` on demand, optionally also mounting a persistent node's `Machine` read-only). When that turn's `WorkflowRun` ends or is force-stopped, only that ephemeral `Thread` is archived via `POST /v3/threads/{thread_id}/archive` (with `retire_exclusive_machines=true` for its exclusive temporary `Machine`) without retiring the `Conversation`'s group or primary `Channel`;
    - Deleting the Chatflow `Conversation` triggers `retire + tombstone` on the whole group, reclaiming all persistent and in-flight resources in one step.
-3. **Nested `Workflow-as-Tool` (`workflow_tool_invocation_id != None`): Independent `ResourceGroup` and independent primary `Channel` (flat, no parent-child group hierarchy)**
-   - Regardless of whether the caller is a Chatflow or another v3 Agent `Thread`, the invoked child Workflow always gets its **own independent `ResourceGroup` and independent primary `Channel`** scoped to that child `WorkflowRun` (distinguished by `workflow_tool_invocation_id`), never attaching to the outer `Conversation` (enforcing cross-App `Machine` and permission isolation);
-   - There is no parent-child hierarchy between `ResourceGroup`s: when Dify `api/` retires an outer group, it calls `POST /v3/resource-groups/{id}/retire` to force-cancel the group's own `Thread`s and propagates `cancel` to active child `WorkflowRun`s through Dify's `agent_actor_links` ([../moved_from_kaly/actor-links.md](../moved_from_kaly/actor-links.md)); once the child `WorkflowRun` reaches a terminal state (including `Aborted`), its own host lifecycle triggers `retire` on its independent `ResourceGroup` to destroy child `Machine`s. Only boundary `handoff` / `report` messages cross groups back into the parent `Channel` (while recording an outbound `actor_signal` mirror in the source `Channel` within the same transaction; see [kaly/03-egress-and-messaging.md](../../kaly/03-egress-and-messaging.md) §4.3), while inheriting the parent's `credit_pool_group_id` for the optional credit bucket.
+3. **Nested `Workflow-as-Tool` (`workflow_tool_invocation_id != None`): Independent `ResourceGroup` (flat, no parent-child group hierarchy)**
+   - Regardless of whether the caller is a Chatflow or another v3 Agent `Thread`, the invoked child Workflow always gets its **own independent `ResourceGroup` and independent `Channel`(s)** scoped to that child `WorkflowRun` (distinguished by `workflow_tool_invocation_id`), never attaching to the outer `Conversation` (enforcing cross-App `Machine` and permission isolation);
+   - There is no parent-child hierarchy between `ResourceGroup`s: when Dify `api/` retires an outer group, it calls `POST /v3/resource-groups/{id}/retire` to force-cancel the group's own `Thread`s and propagates `cancel` to active child `WorkflowRun`s through Dify's `agent_actor_links` ([../moved_from_kaly/actor-links.md](../moved_from_kaly/actor-links.md)); once the child `WorkflowRun` reaches a terminal state (including `Aborted`), its own host lifecycle triggers `retire` on its independent `ResourceGroup` to destroy child `Machine`s. Boundary `handoff` / `report` messages are delivered into a shared or pairwise `Channel` (where both the parent `Thread` and the child `external_actor` are explicit `member`s; see [kaly/03-egress-and-messaging.md](../../kaly/03-egress-and-messaging.md) §4.3), while inheriting the parent's `credit_pool_group_id` for the optional credit bucket.
 4. **Cross-actor notifications to external resident Agents / Rooms (not instantiated as workflow nodes)**:
    - If a Workflow node delivers a message (`deliver`) to an already-existing central resident Agent `Thread` or shared Room, the target resident Agent remains inside its own long-lived `ResourceGroup` and is never retired when the `WorkflowRun` finishes.
 
@@ -99,8 +99,8 @@ Aligned with `api/core/workflow/nodes/agent_v2/session_store.py`, `workspace_ret
 
 | Existing Component & Code Path | Layer 1 / Current Baseline | Layer 2 Asynchronous Upgrade |
 | --- | --- | --- |
-| **`DifyAgentNode`**<br/>`api/core/workflow/nodes/agent_v2/agent_node.py` | Synchronously invokes `create_run` + `stream_events` (or Layer 1's thin sync bridge), holding a Celery Worker throughout and emitting no pause events | Model after BYOA `ExternalAgentNode` (`api/adapters/external_agents/workflow_node.py`): resolve or create `ResourceGroup`, primary `Channel`, and `Thread` per §4.1 ownership (recording Dify's `config_version_policy="pinned"` in `agent_v3_sessions` per [../moved_from_kaly/config-version-policy-and-agent-identity.md](../moved_from_kaly/config-version-policy-and-agent-identity.md) and setting `channel_role="direct"` on Kaly so it receives only targeted `to=thread:<self>` messages), dispatch the task, then emit `PauseRequestedEvent(reason=ExternalWait(wait_type="dify.agent_v3", wait_id=...))` to persist `WorkflowPause` and release the Celery Worker immediately |
-| **Async Workflow trigger & resume (replacing sync `WorkflowTool`)**<br/>`api/core/tools/workflow_as_tool/tool.py` + `/openapi/v1` | `WorkflowTool._invoke` runs synchronously with `pause_state_config=None, allow_human_input=False` hardcoded, raising `ToolInvokeError` on any pause | Expose asynchronous `spawn_workflow` and `resume_workflow` actor endpoints in `/openapi/v1` (see [03-openapi-and-persistent-machines.md](./03-openapi-and-persistent-machines.md) §1) and their async tool adapters: allow the target Workflow to pause normally via `WorkflowPause`, and wrap `HitlRequired` / `ExternalWait` pause events carrying `parent_actor_id` into `actor_signal(handoff)` deliveries routed back to the parent Agent's `Channel` |
+| **`DifyAgentNode`**<br/>`api/core/workflow/nodes/agent_v2/agent_node.py` | Synchronously invokes `create_run` + `stream_events` (or Layer 1's thin sync bridge), holding a Celery Worker throughout and emitting no pause events | Model after BYOA `ExternalAgentNode` (`api/adapters/external_agents/workflow_node.py`): resolve or create `ResourceGroup`, dedicated `Channel` (with explicit workflow actor + `Thread` members), and `Thread` per §4.1 ownership (recording Dify's `config_version_policy="pinned"` in `agent_v3_sessions` per [../moved_from_kaly/config-version-policy-and-agent-identity.md](../moved_from_kaly/config-version-policy-and-agent-identity.md)), dispatch the task mentioning `thread:<self>`, then emit `PauseRequestedEvent(reason=ExternalWait(wait_type="dify.agent_v3", wait_id=...))` to persist `WorkflowPause` and release the Celery Worker immediately |
+| **Async Workflow trigger & resume (replacing sync `WorkflowTool`)**<br/>`api/core/tools/workflow_as_tool/tool.py` + `/openapi/v1` | `WorkflowTool._invoke` runs synchronously with `pause_state_config=None, allow_human_input=False` hardcoded, raising `ToolInvokeError` on any pause | Expose asynchronous `spawn_workflow` and `resume_workflow` actor endpoints in `/openapi/v1` (see [03-openapi-and-persistent-machines.md](./03-openapi-and-persistent-machines.md) §1) and their async tool adapters: allow the target Workflow to pause normally via `WorkflowPause`, and deliver `HitlRequired` / `ExternalWait` pause payloads carrying `parent_actor_id` to the coordination `Channel` mentioning `thread:<parent_id>` |
 | **`POST /inner/api/agent/v3/actor-callbacks`**<br/>`api/controllers/inner_api/agent/` (activating `DifyHostAdapter.ActorCallbackSink`) | Disabled or no-op in Layer 1 | Receives terminal `report`s (or Workflow-forwarded `handoff`s) pushed by `kaly-worker` via the `ActorCallbackSink` SPI (see [kaly/05-interfaces.md](../../kaly/05-interfaces.md) §3), idempotently CAS-claims the matching `WorkflowPause(wait_type="dify.agent_v3")`, and calls Celery `enqueue_resume` to advance downstream nodes; on Workflow-side cancellation, calls `POST /v3/threads/{thread_id}/cancel` to cascade-cancel child `Thread`s |
 
 ---

@@ -3,28 +3,24 @@
 Serves both the Worker-hosted built-in Agent Loop (native tool calls) and
 Machine-hosted OAR harnesses (``/mcp/runtime`` Streamable HTTP MCP over
 Reverse-H2) from a single canonical JSON-Schema catalog and policy map
-(Design 05 §4, Design 06 §2.2, Proposal §3.3):
+(Design 05 §4, Design 06 §2.2):
 
 - ``build_effective_tool_policies`` resolves one normalized
-  ``dict[str, ToolPolicyDecision]`` at turn start stored on
-  ``TunnelContext.tool_policies`` and shared between both harnesses.
+  ``dict[str, ToolPolicyDecision]`` (``"allow" | "deny"``) at turn start stored
+  on ``TunnelContext.tool_policies`` and shared between both harnesses.
 - Standard tools default to ``"allow"``; policy-gated tools default to
-  ``"deny"`` (fail-closed) unless explicitly set to ``"allow"`` or
-  ``"require_approval"`` in ``runtime_config["tool_policies"]``.
+  ``"deny"`` (fail-closed) unless explicitly set to ``"allow"`` in
+  ``runtime_config["tool_policies"]``.
 - Frozen Prompt Cache tool catalog (Overlay §6.2 / Design 04 §3.1):
   ``build_effective_tool_policies`` resolves one session-stable
   ``dict[str, ToolPolicyDecision]`` from ``harness_type`` and ``runtime_config``
   (``enabled_capability_families`` & ``tool_policies``) — never mutating tool
   definitions when mounts are added/removed or permissions flip.
-  - Built-in loop advertises canonical ``machine_{exec,files_list,files_read,files_write}``
-    and ``machine_keep_awake``.
-  - OAR ``/mcp/runtime`` advertises ``remote_machine_{exec,files_list,files_read,files_write}``.
-  - Layer-3 ``machine_process_*`` / ``machine_terminal_*`` tools and
-    ``machine_fork`` / ``machine_snapshot`` derive declaratively from
-    ``CAPABILITY_TOOL_FAMILIES``.
 - Enforces fail-closed runtime validation (capabilities ∩ mount.permissions ∩
-  same-RG ownership ∩ tool_policies), visibility isolation on Channel reads/search,
-  and honest ``MachineLostError`` reporting without silently recreating empty Machines.
+  same-``namespace`` isolation ∩ joined ``kaly_channel_members`` ∩ tool_policies)
+  and honest ``MachineLostError`` reporting without silently recreating empty
+  Machines. Newly created/forked Machines and Snapshots are assigned
+  ``ctx.resource_group_id`` for lifecycle ownership.
 """
 
 from __future__ import annotations
@@ -60,12 +56,12 @@ from kaly.storage.db import Database
 from kaly.storage.errors import ConflictError, ForbiddenError, NotFoundError
 from kaly.storage.ids import new_id
 from kaly.storage.models import (
-    VALID_CHANNEL_MEMBER_ROLES,
     VALID_MACHINE_ACCESS_MODES,
     VALID_MOUNT_PERMISSIONS,
+    Channel,
+    ChannelMember,
     HarnessType,
     Machine,
-    Thread,
     ThreadMachine,
 )
 from kaly.storage.redis import RedisClient
@@ -78,16 +74,11 @@ from kaly.transport.runtime_mcp import (
 )
 
 from ._stream import report_machine_lost, touch_machine_last_used
-from .checkpoint import (
-    get_thread_channel_role,
-    is_message_visible_to_thread,
-    normalize_provider_family,
-)
-from .pending_actions import PendingActionGate
+from .checkpoint import normalize_provider_family
 
 logger = logging.getLogger(__name__)
 
-_VALID_POLICY_DECISIONS: frozenset[str] = frozenset({"allow", "deny", "require_approval"})
+_VALID_POLICY_DECISIONS: frozenset[str] = frozenset({"allow", "deny"})
 
 STANDARD_LOOP_TOOLS: frozenset[str] = STANDARD_RUNTIME_TOOLS | frozenset(
     {"reply_to", "discard_draft"}
@@ -419,17 +410,22 @@ CANONICAL_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
     },
     "reply_to": {
         "name": "reply_to",
-        "description": "Send a structured message to an authorized recipient through EgressGate.",
+        "description": "Send a structured message to a joined writable Channel through EgressGate.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "to": {
                     "type": "string",
-                    "description": (
-                        "Target actor ('channel:<id>', 'thread:<id>', or 'external_actor:<id>')."
-                    ),
+                    "description": "Target Channel strictly in 'channel:<id>' format.",
                 },
                 "content": {"type": "string"},
+                "mentions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional explicit member mentions (e.g. 'thread:<id>', 'user:<id>')."
+                    ),
+                },
                 "attachments": {"type": "array", "items": {"type": "object"}},
             },
             "required": ["to", "content"],
@@ -555,23 +551,6 @@ def build_effective_tool_policies(
     return policies
 
 
-def should_yield_turn_on_pending(
-    runtime_config: Mapping[str, Any] | None,
-    tool_name: str,
-) -> bool:
-    """Resolve ``yield_turn_on_pending`` policy (global bool or per-tool mapping)."""
-    if not isinstance(runtime_config, Mapping):
-        return False
-    raw = runtime_config.get("yield_turn_on_pending")
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, Mapping):
-        if tool_name in raw:
-            return bool(raw[tool_name])
-        return bool(raw.get("*", False))
-    return False
-
-
 def get_active_tool_definitions(
     tool_policies: Mapping[str, ToolPolicyDecision],
     *,
@@ -649,21 +628,22 @@ def build_provider_tools(
 # ---------------------------------------------------------------------------
 
 
-def _parse_actor_target(raw_to: str) -> tuple[str, str]:
+def _parse_channel_target(raw_to: str) -> str:
     cleaned = raw_to.strip()
-    if ":" not in cleaned:
-        raise ValueError(
-            f"Invalid target '{raw_to}'; expected '<kind>:<id>' such as "
-            "'channel:<id>' or 'thread:<id>'"
-        )
-    kind, target_id = cleaned.split(":", 1)
-    kind = kind.strip()
-    target_id = target_id.strip()
-    if kind not in ("channel", "thread", "external_actor") or not target_id:
-        raise ValueError(
-            f"Unsupported target '{raw_to}'; kind must be channel, thread, or external_actor"
-        )
-    return kind, target_id
+    if not cleaned.startswith("channel:"):
+        raise ValueError(f"Invalid target '{raw_to}'; expected strictly 'channel:<id>'")
+    channel_id = cleaned.removeprefix("channel:").strip()
+    if not channel_id:
+        raise ValueError(f"Invalid target '{raw_to}'; expected non-empty 'channel:<id>'")
+    return channel_id
+
+
+def _parse_mentions_arg(raw_mentions: Any) -> list[str]:
+    if raw_mentions is None:
+        return []
+    if not isinstance(raw_mentions, list):
+        raise ValueError("'mentions' must be a list of strings")
+    return [item.strip() for item in raw_mentions if isinstance(item, str) and item.strip()]
 
 
 def _is_machine_lost_error(exc: Exception) -> bool:
@@ -678,9 +658,9 @@ ToolImpl = Callable[[TunnelContext, Mapping[str, Any]], Awaitable[Any]]
 
 
 class KalyRuntimeToolExecutor:
-    """Production RuntimeToolExecutor backed by PG, EgressGate, PendingActionGate, and Machine RPC.
+    """Production RuntimeToolExecutor backed by PG, EgressGate, and Machine RPC.
 
-    Satisfies N5's ``kaly.transport.runtime_mcp.RuntimeToolExecutor`` protocol:
+    Satisfies ``kaly.transport.runtime_mcp.RuntimeToolExecutor`` protocol:
     - Policy enforcement precondition: callers (``ThreadLoopRunner`` or
       ``RuntimeMcpApp``) MUST enforce ``ctx.tool_policies`` BEFORE invoking
       ``call_tool``.
@@ -698,7 +678,6 @@ class KalyRuntimeToolExecutor:
         *,
         database: Database,
         egress_gate: EgressGate,
-        pending_action_gate: PendingActionGate,
         machine_dispatcher: MachineCommandDispatcher,
         artifact_store: ArtifactStore | None = None,
         telemetry: TelemetrySink | None = None,
@@ -710,7 +689,6 @@ class KalyRuntimeToolExecutor:
     ) -> None:
         self._database = database
         self._egress_gate = egress_gate
-        self._pending_action_gate = pending_action_gate
         self._machine_dispatcher = machine_dispatcher
         self._artifact_store = artifact_store
         self._telemetry = telemetry
@@ -728,6 +706,7 @@ class KalyRuntimeToolExecutor:
             "deliver_draft": self._tool_deliver_draft,
             "discard_draft": self._tool_discard_draft,
             "reply_to": self._tool_reply_to,
+            "list_joined_channels": self._tool_list_joined_channels,
             "list_channel_members": self._tool_list_channel_members,
             "read_channel_messages": self._tool_read_channel_messages,
             "search_channel_messages": self._tool_search_channel_messages,
@@ -735,15 +714,12 @@ class KalyRuntimeToolExecutor:
             "machine_keep_awake": self._tool_machine_keep_awake,
             "machine_fork": self._tool_machine_fork,
             "machine_snapshot": self._tool_machine_snapshot,
-            "request_user_approval": self._tool_request_user_approval,
             "upload_artifact": self._tool_upload_artifact,
             "download_artifact": self._tool_download_artifact,
             "create_machine": self._tool_create_machine,
             "attach_machine": self._tool_attach_machine,
             "detach_machine": self._tool_detach_machine,
             "retire_machine": self._tool_retire_machine,
-            "update_channel_members": self._tool_update_channel_members,
-            "send_to_channel": self._tool_send_to_channel,
             "machine_exec": self._tool_machine_exec,
             "machine_files_list": self._tool_machine_files_list,
             "machine_files_read": self._tool_machine_files_read,
@@ -829,44 +805,9 @@ class KalyRuntimeToolExecutor:
             raise KeyError(f"Unknown runtime tool '{tool_name}'")
         return await handler(ctx, arguments)
 
-    async def request_approval(
-        self,
-        ctx: TunnelContext,
-        tool_name: str,
-        arguments: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        """Persist a deduplicated ``PendingAction`` + ``action_card`` via ``PendingActionGate``."""
-        thread = await self._load_thread(ctx.thread_id)
-        yield_turn = should_yield_turn_on_pending(ctx.runtime_config, tool_name)
-        summary = (
-            str(arguments.get("summary"))
-            if isinstance(arguments.get("summary"), str)
-            else f"Approval required for '{tool_name}'"
-        )
-        outcome = await self._pending_action_gate.request_approval(
-            thread_id=ctx.thread_id,
-            channel_id=thread.channel_id,
-            expected_token=ctx.fencing_token,
-            tool_name=tool_name,
-            validated_args=arguments,
-            turn_id=ctx.turn_id,
-            summary=summary,
-            yield_turn=yield_turn,
-        )
-        return dict(outcome.payload)
-
     # ------------------------------------------------------------------
     # Internal Helpers
     # ------------------------------------------------------------------
-
-    async def _load_thread(self, thread_id: str) -> Thread:
-        async with self._database.session() as session:
-            thread = await repositories.get_thread(session, thread_id)
-            if thread is None:
-                raise NotFoundError(
-                    f"Thread '{thread_id}' not found", details={"thread_id": thread_id}
-                )
-            return thread
 
     async def _resolve_mounted_machine(
         self,
@@ -931,18 +872,13 @@ class KalyRuntimeToolExecutor:
         exc: Exception,
     ) -> dict[str, Any]:
         """Record honest ``machine_lost`` telemetry + ``ThreadEvent`` without recreating."""
-        try:
-            thread = await self._load_thread(ctx.thread_id)
-            channel_id: str | None = thread.channel_id
-        except Exception:
-            channel_id = None
         alias = mount.alias if mount is not None else None
         await report_machine_lost(
             database=self._database,
             egress_gate=self._egress_gate,
             telemetry=self._telemetry,
             thread_id=ctx.thread_id,
-            channel_id=channel_id,
+            origin_channel_id=None,
             resource_group_id=ctx.resource_group_id,
             namespace=ctx.namespace,
             fencing_token=ctx.fencing_token,
@@ -970,19 +906,18 @@ class KalyRuntimeToolExecutor:
         raw_to = str(arguments.get("to") or "").strip()
         if not draft_id or not raw_to:
             raise ValueError("deliver_draft requires non-empty 'draft_id' and 'to'")
-        to_kind, to_id = _parse_actor_target(raw_to)
-        thread = await self._load_thread(ctx.thread_id)
+        target_channel_id = _parse_channel_target(raw_to)
+        mentions = _parse_mentions_arg(arguments.get("mentions"))
         turn_id = ctx.turn_id or new_id("turn")
         async with self._database.session() as session:
             res = await self._egress_gate.deliver_draft(
                 session,
-                channel_id=thread.channel_id,
+                target_channel_id=target_channel_id,
                 thread_id=ctx.thread_id,
                 turn_id=turn_id,
-                draft_id=draft_id,
-                to_kind=to_kind,
-                to_id=to_id,
                 expected_token=ctx.fencing_token,
+                draft_id=draft_id,
+                mentions=mentions,
                 auto_commit=True,
             )
         return {
@@ -991,7 +926,8 @@ class KalyRuntimeToolExecutor:
             "message_id": res.message.message_id,
             "channel_id": res.message.channel_id,
             "seq": res.message.seq,
-            "to": f"{to_kind}:{to_id}",
+            "to": f"channel:{target_channel_id}",
+            "mentions": list(res.message.mentions),
         }
 
     async def _tool_discard_draft(
@@ -1010,26 +946,25 @@ class KalyRuntimeToolExecutor:
         content = arguments.get("content")
         if not raw_to or not isinstance(content, str):
             raise ValueError("reply_to requires 'to' and string 'content'")
-        to_kind, to_id = _parse_actor_target(raw_to)
+        target_channel_id = _parse_channel_target(raw_to)
+        mentions = _parse_mentions_arg(arguments.get("mentions"))
         raw_attachments = arguments.get("attachments")
         attachments: list[Mapping[str, Any]] | None = (
             [dict(a) for a in raw_attachments if isinstance(a, Mapping)]
             if isinstance(raw_attachments, list)
             else None
         )
-        thread = await self._load_thread(ctx.thread_id)
         turn_id = ctx.turn_id or new_id("turn")
         async with self._database.session() as session:
             res = await self._egress_gate.reply_to(
                 session,
-                source_channel_id=thread.channel_id,
+                target_channel_id=target_channel_id,
                 thread_id=ctx.thread_id,
                 turn_id=turn_id,
-                to_kind=to_kind,
-                to_id=to_id,
-                content=content,
-                attachments=attachments,
                 expected_token=ctx.fencing_token,
+                content=content,
+                mentions=mentions,
+                attachments=attachments,
                 auto_commit=True,
             )
         return {
@@ -1037,23 +972,61 @@ class KalyRuntimeToolExecutor:
             "message_id": res.message.message_id,
             "channel_id": res.message.channel_id,
             "seq": res.message.seq,
-            "to": f"{to_kind}:{to_id}",
-            "mirrored": res.mirror_message is not None,
+            "to": f"channel:{target_channel_id}",
+            "mentions": list(res.message.mentions),
+        }
+
+    async def _tool_list_joined_channels(
+        self, ctx: TunnelContext, _arguments: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        async with self._database.session() as session:
+            rows = (
+                await session.execute(
+                    select(ChannelMember, col(Channel.status))
+                    .join(Channel, col(Channel.channel_id) == col(ChannelMember.channel_id))
+                    .where(col(ChannelMember.thread_id) == ctx.thread_id)
+                    .order_by(col(ChannelMember.created_at).asc())
+                )
+            ).all()
+        return {
+            "thread_id": ctx.thread_id,
+            "channels": [
+                {
+                    "channel_id": member.channel_id,
+                    "role": member.role,
+                    "auto_wake": member.auto_wake,
+                    "last_consumed_seq": member.last_consumed_seq,
+                    "status": ch_status,
+                }
+                for member, ch_status in rows
+            ],
         }
 
     async def _tool_list_channel_members(
-        self, ctx: TunnelContext, _arguments: Mapping[str, Any]
+        self, ctx: TunnelContext, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
-        thread = await self._load_thread(ctx.thread_id)
+        channel_id = str(arguments.get("channel_id") or "").strip()
+        if not channel_id:
+            raise ValueError("list_channel_members requires non-empty 'channel_id'")
         async with self._database.session() as session:
-            members = await repositories.list_channel_members(session, thread.channel_id)
+            membership = await session.get(
+                ChannelMember, (channel_id, "thread", ctx.thread_id)
+            )
+            if membership is None:
+                raise ForbiddenError(
+                    f"Thread '{ctx.thread_id}' is not a member of Channel '{channel_id}'",
+                    code="channel_access_forbidden",
+                    details={"thread_id": ctx.thread_id, "channel_id": channel_id},
+                )
+            members = await repositories.list_channel_members(session, channel_id)
         return {
-            "channel_id": thread.channel_id,
+            "channel_id": channel_id,
             "members": [
                 {
                     "actor_kind": m.actor_kind,
                     "actor_id": m.actor_id,
                     "role": m.role,
+                    "auto_wake": m.auto_wake,
                 }
                 for m in members
             ],
@@ -1062,25 +1035,35 @@ class KalyRuntimeToolExecutor:
     async def _tool_read_channel_messages(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
+        channel_id = str(arguments.get("channel_id") or "").strip()
+        if not channel_id:
+            raise ValueError("read_channel_messages requires non-empty 'channel_id'")
         after_seq = max(0, int(arguments.get("after_seq", 0)))
         limit = max(1, min(200, int(arguments.get("limit", 50))))
-        thread = await self._load_thread(ctx.thread_id)
+        only_mentioned_me = bool(arguments.get("only_mentioned_me", False))
+        unread_only = bool(arguments.get("unread_only", False))
         async with self._database.session() as session:
-            role = await get_thread_channel_role(
-                session, channel_id=thread.channel_id, thread_id=ctx.thread_id
+            member = await session.get(ChannelMember, (channel_id, "thread", ctx.thread_id))
+            if member is None:
+                raise ForbiddenError(
+                    f"Thread '{ctx.thread_id}' is not a member of Channel '{channel_id}'",
+                    code="channel_access_forbidden",
+                    details={"thread_id": ctx.thread_id, "channel_id": channel_id},
+                )
+            effective_after_seq = (
+                max(after_seq, member.last_consumed_seq) if unread_only else after_seq
             )
-            raw_msgs = await repositories.list_channel_messages(
-                session, thread.channel_id, after_seq=after_seq, limit=limit * 2
+            msgs = await repositories.list_channel_messages(
+                session,
+                channel_id,
+                after_seq=effective_after_seq,
+                limit=limit,
+                mentioned_actor=f"thread:{ctx.thread_id}" if only_mentioned_me else None,
             )
-        visible = [
-            m
-            for m in raw_msgs
-            if is_message_visible_to_thread(m, thread_id=ctx.thread_id, thread_role=role)
-        ][:limit]
         return {
-            "channel_id": thread.channel_id,
-            "messages": [serialize_channel_message(m) for m in visible],
-            "count": len(visible),
+            "channel_id": channel_id,
+            "messages": [serialize_channel_message(m) for m in msgs],
+            "count": len(msgs),
         }
 
     async def _tool_search_channel_messages(
@@ -1089,28 +1072,36 @@ class KalyRuntimeToolExecutor:
         query = str(arguments.get("query") or "").strip()
         if not query:
             raise ValueError("search_channel_messages requires a non-empty 'query'")
+        raw_cid = arguments.get("channel_id")
+        channel_id = raw_cid.strip() if isinstance(raw_cid, str) and raw_cid.strip() else None
         limit = max(1, min(100, int(arguments.get("limit", 20))))
-        thread = await self._load_thread(ctx.thread_id)
+        only_mentioned_me = bool(arguments.get("only_mentioned_me", False))
         async with self._database.session() as session:
-            role = await get_thread_channel_role(
-                session, channel_id=thread.channel_id, thread_id=ctx.thread_id
-            )
+            joined = await repositories.list_thread_channels(session, ctx.thread_id)
+            joined_ids = {m.channel_id for m in joined}
+            if channel_id is not None:
+                if channel_id not in joined_ids:
+                    raise ForbiddenError(
+                        f"Thread '{ctx.thread_id}' is not a member of Channel '{channel_id}'",
+                        code="channel_access_forbidden",
+                        details={"thread_id": ctx.thread_id, "channel_id": channel_id},
+                    )
+                scope_channel_ids = [channel_id]
+            else:
+                scope_channel_ids = [m.channel_id for m in joined]
+            if not scope_channel_ids:
+                return {"channel_id": channel_id, "messages": [], "count": 0}
             matches = await repositories.search_channel_messages(
                 session,
                 query=query,
-                message_kinds=("chat", "action_card", "system", "actor_signal"),
-                channel_ids=[thread.channel_id],
-                limit=limit * 2,
+                channel_ids=scope_channel_ids,
+                mentioned_actor=f"thread:{ctx.thread_id}" if only_mentioned_me else None,
+                limit=limit,
             )
-        visible = [
-            m
-            for m in matches
-            if is_message_visible_to_thread(m, thread_id=ctx.thread_id, thread_role=role)
-        ][:limit]
         return {
-            "channel_id": thread.channel_id,
-            "messages": [serialize_channel_message(m) for m in visible],
-            "count": len(visible),
+            "channel_id": channel_id,
+            "messages": [serialize_channel_message(m) for m in matches],
+            "count": len(matches),
         }
 
     async def _tool_list_attached_machines(
@@ -1217,35 +1208,13 @@ class KalyRuntimeToolExecutor:
             out["alias"] = mount.alias
         return out
 
-    async def _resolve_machine_arg_or_reject_foreign(
-        self,
-        ctx: TunnelContext,
-        arguments: Mapping[str, Any],
-        *,
-        action_name: str,
-    ) -> tuple[str | None, dict[str, Any] | None]:
-        """Resolve ``machine`` alias or fail closed on an unmounted/foreign ``machine_id``."""
+    @staticmethod
+    def _extract_machine_target(arguments: Mapping[str, Any]) -> str | None:
         raw_alias = str(arguments["machine"]).strip() if arguments.get("machine") else None
+        if raw_alias:
+            return raw_alias
         raw_mid = str(arguments["machine_id"]).strip() if arguments.get("machine_id") else None
-        if raw_alias or not raw_mid:
-            return raw_alias, None
-        async with self._database.session() as session:
-            mounts = await repositories.list_thread_machines(session, ctx.thread_id)
-            for m in mounts:
-                if m.machine_id == raw_mid:
-                    return m.alias, None
-            machine = await repositories.get_machine(session, raw_mid)
-        if machine is not None and machine.resource_group_id != ctx.resource_group_id:
-            return None, {
-                "error": "permission_denied",
-                "reason": f"cross_group_{action_name}_forbidden",
-                "machine_id": raw_mid,
-            }
-        return None, {
-            "error": "permission_denied",
-            "reason": "machine_not_mounted",
-            "machine_id": raw_mid,
-        }
+        return raw_mid or None
 
     async def _tool_machine_keep_awake(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
@@ -1254,22 +1223,11 @@ class KalyRuntimeToolExecutor:
         if raw_duration is None:
             raise ValueError("machine_keep_awake requires 'duration_seconds'")
         clamped = min(max(0, int(raw_duration)), self._max_keep_awake_seconds)
-        alias, err = await self._resolve_machine_arg_or_reject_foreign(
-            ctx, arguments, action_name="keep_awake"
-        )
-        if err is not None:
-            return err
+        alias = self._extract_machine_target(arguments)
 
         async def _op(
             mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
         ) -> dict[str, Any]:
-            if machine.resource_group_id != ctx.resource_group_id:
-                return {
-                    "error": "permission_denied",
-                    "reason": "cross_group_keep_awake_forbidden",
-                    "machine_id": machine.machine_id,
-                    "alias": mount.alias,
-                }
             if machine.ownership_mode == "attached" or not caps.supports_keep_awake:
                 await touch_machine_last_used(self._database, machine.machine_id)
                 return {
@@ -1418,7 +1376,6 @@ class KalyRuntimeToolExecutor:
                     machine_id=resolved_child_id,
                     parent_machine_id=source_machine.machine_id,
                     access_mode=access_mode,  # type: ignore[arg-type]
-                    allow_cross_group_mount=False,
                     awake_until=awake_until_dt,
                 )
                 mounted = False
@@ -1471,11 +1428,7 @@ class KalyRuntimeToolExecutor:
     async def _tool_machine_fork(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
-        alias, err = await self._resolve_machine_arg_or_reject_foreign(
-            ctx, arguments, action_name="fork"
-        )
-        if err is not None:
-            return err
+        alias = self._extract_machine_target(arguments)
         fidelity = str(arguments.get("fidelity") or "auto")
         if fidelity not in VALID_REQUESTED_FORK_FIDELITIES:
             raise ValueError(f"Invalid fork fidelity '{fidelity}'")
@@ -1485,13 +1438,6 @@ class KalyRuntimeToolExecutor:
         async def _op(
             mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
         ) -> dict[str, Any]:
-            if machine.resource_group_id != ctx.resource_group_id:
-                return {
-                    "error": "permission_denied",
-                    "reason": "cross_group_fork_forbidden",
-                    "machine_id": machine.machine_id,
-                    "alias": mount.alias,
-                }
             return await self._execute_fork_record(
                 ctx,
                 source_machine=machine,
@@ -1508,11 +1454,7 @@ class KalyRuntimeToolExecutor:
     async def _tool_machine_snapshot(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
-        alias, err = await self._resolve_machine_arg_or_reject_foreign(
-            ctx, arguments, action_name="snapshot"
-        )
-        if err is not None:
-            return err
+        alias = self._extract_machine_target(arguments)
         fidelity = str(arguments.get("fidelity") or "auto")
         if fidelity not in VALID_REQUESTED_FORK_FIDELITIES:
             raise ValueError(f"Invalid snapshot fidelity '{fidelity}'")
@@ -1523,13 +1465,6 @@ class KalyRuntimeToolExecutor:
         async def _op(
             mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
         ) -> dict[str, Any]:
-            if machine.resource_group_id != ctx.resource_group_id:
-                return {
-                    "error": "permission_denied",
-                    "reason": "cross_group_snapshot_forbidden",
-                    "machine_id": machine.machine_id,
-                    "alias": mount.alias,
-                }
             if caps.snapshot_fidelity == "none" or (
                 fidelity == "memory_and_fs" and caps.snapshot_fidelity != "memory_and_fs"
             ):
@@ -1583,19 +1518,6 @@ class KalyRuntimeToolExecutor:
             }
 
         return await self._run_mounted_machine_op(ctx, alias, _op)
-
-    async def _tool_request_user_approval(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        summary = str(arguments.get("summary") or "").strip()
-        if not summary:
-            raise ValueError("request_user_approval requires a non-empty 'summary'")
-        payload = arguments.get("payload")
-        validated_args: dict[str, Any] = {
-            "summary": summary,
-            "payload": dict(payload) if isinstance(payload, Mapping) else {},
-        }
-        return await self.request_approval(ctx, "request_user_approval", validated_args)
 
     async def _tool_upload_artifact(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
@@ -1713,17 +1635,6 @@ class KalyRuntimeToolExecutor:
                     raise NotFoundError(
                         f"Snapshot '{snap_id}' not found", details={"snapshot_id": snap_id}
                     )
-                if snap.resource_group_id != ctx.resource_group_id:
-                    raise ForbiddenError(
-                        f"Thread '{ctx.thread_id}' cannot derive from Snapshot '{snap_id}' "
-                        f"owned by another ResourceGroup '{snap.resource_group_id}'",
-                        code="cross_group_snapshot_forbidden",
-                        details={
-                            "snapshot_id": snap_id,
-                            "owner_rg": snap.resource_group_id,
-                            "caller_rg": ctx.resource_group_id,
-                        },
-                    )
                 base_snapshot_id = snap.snapshot_id
                 resolved_source = {
                     "kind": "snapshot",
@@ -1759,17 +1670,6 @@ class KalyRuntimeToolExecutor:
                 if src_machine is None or src_machine.namespace != ctx.namespace:
                     raise NotFoundError(
                         f"Machine '{src_mid}' not found", details={"machine_id": src_mid}
-                    )
-                if src_machine.resource_group_id != ctx.resource_group_id:
-                    raise ForbiddenError(
-                        f"Thread '{ctx.thread_id}' cannot fork Machine '{src_mid}' owned by "
-                        f"another ResourceGroup '{src_machine.resource_group_id}'",
-                        code="cross_group_fork_forbidden",
-                        details={
-                            "machine_id": src_mid,
-                            "owner_rg": src_machine.resource_group_id,
-                            "caller_rg": ctx.resource_group_id,
-                        },
                     )
                 if src_machine.status != "active":
                     raise ConflictError(
@@ -1866,7 +1766,6 @@ class KalyRuntimeToolExecutor:
                     machine_id=resolved_machine_id,
                     base_snapshot_id=base_snapshot_id or dispatched.get("base_snapshot_id"),
                     access_mode=access_mode,  # type: ignore[arg-type]
-                    allow_cross_group_mount=False,
                     awake_until=awake_until_dt,
                 )
                 mounted = False
@@ -1916,22 +1815,6 @@ class KalyRuntimeToolExecutor:
         if permissions not in VALID_MOUNT_PERMISSIONS:
             raise ValueError(f"Invalid mount permissions '{permissions}'")
         async with self._database.session() as session:
-            machine = await repositories.get_machine(session, machine_id)
-            if machine is None:
-                raise NotFoundError(
-                    f"Machine '{machine_id}' not found", details={"machine_id": machine_id}
-                )
-            if machine.resource_group_id != ctx.resource_group_id:
-                raise ForbiddenError(
-                    f"Thread '{ctx.thread_id}' cannot attach Machine '{machine_id}' owned by "
-                    f"another ResourceGroup '{machine.resource_group_id}'",
-                    code="cross_group_attach_forbidden",
-                    details={
-                        "machine_id": machine_id,
-                        "owner_rg": machine.resource_group_id,
-                        "caller_rg": ctx.resource_group_id,
-                    },
-                )
             mount = await repositories.mount_machine(
                 session,
                 thread_id=ctx.thread_id,
@@ -1968,23 +1851,9 @@ class KalyRuntimeToolExecutor:
         if not machine_id:
             raise ValueError("retire_machine requires 'machine_id'")
         async with self._database.session() as session:
-            machine = await repositories.get_machine(session, machine_id)
-            if machine is None:
-                raise NotFoundError(
-                    f"Machine '{machine_id}' not found", details={"machine_id": machine_id}
-                )
-            if machine.resource_group_id != ctx.resource_group_id:
-                raise ForbiddenError(
-                    f"Thread '{ctx.thread_id}' cannot retire Machine '{machine_id}' owned by "
-                    f"another ResourceGroup '{machine.resource_group_id}'",
-                    code="cross_group_retire_forbidden",
-                    details={
-                        "machine_id": machine_id,
-                        "owner_rg": machine.resource_group_id,
-                        "caller_rg": ctx.resource_group_id,
-                    },
-                )
-            res = await repositories.retire_machine(session, machine_id)
+            res = await repositories.retire_machine(
+                session, machine_id, expected_namespace=ctx.namespace
+            )
             machine_ref = res.machine.machine_ref
             backend_type = res.machine.backend_type
             ownership_mode = res.machine.ownership_mode
@@ -2018,65 +1887,6 @@ class KalyRuntimeToolExecutor:
             "retired": status == "retired",
             "detached": status == "detached",
         }
-
-    async def _tool_update_channel_members(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        action = str(arguments.get("action") or "").strip()
-        actor_kind = str(arguments.get("actor_kind") or "").strip()
-        actor_id = str(arguments.get("actor_id") or "").strip()
-        role = arguments.get("role")
-        if action not in ("add", "update", "remove") or not actor_kind or not actor_id:
-            raise ValueError(
-                "update_channel_members requires action ('add'|'update'|'remove'), "
-                "actor_kind, and actor_id"
-            )
-        thread = await self._load_thread(ctx.thread_id)
-        async with self._database.session() as session:
-            if action == "remove":
-                removed = await repositories.remove_channel_member(
-                    session,
-                    channel_id=thread.channel_id,
-                    actor_kind=actor_kind,
-                    actor_id=actor_id,
-                )
-                await session.commit()
-                return {
-                    "channel_id": thread.channel_id,
-                    "action": "remove",
-                    "removed": removed,
-                    "actor_kind": actor_kind,
-                    "actor_id": actor_id,
-                }
-            if not isinstance(role, str) or role not in VALID_CHANNEL_MEMBER_ROLES:
-                raise ValueError(f"update_channel_members '{action}' requires a valid 'role'")
-            member = await repositories.upsert_channel_member(
-                session,
-                channel_id=thread.channel_id,
-                actor_kind=actor_kind,
-                actor_id=actor_id,
-                role=role,  # type: ignore[arg-type]
-            )
-            await session.commit()
-            return {
-                "channel_id": thread.channel_id,
-                "action": action,
-                "actor_kind": member.actor_kind,
-                "actor_id": member.actor_id,
-                "role": member.role,
-            }
-
-    async def _tool_send_to_channel(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        channel_id = str(arguments.get("channel_id") or "").strip()
-        content = arguments.get("content")
-        if not channel_id or not isinstance(content, str):
-            raise ValueError("send_to_channel requires 'channel_id' and string 'content'")
-        delegated: dict[str, Any] = {"to": f"channel:{channel_id}", "content": content}
-        if "attachments" in arguments:
-            delegated["attachments"] = arguments["attachments"]
-        return await self._tool_reply_to(ctx, delegated)
 
     # ------------------------------------------------------------------
     # Shared Workspace & Layer-3 Process Tools (Fail-Closed Capability Checks)
@@ -2269,5 +2079,4 @@ __all__ = [
     "build_effective_tool_policies",
     "build_provider_tools",
     "get_active_tool_definitions",
-    "should_yield_turn_on_pending",
 ]

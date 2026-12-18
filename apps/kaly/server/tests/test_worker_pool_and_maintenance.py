@@ -32,7 +32,6 @@ from sqlmodel import col
 from kaly.egress.gate import EgressGate
 from kaly.egress.router import ActorRef, DeliverInput, MessageContent, MessageRouter
 from kaly.gateway.machine_dispatch import UnconfiguredMachineCommandDispatcher
-from kaly.loop.pending_actions import PendingActionGate
 from kaly.loop.runner import ThreadLoopRunner
 from kaly.loop.tools import KalyRuntimeToolExecutor
 from kaly.machine.backend import (
@@ -209,7 +208,9 @@ async def test_worker_pool_skip_locked_concurrent_claiming_and_health_file(
         thread_ids: list[str] = []
         for _ in range(6):
             th = await repositories.create_thread(
-                session, resource_group_id=rg.resource_group_id, channel_id=ch.channel_id
+                session,
+                resource_group_id=rg.resource_group_id,
+                channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
             )
             th.has_pending_work = True
             thread_ids.append(th.thread_id)
@@ -307,10 +308,14 @@ async def test_worker_pool_wake_channel_push_wakeup_and_unhandled_exception_rele
         rg = await repositories.create_resource_group(session, namespace="ns_push")
         ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
         th_push = await repositories.create_thread(
-            session, resource_group_id=rg.resource_group_id, channel_id=ch.channel_id
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
         )
         th_crash = await repositories.create_thread(
-            session, resource_group_id=rg.resource_group_id, channel_id=ch.channel_id
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
         )
         await session.commit()
 
@@ -402,7 +407,9 @@ async def test_worker_pool_lease_heartbeat_fencing_loss_cancels_turn(
         rg = await repositories.create_resource_group(session, namespace="ns_fence")
         ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
         th = await repositories.create_thread(
-            session, resource_group_id=rg.resource_group_id, channel_id=ch.channel_id
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
         )
         th.has_pending_work = True
         await session.commit()
@@ -467,13 +474,16 @@ async def test_worker_pool_graceful_drain_checkpoints_worker_draining_and_takeov
         ch = await repositories.create_channel(
             session,
             resource_group_id=rg.resource_group_id,
-            initial_members=[("user", "user_1", "chat_user")],
+            initial_members=[
+                repositories.MemberSpec(
+                    actor_kind="external_actor", actor_id="user_1", role="member"
+                )
+            ],
         )
         th = await repositories.create_thread(
             session,
             resource_group_id=rg.resource_group_id,
-            channel_id=ch.channel_id,
-            addressing_mode="implicit_default_recipient",
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
         )
         await session.commit()
 
@@ -495,7 +505,10 @@ async def test_worker_pool_graceful_drain_checkpoints_worker_draining_and_takeov
     class _FastRecoveryGateway:
         def stream(self, **_kwargs: Any) -> Any:
             async def _gen() -> Any:
-                yield ModelStreamChunk(kind="text_delta", text="Takeover completed cleanly!")
+                yield ModelStreamChunk(
+                    kind="text_delta",
+                    text=f"@to: channel:{ch.channel_id}\nTakeover completed cleanly!",
+                )
                 yield ModelStreamChunk(kind="done", finish_reason="stop")
 
             return _gen()
@@ -514,11 +527,9 @@ async def test_worker_pool_graceful_drain_checkpoints_worker_draining_and_takeov
 
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
     )
     runner = ThreadLoopRunner(
@@ -528,7 +539,6 @@ async def test_worker_pool_graceful_drain_checkpoints_worker_draining_and_takeov
         model_gateway=_SlowStreamGateway(),
         egress_gate=egress,
         tool_executor=tool_executor,
-        pending_action_gate=pending_gate,
     )
 
     pool = WorkerPool(
@@ -548,7 +558,7 @@ async def test_worker_pool_graceful_drain_checkpoints_worker_draining_and_takeov
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef(kind="external_actor", id="user_1"),
-                to_actor=ActorRef(kind="thread", id=th.thread_id),
+                mentions=[f"thread:{th.thread_id}"],
                 content=MessageContent(text="Long running turn"),
             ),
         )
@@ -577,7 +587,6 @@ async def test_worker_pool_graceful_drain_checkpoints_worker_draining_and_takeov
         model_gateway=_FastRecoveryGateway(),
         egress_gate=egress,
         tool_executor=tool_executor,
-        pending_action_gate=pending_gate,
     )
     pool_takeover = WorkerPool(
         database=pg_database,
@@ -690,7 +699,9 @@ async def test_leader_election_reaper_stage2_stage3_gc_and_idle_stopper(
             rg = await repositories.create_resource_group(session, namespace="ns_m")
             ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
             th_exp = await repositories.create_thread(
-                session, resource_group_id=rg.resource_group_id, channel_id=ch.channel_id
+                session,
+                resource_group_id=rg.resource_group_id,
+                channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
             )
             th_exp.has_pending_work = True
             await session.commit()

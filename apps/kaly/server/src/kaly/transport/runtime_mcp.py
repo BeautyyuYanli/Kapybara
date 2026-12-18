@@ -1,10 +1,10 @@
 """Worker-side ``/mcp/runtime`` Streamable HTTP JSON-RPC 2.0 MCP Server.
 
-Completely decoupled from ``kaly.machine`` imports so Wave 3 (N8) can bind
+Completely decoupled from ``kaly.machine`` imports so runtime layers can bind
 real storage/egress/machine handlers through ``RuntimeToolExecutor`` without
 creating circular dependencies or touching the transport layer.
 
-Implements Design 05 §4, Design 06 §2, and Proposal §3.5:
+Implements Design 05 §4 and Design 06 §2:
 - ``POST /mcp/runtime``: ``initialize`` (issues ``Mcp-Session-Id``),
   ``notifications/initialized`` (``202``), ``ping``, ``tools/list``, ``tools/call``
   (supporting ``application/json`` and ``text/event-stream`` negotiation with a
@@ -15,12 +15,8 @@ Implements Design 05 §4, Design 06 §2, and Proposal §3.5:
 - Fail-closed policy enforcement before invoking ``RuntimeToolExecutor``:
   - Standard tools default to ``"allow"``.
   - Policy-gated and custom tools default to ``"deny"`` unless explicitly
-    overridden in ``TunnelContext.tool_policies``.
+    overridden to ``"allow"`` in ``TunnelContext.tool_policies``.
   - ``"deny"`` -> ``CallToolResult(isError=True)`` with ``{"error": "policy_denied", ...}``.
-  - ``"require_approval"`` -> invokes ``executor.request_approval(...)`` and
-    returns ``{"status": "pending_approval", "action_id": ..., "tool_name": ...}``
-    (or fails closed with ``isError=True`` ``"approval_handler_unavailable"`` when
-    no approval handler is configured).
 """
 
 from __future__ import annotations
@@ -33,7 +29,6 @@ from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from kaly.storage.ids import new_id
-from kaly.storage.models import VALID_CHANNEL_MEMBER_ROLES
 
 from ._asgi import (
     ClientDisconnectedError,
@@ -50,12 +45,12 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 STANDARD_RUNTIME_TOOLS: frozenset[str] = frozenset(
     {
         "deliver_draft",
+        "list_joined_channels",
         "list_channel_members",
         "read_channel_messages",
         "search_channel_messages",
         "list_attached_machines",
         "machine_keep_awake",
-        "request_user_approval",
     }
 )
 
@@ -67,53 +62,85 @@ POLICY_GATED_RUNTIME_TOOLS: frozenset[str] = frozenset(
         "retire_machine",
         "machine_fork",
         "machine_snapshot",
-        "update_channel_members",
-        "send_to_channel",
     }
 )
 
 BUILTIN_RUNTIME_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
     "deliver_draft": {
         "name": "deliver_draft",
-        "description": "Deliver a staged draft message through Kaly EgressGate.",
+        "description": (
+            "Deliver a staged draft message to a joined writable Channel via EgressGate."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "draft_id": {"type": "string"},
                 "to": {
                     "type": "string",
+                    "description": "Target Channel identifier strictly in 'channel:<id>' format.",
+                },
+                "mentions": {
+                    "type": "array",
+                    "items": {"type": "string"},
                     "description": (
-                        "Target actor ('channel:<id>', 'thread:<id>', or 'external_actor:<id>')."
+                        "Optional explicit member mentions (e.g. 'thread:<id>', 'user:<id>')."
                     ),
                 },
             },
             "required": ["draft_id", "to"],
         },
     },
+    "list_joined_channels": {
+        "name": "list_joined_channels",
+        "description": (
+            "List all Channels currently joined by the active Thread with role, auto_wake, "
+            "last_consumed_seq, and status."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
     "list_channel_members": {
         "name": "list_channel_members",
-        "description": "List members and roles subscribed to the active Thread's owning Channel.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": (
+            "List all members (actor_kind, actor_id, role, auto_wake) of a Channel joined by "
+            "the active Thread."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"channel_id": {"type": "string"}},
+            "required": ["channel_id"],
+        },
     },
     "read_channel_messages": {
         "name": "read_channel_messages",
-        "description": "Read visible committed messages from the active Thread's owning Channel.",
+        "description": (
+            "Read committed messages from a Channel joined by the active Thread (read-only; "
+            "never advances last_consumed_seq)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "after_seq": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                "channel_id": {"type": "string"},
+                "after_seq": {"type": "integer", "minimum": 0, "default": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "only_mentioned_me": {"type": "boolean", "default": False},
+                "unread_only": {"type": "boolean", "default": False},
             },
+            "required": ["channel_id"],
         },
     },
     "search_channel_messages": {
         "name": "search_channel_messages",
-        "description": "Full-text search visible messages scoped to the active Thread's Channel.",
+        "description": (
+            "Full-text search messages scoped to a joined Channel or all Channels joined by "
+            "the active Thread."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "channel_id": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "only_mentioned_me": {"type": "boolean", "default": False},
             },
             "required": ["query"],
         },
@@ -138,7 +165,8 @@ BUILTIN_RUNTIME_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
     "machine_fork": {
         "name": "machine_fork",
         "description": (
-            "Live-fork a mounted Machine into a new same-group Machine (policy-gated)."
+            "Live-fork a mounted Machine into a new Machine owned by the Thread's "
+            "ResourceGroup for lifecycle reclamation (policy-gated)."
         ),
         "inputSchema": {
             "type": "object",
@@ -174,21 +202,13 @@ BUILTIN_RUNTIME_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             },
         },
     },
-    "request_user_approval": {
-        "name": "request_user_approval",
-        "description": "Submit a non-blocking PendingAction approval card to the Channel.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "summary": {"type": "string"},
-                "payload": {"type": "object"},
-            },
-            "required": ["summary"],
-        },
-    },
     "create_machine": {
         "name": "create_machine",
-        "description": "Provision a new same-group logical Machine (policy-gated).",
+        "description": (
+            "Provision a new logical Machine owned by the Thread's ResourceGroup for lifecycle "
+            "reclamation, optionally deriving from any same-namespace Machine or Snapshot "
+            "(policy-gated)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -213,7 +233,9 @@ BUILTIN_RUNTIME_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
     },
     "attach_machine": {
         "name": "attach_machine",
-        "description": "Attach an existing same-group Machine to the active Thread (policy-gated).",
+        "description": (
+            "Attach an existing same-namespace Machine to the active Thread (policy-gated)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -236,51 +258,13 @@ BUILTIN_RUNTIME_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
     "retire_machine": {
         "name": "retire_machine",
         "description": (
-            "Retire a same-group owned Machine: destroys managed instances or detaches "
+            "Retire a same-namespace Machine: destroys managed instances or detaches "
             "attached external hosts without destroying them (policy-gated)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {"machine_id": {"type": "string"}},
             "required": ["machine_id"],
-        },
-    },
-    "update_channel_members": {
-        "name": "update_channel_members",
-        "description": (
-            "Update membership roles strictly on the Thread's owning Channel (policy-gated)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["add", "update", "remove"]},
-                "actor_kind": {"type": "string"},
-                "actor_id": {"type": "string"},
-                "role": {
-                    "type": "string",
-                    "enum": sorted(VALID_CHANNEL_MEMBER_ROLES),
-                    "description": (
-                        "Channel member role (required for action 'add'/'update'; "
-                        "omitted for 'remove')."
-                    ),
-                },
-            },
-            "required": ["action", "actor_kind", "actor_id"],
-        },
-    },
-    "send_to_channel": {
-        "name": "send_to_channel",
-        "description": (
-            "Deliver a structured message to an authorized Channel via EgressGate (policy-gated)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "channel_id": {"type": "string"},
-                "content": {"type": "string"},
-                "attachments": {"type": "array", "items": {"type": "object"}},
-            },
-            "required": ["channel_id", "content"],
         },
     },
 }
@@ -297,11 +281,8 @@ def is_tool_error_result(outcome: Any) -> bool:
     raw_err = outcome.get("error")
     return isinstance(raw_err, str) and bool(raw_err.strip())
 
+
 ToolHandler = Callable[[TunnelContext, Mapping[str, Any]], Awaitable[Any] | Any]
-ApprovalHandler = Callable[
-    [TunnelContext, str, Mapping[str, Any]],
-    Awaitable[str | Mapping[str, Any] | None] | str | Mapping[str, Any] | None,
-]
 
 
 @runtime_checkable
@@ -329,29 +310,12 @@ class RuntimeToolExecutor(Protocol):
         """
         ...
 
-    async def request_approval(
-        self,
-        ctx: TunnelContext,
-        tool_name: str,
-        arguments: Mapping[str, Any],
-    ) -> str | Mapping[str, Any] | None:
-        """Persist a non-blocking ``PendingAction`` when policy is ``"require_approval"``.
-
-        Returns either a non-empty ``action_id`` string, a mapping containing
-        ``"action_id"`` (plus optional extra metadata fields merged into the
-        ``pending_approval`` tool result), or ``None`` (or raises
-        ``NotImplementedError``) when no approval workflow is configured, causing
-        ``RuntimeMcpApp`` to fail closed with ``"approval_handler_unavailable"``.
-        """
-        ...
-
 
 class DefaultRuntimeToolExecutor:
-    """Thin generic callable-backed ``RuntimeToolExecutor`` for Wave 3 wiring and tests.
+    """Thin generic callable-backed ``RuntimeToolExecutor`` for wiring and tests.
 
     Args:
         handlers: Optional mapping of ``tool_name -> callable(ctx, arguments)``.
-        approval_handler: Optional callback invoked for ``"require_approval"`` tools.
         extra_schemas: Optional mapping of ``tool_name -> full MCP tool definition``
             (``{"name": str, "description": str, "inputSchema": dict}``) for custom
             tools not in the built-in catalog.
@@ -361,11 +325,9 @@ class DefaultRuntimeToolExecutor:
         self,
         *,
         handlers: Mapping[str, ToolHandler] | None = None,
-        approval_handler: ApprovalHandler | None = None,
         extra_schemas: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         self._handlers: dict[str, ToolHandler] = dict(handlers) if handlers is not None else {}
-        self._approval_handler: ApprovalHandler | None = approval_handler
         self._extra_schemas: dict[str, dict[str, Any]] = (
             {name: dict(schema) for name, schema in extra_schemas.items()}
             if extra_schemas is not None
@@ -428,31 +390,11 @@ class DefaultRuntimeToolExecutor:
             return await result
         return result
 
-    async def request_approval(
-        self,
-        ctx: TunnelContext,
-        tool_name: str,
-        arguments: Mapping[str, Any],
-    ) -> str | Mapping[str, Any] | None:
-        if self._approval_handler is None:
-            return None
-        result = self._approval_handler(ctx, tool_name, arguments)
-        if inspect.isawaitable(result):
-            return await result
-        return result
-
 
 @dataclass
 class _McpSession:
     session_id: str
     tunnel_id: str
-
-
-_POLICY_STRICTNESS: dict[ToolPolicyDecision, int] = {
-    "allow": 0,
-    "require_approval": 1,
-    "deny": 2,
-}
 
 
 def resolve_effective_tool_policy(
@@ -464,15 +406,15 @@ def resolve_effective_tool_policy(
 ) -> ToolPolicyDecision:
     """Resolve effective tool policy (fail-closed ``"deny"`` by default).
 
-    For ``create_machine(source.kind == "machine")``, intersects ``create_machine``
-    and ``machine_fork`` taking the stricter decision (``deny`` > ``require_approval``
-    > ``allow``) so live-forking via ``create_machine`` can never bypass ``machine_fork``
-    governance while human-approved ``PendingAction``s still complete cleanly.
+    For ``create_machine(source.kind == "machine")``, requires BOTH
+    ``create_machine`` and ``machine_fork`` to resolve to ``"allow"`` so
+    live-forking via ``create_machine`` can never bypass ``machine_fork``
+    governance.
     """
 
     def _lookup(name: str) -> ToolPolicyDecision:
         raw = tool_policies.get(name)
-        if raw in ("allow", "require_approval", "deny"):
+        if raw in ("allow", "deny"):
             return raw  # type: ignore[return-value]
         if default_standard_allow and name in STANDARD_RUNTIME_TOOLS:
             return "allow"
@@ -483,11 +425,7 @@ def resolve_effective_tool_policy(
         src = arguments.get("source")
         if isinstance(src, Mapping) and src.get("kind") == "machine":
             fork_policy = _lookup("machine_fork")
-            return (
-                fork_policy
-                if _POLICY_STRICTNESS[fork_policy] > _POLICY_STRICTNESS[primary]
-                else primary
-            )
+            return "allow" if (primary == "allow" and fork_policy == "allow") else "deny"
     return primary
 
 
@@ -673,7 +611,6 @@ class RuntimeMcpApp:
         params = message.get("params")
         params_map: Mapping[str, Any] = params if isinstance(params, Mapping) else {}
 
-        # Notifications (no id, e.g. notifications/initialized) return 202 Accepted.
         if rpc_method == "notifications/initialized" or not has_id:
             if rpc_method != "initialize":
                 valid, _ = self._validate_session_header(scope, ctx)
@@ -784,57 +721,6 @@ class RuntimeMcpApp:
                 ),
             )
 
-        if decision == "require_approval":
-            try:
-                approval = await self._executor.request_approval(ctx, tool_name, arguments)
-            except NotImplementedError:
-                approval = None
-            except Exception as exc:
-                return _rpc_result(
-                    req_id,
-                    _make_tool_result(
-                        {
-                            "error": "approval_request_failed",
-                            "tool_name": tool_name,
-                            "message": str(exc),
-                        },
-                        is_error=True,
-                    ),
-                )
-
-            action_id: str | None = None
-            extra_fields: dict[str, Any] = {}
-            if isinstance(approval, str) and approval.strip():
-                action_id = approval.strip()
-            elif isinstance(approval, Mapping):
-                raw_action_id = approval.get("action_id")
-                if isinstance(raw_action_id, str) and raw_action_id.strip():
-                    action_id = raw_action_id.strip()
-                    extra_fields = {
-                        k: v
-                        for k, v in approval.items()
-                        if k not in ("status", "action_id", "tool_name")
-                    }
-
-            if not action_id:
-                # Fail closed rather than fabricating a fake persisted PendingAction.
-                return _rpc_result(
-                    req_id,
-                    _make_tool_result(
-                        {"error": "approval_handler_unavailable", "tool_name": tool_name},
-                        is_error=True,
-                    ),
-                )
-
-            payload: dict[str, Any] = {
-                "status": "pending_approval",
-                "action_id": action_id,
-                "tool_name": tool_name,
-                **extra_fields,
-            }
-            return _rpc_result(req_id, _make_tool_result(payload, is_error=False))
-
-        # decision == "allow"
         try:
             outcome = await self._executor.call_tool(ctx, tool_name, arguments)
         except Exception as exc:

@@ -5,13 +5,13 @@ Covers Proposal §3.1 & Required Test Coverage #2:
 - Two-phase ``ToolEffect`` persistence and recovery of dangling ``started`` effects.
 - ``repair_interrupted_history`` (synthetic ``ToolReturnPart``, ``[system:recovery]``,
   preserved ``mounted_machines``/``last_machine_state_digest``, and ``is_provider_valid`` gating).
-- 4-step ``rebuild_context_from_channel`` (Channel Replay Projection) with ``member`` vs
-  ``direct`` visibility boundaries, ``outbound_mirror`` visibility, ``takeover=True/False``,
+- 4-step ``rebuild_context_from_thread`` (Thread Transcript Projection over
+  ``kaly_thread_events``) surviving Channel leave / archive / tombstone,
   ``max_verbatim_messages`` Tier 2 compaction, and persisted PG state assertions.
 - ``TieredCompaction`` (Tier 1 excluding ``reply_to``/``deliver_draft``, Tier 2 normalizing
   egress tool pairs ONLY on trigger, and extractive fallback).
-- Single normalized ``build_effective_tool_policies``, multi-provider schema translation,
-  and ``_build_provider_payload`` for Anthropic and Gemini wire formats.
+- Single normalized ``build_effective_tool_policies`` (``allow | deny``), multi-provider
+  schema translation, and ``_build_provider_payload`` for Anthropic and Gemini wire formats.
 """
 
 from __future__ import annotations
@@ -26,18 +26,20 @@ from kaly.loop.checkpoint import (
     ContinuableSnapshot,
     TieredCompaction,
     clear_tool_results,
-    is_message_visible_to_thread,
+    ingest_inbox_deliveries,
     is_provider_valid,
+    list_pending_inbox_deliveries,
     make_text_message,
     make_tool_call_part,
     make_tool_return_part,
     normalize_egress_tool_pairs,
-    rebuild_context_from_channel,
+    project_transcript_event,
+    rebuild_context_from_thread,
     record_tool_effect_finished,
     record_tool_effect_started,
     repair_interrupted_history,
 )
-from kaly.loop.runner import _build_provider_payload
+from kaly.loop.runner import ThreadLoopRunner, _build_provider_payload
 from kaly.loop.tools import (
     build_effective_tool_policies,
     build_provider_tools,
@@ -45,7 +47,7 @@ from kaly.loop.tools import (
 )
 from kaly.storage import repositories
 from kaly.storage.db import Database
-from kaly.storage.models import ChannelMessage, ThreadMachine
+from kaly.storage.models import ChannelMember, ThreadEvent, ThreadMachine
 
 # ---------------------------------------------------------------------------
 # Unit Tests (No External Services Required)
@@ -181,52 +183,57 @@ def test_build_provider_payload_anthropic_and_gemini_wire_formats() -> None:
     assert gem_signed["contents"][1]["parts"][0]["thoughtSignature"] == "sig_abc123"
 
 
-def test_is_message_visible_to_thread_outbound_mirror_and_roles() -> None:
-    mirror_msg = ChannelMessage(
-        message_id="m_mirror",
-        channel_id="ch_1",
+def test_project_transcript_event_formats_input_and_output() -> None:
+    ev_in = ThreadEvent(
+        event_id="ev_1",
+        thread_id="th_1",
         seq=1,
-        message_kind="chat",
-        from_kind="thread",
-        from_id="th_sender",
-        to_kind="channel",
-        to_id="ch_1",
-        body_text="Sent cross-channel update",
-        metadata_json={"outbound_mirror": True, "target_channel_id": "ch_other"},
+        event_type="transcript_input",
+        payload_json={
+            "channel_id": "ch_1",
+            "channel_message_id": "msg_1",
+            "channel_seq": 42,
+            "from": {"kind": "user", "id": "alice", "display_name": "Alice"},
+            "origin": "user",
+            "mentions": ["thread:th_1"],
+            "text": "Please inspect logs",
+            "attachments": [],
+        },
     )
-    assert (
-        is_message_visible_to_thread(mirror_msg, thread_id="th_sender", thread_role="member")
-        is True
-    )
-    assert (
-        is_message_visible_to_thread(mirror_msg, thread_id="th_sender", thread_role="direct")
-        is True
-    )
-    assert (
-        is_message_visible_to_thread(mirror_msg, thread_id="th_peer", thread_role="member") is False
-    )
-    assert (
-        is_message_visible_to_thread(mirror_msg, thread_id="th_mod", thread_role="moderator")
-        is False
+    projected_in = project_transcript_event(ev_in)
+    assert projected_in is not None
+    assert projected_in["role"] == "user"
+    assert projected_in["parts"][0]["content"] == (
+        "[from: user:alice | channel: ch_1 | seq: 42]\nPlease inspect logs"
     )
 
-    broadcast = ChannelMessage(
-        message_id="m_bc",
-        channel_id="ch_1",
+    ev_out = ThreadEvent(
+        event_id="ev_2",
+        thread_id="th_1",
         seq=2,
-        message_kind="chat",
-        from_kind="external_actor",
-        from_id="user_1",
-        to_kind="channel",
-        to_id="ch_1",
-        body_text="Public hello",
+        event_type="transcript_output",
+        payload_json={
+            "channel_id": "ch_1",
+            "channel_message_id": "msg_2",
+            "channel_seq": 43,
+            "mentions": ["user:alice"],
+            "text": "Logs look clean.",
+            "attachments": [],
+        },
     )
-    assert (
-        is_message_visible_to_thread(broadcast, thread_id="th_mod", thread_role="moderator") is True
+    projected_out = project_transcript_event(ev_out)
+    assert projected_out is not None
+    assert projected_out["role"] == "assistant"
+    assert projected_out["parts"][0]["content"] == "@to: channel:ch_1\nLogs look clean."
+
+    ev_other = ThreadEvent(
+        event_id="ev_3",
+        thread_id="th_1",
+        seq=3,
+        event_type="tool_call",
+        payload_json={"tool_name": "machine_exec"},
     )
-    assert (
-        is_message_visible_to_thread(broadcast, thread_id="th_dir", thread_role="direct") is False
-    )
+    assert project_transcript_event(ev_other) is None
 
 
 @pytest.mark.asyncio
@@ -506,11 +513,11 @@ def test_tool_policy_resolution_and_provider_schemas() -> None:
         {
             "enabled_capability_families": ["processes"],
             "tool_policies": {
-                "create_machine": "require_approval",
+                "create_machine": "allow",
                 "machine_fork": "allow",
-                "machine_snapshot": "require_approval",
+                "machine_snapshot": "allow",
                 "machine_exec": True,
-                "update_channel_members": False,
+                "list_channel_members": False,
             },
         },
         harness_type="pydantic_ai",
@@ -518,12 +525,13 @@ def test_tool_policy_resolution_and_provider_schemas() -> None:
     )
     assert pol_custom["machine_exec"] == "allow"
     assert pol_custom["remote_machine_exec"] == "deny"
-    assert pol_custom["create_machine"] == "require_approval"
+    assert pol_custom["create_machine"] == "allow"
     assert pol_custom["machine_fork"] == "allow"
-    assert pol_custom["machine_snapshot"] == "require_approval"
+    assert pol_custom["machine_snapshot"] == "allow"
     assert pol_custom["machine_process_spawn"] == "allow"
     assert pol_custom["machine_terminal_screen"] == "allow"
-    assert pol_custom["update_channel_members"] == "deny"
+    assert pol_custom["list_channel_members"] == "deny"
+    assert pol_custom["list_joined_channels"] == "allow"
     assert pol_custom["upload_artifact"] == "allow"
 
     pol_oar = build_effective_tool_policies(None, harness_type="oar")
@@ -532,11 +540,15 @@ def test_tool_policy_resolution_and_provider_schemas() -> None:
 
     defs = get_active_tool_definitions(pol_custom)
     assert any(d["name"] == "machine_exec" for d in defs)
+    assert any(d["name"] == "list_joined_channels" for d in defs)
     assert any(d["name"] == "create_machine" for d in defs)
     assert any(d["name"] == "machine_fork" for d in defs)
     assert any(d["name"] == "machine_snapshot" for d in defs)
     assert any(d["name"] == "machine_process_spawn" for d in defs)
     assert not any(d["name"] == "remote_machine_exec" for d in defs)
+    assert not any(d["name"] == "list_channel_members" for d in defs)
+    assert not any(d["name"] == "request_user_approval" for d in defs)
+    assert not any(d["name"] == "send_to_channel" for d in defs)
     assert not any(d["name"] == "update_channel_members" for d in defs)
 
     openai_tools = build_provider_tools(defs, "openai")
@@ -549,102 +561,27 @@ def test_tool_policy_resolution_and_provider_schemas() -> None:
 
 
 # ---------------------------------------------------------------------------
-# PostgreSQL Integration Tests (Channel Replay Projection & Two-Phase ToolEffect)
+# PostgreSQL Integration Tests (Thread Transcript Projection & ToolEffect)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_pg_two_phase_tool_effect_and_channel_replay_projection(
+async def test_pg_two_phase_tool_effect_and_thread_transcript_rebuild_survives_archive(
     pg_database: Database,
 ) -> None:
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_test")
-        ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
-        t_member = await repositories.create_thread(
+        ch_a = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
+        ch_b = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
+        t_main = await repositories.create_thread(
             session,
             resource_group_id=rg.resource_group_id,
-            channel_id=ch.channel_id,
-            channel_role="member",
+            channel_memberships=[
+                repositories.ChannelMembershipSpec(channel_id=ch_a.channel_id, role="member"),
+                repositories.ChannelMembershipSpec(channel_id=ch_b.channel_id, role="member"),
+            ],
         )
-        t_direct = await repositories.create_thread(
-            session,
-            resource_group_id=rg.resource_group_id,
-            channel_id=ch.channel_id,
-            channel_role="direct",
-        )
-        t_other = await repositories.create_thread(
-            session,
-            resource_group_id=rg.resource_group_id,
-            channel_id=ch.channel_id,
-            channel_role="direct",
-        )
-
-        # 1. Public channel chat (visible to member, NOT visible to direct).
-        await repositories.append_channel_message(
-            session,
-            channel_id=ch.channel_id,
-            message_kind="chat",
-            from_kind="external_actor",
-            from_id="user_1",
-            to_kind="channel",
-            to_id=ch.channel_id,
-            body_text="Broadcast to everyone in channel",
-        )
-        # 2. Direct message to t_direct (visible to t_direct, NOT visible to t_member/t_other).
-        await repositories.append_channel_message(
-            session,
-            channel_id=ch.channel_id,
-            message_kind="chat",
-            from_kind="external_actor",
-            from_id="user_1",
-            to_kind="thread",
-            to_id=t_direct.thread_id,
-            body_text="Secret direct note for t_direct",
-        )
-        # 3. t_direct's own self-reply (replayed as assistant role when takeover=False).
-        await repositories.append_channel_message(
-            session,
-            channel_id=ch.channel_id,
-            message_kind="chat",
-            from_kind="thread",
-            from_id=t_direct.thread_id,
-            to_kind="external_actor",
-            to_id="user_1",
-            body_text="Direct thread own reply",
-        )
-        # 4. Direct message to t_other (NOT visible to t_direct or t_member).
-        await repositories.append_channel_message(
-            session,
-            channel_id=ch.channel_id,
-            message_kind="chat",
-            from_kind="external_actor",
-            from_id="user_1",
-            to_kind="thread",
-            to_id=t_other.thread_id,
-            body_text="Private note for t_other",
-        )
-        # 5. Member thread's own reply + 6. action_card.
-        await repositories.append_channel_message(
-            session,
-            channel_id=ch.channel_id,
-            message_kind="chat",
-            from_kind="thread",
-            from_id=t_member.thread_id,
-            to_kind="channel",
-            to_id=ch.channel_id,
-            body_text="Member reply to channel",
-        )
-        await repositories.append_channel_message(
-            session,
-            channel_id=ch.channel_id,
-            message_kind="action_card",
-            from_kind="thread",
-            from_id=t_member.thread_id,
-            to_kind="channel",
-            to_id=ch.channel_id,
-            body_text="Approval needed for deploy",
-        )
-        t_member.has_pending_work = True
+        t_main.has_pending_work = True
         await session.commit()
 
     async with pg_database.session() as session:
@@ -654,9 +591,76 @@ async def test_pg_two_phase_tool_effect_and_channel_replay_projection(
         assert len(claimed) == 1
         token = claimed[0].fencing_token
 
+        # Record multi-channel transcript_input / transcript_output + observation events.
+        await repositories.append_thread_event(
+            session,
+            thread_id=t_main.thread_id,
+            expected_token=token,
+            event_type="transcript_input",
+            causation_message_id="msg_a1",
+            payload_json={
+                "channel_id": ch_a.channel_id,
+                "channel_message_id": "msg_a1",
+                "channel_seq": 1,
+                "from": {"kind": "user", "id": "alice", "display_name": "Alice"},
+                "origin": "user",
+                "mentions": [f"thread:{t_main.thread_id}"],
+                "text": "Investigate issue from channel A",
+                "attachments": [],
+            },
+        )
+        await repositories.append_thread_event(
+            session,
+            thread_id=t_main.thread_id,
+            expected_token=token,
+            event_type="tool_call",
+            payload_json={"tool_name": "machine_exec"},
+        )
+        await repositories.append_thread_event(
+            session,
+            thread_id=t_main.thread_id,
+            expected_token=token,
+            event_type="transcript_output",
+            causation_message_id="msg_a2",
+            payload_json={
+                "channel_id": ch_a.channel_id,
+                "channel_message_id": "msg_a2",
+                "channel_seq": 2,
+                "mentions": ["user:alice"],
+                "text": "Replied on channel A",
+                "attachments": [],
+            },
+        )
+        last_tx_ev = await repositories.append_thread_event(
+            session,
+            thread_id=t_main.thread_id,
+            expected_token=token,
+            event_type="transcript_input",
+            causation_message_id="msg_b1",
+            payload_json={
+                "channel_id": ch_b.channel_id,
+                "channel_message_id": "msg_b1",
+                "channel_seq": 1,
+                "from": {"kind": "external_actor", "id": "ci_bot", "display_name": None},
+                "origin": "notification",
+                "mentions": [],
+                "text": "Build green on channel B",
+                "attachments": [],
+            },
+        )
+
+        # Archive ch_a and leave ch_b BEFORE rebuilding: transcript remains 100% self-contained!
+        await repositories.archive_channel(session, ch_a.channel_id)
+        await repositories.remove_channel_member(
+            session,
+            channel_id=ch_b.channel_id,
+            actor_kind="thread",
+            actor_id=t_main.thread_id,
+        )
+
         eff_started = await record_tool_effect_started(
             session,
-            thread_id=t_member.thread_id,
+            thread_id=t_main.thread_id,
             expected_token=token,
             tool_call_id="tc_unfinished",
             tool_name="machine_exec",
@@ -666,7 +670,7 @@ async def test_pg_two_phase_tool_effect_and_channel_replay_projection(
 
         eff_finished = await record_tool_effect_started(
             session,
-            thread_id=t_member.thread_id,
+            thread_id=t_main.thread_id,
             expected_token=token,
             tool_call_id="tc_finished",
             tool_name="machine_read_file",
@@ -674,7 +678,7 @@ async def test_pg_two_phase_tool_effect_and_channel_replay_projection(
         )
         eff_finished = await record_tool_effect_finished(
             session,
-            thread_id=t_member.thread_id,
+            thread_id=t_main.thread_id,
             expected_token=token,
             tool_call_id="tc_finished",
             tool_name="machine_read_file",
@@ -683,86 +687,215 @@ async def test_pg_two_phase_tool_effect_and_channel_replay_projection(
         )
         assert eff_finished.status == "completed"
 
-        # Step 1-4 rebuild for t_member with takeover=True and max_verbatim_messages=1.
-        rebuild_member = await rebuild_context_from_channel(
+        # Step 1-4 rebuild with max_verbatim_messages=2 triggers Tier 2 summary over oldest entry.
+        rebuild_res = await rebuild_context_from_thread(
             session,
-            thread_id=t_member.thread_id,
+            thread_id=t_main.thread_id,
             expected_token=token,
             reason="checkpoint_corrupted",
-            takeover=True,
-            max_verbatim_messages=1,
+            max_verbatim_messages=2,
             provider_family="openai",
             config_hash="cfg_v1",
         )
         await session.commit()
 
-        assert rebuild_member.visible_message_count == 3
-        assert rebuild_member.last_seq == 6
-        assert rebuild_member.repaired_effect_ids == ("tc_unfinished",)
-        joined_member = json.dumps(rebuild_member.snapshot.messages)
-        assert "[system:compacted_summary]" in joined_member
-        assert "Approval needed for deploy" in joined_member
-        assert "Secret direct note for t_direct" not in joined_member
-        assert "Private note for t_other" not in joined_member
-        assert "[system:channel_catchup]" in joined_member
-        assert "tc_unfinished" in joined_member
+        assert rebuild_res.transcript_event_count == 3
+        assert rebuild_res.last_transcript_event_seq == last_tx_ev.seq
+        assert rebuild_res.repaired_effect_ids == ("tc_unfinished",)
+        joined = json.dumps(rebuild_res.snapshot.messages)
+        assert "[system:compacted_summary]" in joined
+        assert "Replied on channel A" in joined
+        assert "Build green on channel B" in joined
+        assert "[system:context_rebuilt]" in joined
+        assert "tc_unfinished" in joined
 
-        # Reload persisted PostgreSQL state to verify checkpoint, event, & thread watermark.
-        persisted_ckpt = await repositories.get_latest_checkpoint(session, t_member.thread_id)
+        # Reload persisted PostgreSQL state to verify checkpoint, event, & tool effects.
+        persisted_ckpt = await repositories.get_latest_checkpoint(session, t_main.thread_id)
         assert persisted_ckpt is not None
         assert persisted_ckpt.state == "complete"
         assert persisted_ckpt.config_hash == "cfg_v1"
-        assert persisted_ckpt.last_consumed_channel_seq == 6
+        assert persisted_ckpt.last_transcript_event_seq == last_tx_ev.seq
 
-        persisted_th = await repositories.get_thread(session, t_member.thread_id)
-        assert persisted_th is not None
-        assert persisted_th.last_consumed_channel_seq == 6
-
-        evs = await repositories.list_thread_events(session, t_member.thread_id, after_seq=0)
+        evs = await repositories.list_thread_events(session, t_main.thread_id, after_seq=0)
         assert any(
             e.event_type == "context_rebuilt"
             and e.payload_json.get("reason") == "checkpoint_corrupted"
+            and e.payload_json.get("last_transcript_event_seq") == last_tx_ev.seq
             for e in evs
         )
 
+        # Verify event_types filter uses ix_kaly_tev_thread_transcript_seq cleanly.
+        tx_only = await repositories.list_thread_events(
+            session,
+            t_main.thread_id,
+            event_types=("transcript_input", "transcript_output"),
+        )
+        assert len(tx_only) == 3
+
         remaining_started = await repositories.list_tool_effects(
-            session, t_member.thread_id, status="started"
+            session, t_main.thread_id, status="started"
         )
         assert remaining_started == []
 
-    # Verify direct visibility isolation and that takeover=False preserves own replies.
-    async with pg_database.session() as session:
-        td = await repositories.get_thread(session, t_direct.thread_id)
-        assert td is not None
-        td.has_pending_work = True
-        await session.commit()
 
+@pytest.mark.asyncio
+async def test_pg_ingest_inbox_deliveries_multi_channel_detached_skip_and_barrier(
+    pg_database: Database,
+) -> None:
+    """Verify multi-channel ingest isolation, detached skip, preview filter, and barrier dedup."""
     async with pg_database.session() as session:
-        claimed_d = await repositories.claim_pending_threads(
-            session, worker_id="wk_test_2", batch_size=1, lease_ttl_seconds=30
+        rg = await repositories.create_resource_group(session, namespace="ns_ingest_multi")
+        ch_woken = await repositories.create_channel(
+            session, resource_group_id=rg.resource_group_id
         )
-        assert len(claimed_d) == 1
-        token_d = claimed_d[0].fencing_token
-        rebuild_direct = await rebuild_context_from_channel(
+        ch_sibling = await repositories.create_channel(
+            session, resource_group_id=rg.resource_group_id
+        )
+        ch_detached = await repositories.create_channel(
+            session, resource_group_id=rg.resource_group_id
+        )
+        th = await repositories.create_thread(
             session,
-            thread_id=t_direct.thread_id,
-            expected_token=token_d,
-            reason="manual_rebuild",
-            takeover=False,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[
+                repositories.ChannelMembershipSpec(channel_id=ch_woken.channel_id, role="member"),
+                repositories.ChannelMembershipSpec(channel_id=ch_sibling.channel_id, role="member"),
+                repositories.ChannelMembershipSpec(
+                    channel_id=ch_detached.channel_id, role="member"
+                ),
+            ],
+        )
+
+        # Unwoken sibling channel has 2 unread messages (must NOT be ingested or advance cursor).
+        await repositories.append_channel_message(
+            session,
+            channel_id=ch_sibling.channel_id,
+            from_kind="user",
+            from_id="u_sib",
+            body_text="sibling unread 1",
+        )
+        await repositories.append_channel_message(
+            session,
+            channel_id=ch_sibling.channel_id,
+            from_kind="user",
+            from_id="u_sib",
+            body_text="sibling unread 2",
+        )
+
+        # Detached channel had a pending delivery before the thread left it.
+        m_det = await repositories.append_channel_message(
+            session,
+            channel_id=ch_detached.channel_id,
+            from_kind="user",
+            from_id="u_det",
+            body_text="stale detached message",
+        )
+        await repositories.enqueue_inbox_delivery(
+            session,
+            target_thread_id=th.thread_id,
+            channel_message_id=m_det.message.message_id,
+            when="now",
+        )
+        await repositories.remove_channel_member(
+            session,
+            channel_id=ch_detached.channel_id,
+            actor_kind="thread",
+            actor_id=th.thread_id,
+        )
+
+        # Woken channel: m1..m3 (multi-batch catch-up with batch_size=2), m4 (deferred when_idle
+        # setting min_pending_deferred_seq), m5 (unread after barrier), m6 (out-of-order now!).
+        woken_msgs = []
+        for idx in range(1, 7):
+            res = await repositories.append_channel_message(
+                session,
+                channel_id=ch_woken.channel_id,
+                from_kind="user",
+                from_id="u_1",
+                body_text=f"woken_msg_{idx}",
+            )
+            woken_msgs.append(res.message)
+        m1, m2, m3, m4, m5, m6 = woken_msgs
+
+        await repositories.enqueue_inbox_delivery(
+            session,
+            target_thread_id=th.thread_id,
+            channel_message_id=m4.message_id,
+            when="when_idle",
+        )
+        await repositories.enqueue_inbox_delivery(
+            session,
+            target_thread_id=th.thread_id,
+            channel_message_id=m6.message_id,
+            when="now",
         )
         await session.commit()
 
-        assert rebuild_direct.visible_message_count == 2
-        joined_direct = json.dumps(rebuild_direct.snapshot.messages)
-        assert "Secret direct note for t_direct" in joined_direct
-        assert "Direct thread own reply" in joined_direct
-        assert "Broadcast to everyone in channel" not in joined_direct
-        assert "Private note for t_other" not in joined_direct
-        # Own self-reply must be projected with role="assistant" when takeover=False.
-        assert any(
-            m.get("role") == "assistant"
-            and any(
-                "Direct thread own reply" in str(p.get("content") or "") for p in m.get("parts", [])
-            )
-            for m in rebuild_direct.snapshot.messages
+    async with pg_database.session() as session:
+        claimed = await repositories.claim_pending_threads(
+            session, worker_id="wk_ingest", batch_size=1, lease_ttl_seconds=30
         )
+        assert len(claimed) == 1
+        th_claimed = claimed[0]
+        token = th_claimed.fencing_token
+
+        # _resolve_preview_origin_channel_id filters detached ch_detached via ChannelMember JOIN.
+        preview = await list_pending_inbox_deliveries(session, th_claimed.thread_id)
+        preview_origin = await ThreadLoopRunner._resolve_preview_origin_channel_id(
+            session, th_claimed.thread_id, preview
+        )
+        assert preview_origin == ch_woken.channel_id
+
+        # Turn 1 ingest (batch_size=2): skips ch_detached, ignores ch_sibling, catches up m1..m3
+        # strictly below min_pending_deferred_seq (m4.seq), plus out-of-order now delivery m6!
+        res1 = await ingest_inbox_deliveries(
+            session,
+            thread=th_claimed,
+            expected_token=token,
+            turn_id="turn_ing_1",
+            mode="turn_start",
+            batch_size=2,
+        )
+        assert res1.touched_channel_ids == (ch_woken.channel_id,)
+        assert res1.causation_message_id == m6.message_id
+        assert res1.has_deferred_deliveries is True
+        assert [m.message_id for m in res1.ingested_messages] == [
+            m1.message_id,
+            m2.message_id,
+            m3.message_id,
+            m6.message_id,
+        ]
+
+        mem_woken_1 = await session.get(
+            ChannelMember, (ch_woken.channel_id, "thread", th_claimed.thread_id)
+        )
+        mem_sib_1 = await session.get(
+            ChannelMember, (ch_sibling.channel_id, "thread", th_claimed.thread_id)
+        )
+        assert mem_woken_1 is not None and mem_woken_1.last_consumed_seq == m3.seq
+        assert mem_sib_1 is not None and mem_sib_1.last_consumed_seq == 0
+
+        # Turn 2 ingest (batch_size=2): consumes deferred m4, catches up m5, deduplicates already
+        # consumed m6 (zero duplicate injection), and advances watermark to m6.seq!
+        res2 = await ingest_inbox_deliveries(
+            session,
+            thread=th_claimed,
+            expected_token=token,
+            turn_id="turn_ing_2",
+            mode="turn_start",
+            batch_size=2,
+        )
+        assert res2.touched_channel_ids == (ch_woken.channel_id,)
+        assert res2.causation_message_id == m5.message_id
+        assert res2.has_deferred_deliveries is False
+        assert [m.message_id for m in res2.ingested_messages] == [m4.message_id, m5.message_id]
+
+        mem_woken_2 = await session.get(
+            ChannelMember, (ch_woken.channel_id, "thread", th_claimed.thread_id)
+        )
+        mem_sib_2 = await session.get(
+            ChannelMember, (ch_sibling.channel_id, "thread", th_claimed.thread_id)
+        )
+        assert mem_woken_2 is not None and mem_woken_2.last_consumed_seq == m6.seq
+        assert mem_sib_2 is not None and mem_sib_2.last_consumed_seq == 0
+        await session.commit()

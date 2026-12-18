@@ -10,7 +10,7 @@ In Layer 1 (Foundation), central server-side Agents reuse the existing `AgentDif
 
 | Target File | Current Gap | Layer 2 Engineering Changes |
 | --- | --- | --- |
-| **`api/controllers/openapi/app_run.py`** (plus new v3 OpenAPI route module) | Only exposes `WORKFLOW` / `CHAT` / `AGENT_CHAT` / `ADVANCED_CHAT` / `COMPLETION`; `AppMode.AGENT` is missing | Expose canonical `AppMode.AGENT` and v3 OpenAPI endpoints for `Channel` / `Participant` / `Machine` / `Deliver` / `Cancel` / `PendingAction` / async `spawn_workflow` & `resume_workflow`, so external clients, `difyctl`, and cross-group multi-Agent calls share one strongly typed contract and RBAC guardrail |
+| **`api/controllers/openapi/app_run.py`** (plus new v3 OpenAPI route module) | Only exposes `WORKFLOW` / `CHAT` / `AGENT_CHAT` / `ADVANCED_CHAT` / `COMPLETION`; `AppMode.AGENT` is missing | Expose canonical `AppMode.AGENT` and v3 OpenAPI endpoints for `Channel` / `Participant` / `Machine` / `Deliver` / `Cancel` / async `spawn_workflow` & `resume_workflow`, so external clients, `difyctl`, and cross-group multi-Agent calls share one strongly typed contract and RBAC guardrail |
 | **Decorators on new v3 OpenAPI endpoints** | Calling an endpoint without a declared `PersonalAccessTokenPolicy` using a `dpat_` token immediately returns `403 personal_access_token_not_supported` | Explicitly declare `PersonalAccessTokenPolicy` and the least-privilege resource permissions on every new v3 `Agent` / `Channel` / `Participant` / `Machine` / async `Workflow` OpenAPI endpoint; never relax the default-deny policy |
 | **`api/models/personal_access_token.py`** (Alembic migration) | Line 41 `pat_resource_type` CHECK constraint only allows `('app', 'dataset', 'app_deployment')` | Agent-to-Agent calls authorized via an associated `app_id` can reuse `'app'`. To support fine-grained authorization for standalone Roster `Agent`s without a backing App, extend the `pat_resource_type` CHECK constraint via an Alembic migration to include `'agent'`, and update the PAT resource resolution and RBAC validation chain accordingly (adhering to `AgentBehindApp` rules) |
 
@@ -37,23 +37,23 @@ Layer 1 already replaced the existing Console workspace file panel seamlessly us
 
 Currently (across Layer 1 and initial Layer 2), all conversational products (Agent Chat / Chatflow / central Agent DM) strictly follow **`1 Conversation = 1 ResourceGroup`**, guaranteeing a crystal-clear rule: archiving or deleting a conversation synchronously reclaims its own billable `Machine`s as a single group.
 
-When the product later needs to offer a single caller (an EndUser or workspace Account) a **personal persistent cloud computer retained across multiple conversations** (such as a fixed personal dev environment or long-lived file workspace), no core Kaly runtime constraint needs to change. Instead, it reuses the **`0`-Channel `ResourceGroup` + explicit cross-group mount (`allow_cross_group_mount = true`)** mechanism already built natively into Kaly (see [kaly/concepts.md](../../kaly/concepts.md) §3 and [kaly/04-machine-and-stub.md](../../kaly/04-machine-and-stub.md) §3.2):
+When the product later needs to offer a single caller (an EndUser or workspace Account) a **personal persistent cloud computer retained across multiple conversations** (such as a fixed personal dev environment or long-lived file workspace), no core Kaly runtime constraint needs to change. Instead, it reuses the **`0`-Channel `ResourceGroup` + same-`namespace` M:N mounting** already built natively into Kaly (see [kaly/concepts.md](../../kaly/concepts.md) §3 and [kaly/04-machine-and-stub.md](../../kaly/04-machine-and-stub.md) §3.2):
 
 ```text
 [Long-Lived Personal ResourceGroup - mapped only on api/ side as owner_type = CALLER_SCOPE]
-  ResourceGroup (personal_rg) -- 0 Channels -- 1..N persistent Machines (allow_cross_group_mount = true)
+  ResourceGroup (personal_rg) -- 0 Channels -- 1..N persistent Machines
                                                         ^
                                                         | api/ verifies same CallerScope, then
-                                                        | mounts explicitly across groups (rw | ro)
+                                                        | mounts across groups within tenant namespace (rw | ro)
 [Standard Short-Lived Conversation Groups - 1 Conversation = 1 ResourceGroup stays pure]
-  ResourceGroup (conv_1) -- Channel 1 -- Thread 1 ------+  (deleting conv_1 only unmounts; never destroys personal_rg's persistent Machine)
-  ResourceGroup (conv_2) -- Channel 2 -- Thread 2 ------+  (can share or mount the same personal persistent Machine read-only)
+  ResourceGroup (conv_1) -- Channel 1 / Thread 1 -------+  (deleting conv_1 only unmounts; never destroys personal_rg's persistent Machine)
+  ResourceGroup (conv_2) -- Channel 2 / Thread 2 -------+  (can share or mount the same personal persistent Machine read-only)
 ```
 
 Key boundary invariants:
 1. **Unfragmented single-owner model**: `personal_rg` (`owner_type = CALLER_SCOPE`) remains the sole owner of the personal persistent `Machine`, and all usage and billing accrue exclusively to `personal_rg`;
 2. **100% deterministic reclamation**: Retiring a borrowing conversation (`conv_1` / `conv_2`) automatically unmounts the cross-group attachment and **never destroys** the personal persistent machine. Only when the user explicitly resets or deletes that long-lived personal environment (running `retire` / `tombstone` on `personal_rg`) is the persistent machine destroyed and all external mount edges force-cleared;
-3. **Zero `api/` domain guard leakage**: `dify-agent` remains completely unaware of `CallerScope` (enforcing only same-`tenant_id` + `allow_cross_group_mount = true` at the runtime layer); all checks determining whether a conversation belongs to the same `CallerScope` and is authorized to mount that machine remain 100% inside `api/`.
+3. **Zero `api/` domain guard leakage**: Kaly remains completely unaware of `CallerScope` (enforcing `namespace == tenant_id` as its sole isolation boundary); all checks determining whether a conversation belongs to the same `CallerScope` and is authorized to mount that machine remain 100% inside `api/`.
 
 ### 3.2 Orthogonal Boundary with the Future Unified `Agent` Memory System
 

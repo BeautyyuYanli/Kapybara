@@ -3,7 +3,7 @@
  *
  * Uses system sans-serif and monospace stacks exclusively (no external CDN
  * fonts, icons, or UI frameworks) with high-contrast semantic tokens tailored
- * to runtime primitives (ResourceGroup, Channel, Thread, PendingAction, Machine).
+ * to runtime primitives (ResourceGroup, Channel, Thread, Machine).
  */
 
 :root {
@@ -679,21 +679,6 @@ pre,
   gap: 6px;
 }
 
-.message-card.kind-system {
-  background: var(--bg-subtle);
-  border-style: dashed;
-}
-
-.message-card.kind-actor_signal {
-  background: #f5f3ff;
-  border-color: #c4b5fd;
-}
-
-.message-card.kind-action_card {
-  border-color: #f59e0b;
-  background: #fffbeb;
-}
-
 .message-card.kind-draft {
   border-color: #60a5fa;
   border-style: dashed;
@@ -722,26 +707,6 @@ pre,
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 13.5px;
-}
-
-/* Action Card */
-
-.action-card {
-  border: 1px solid #f59e0b;
-  background: #fffdf5;
-  border-radius: var(--radius-md);
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.action-card-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 /* Execution Steps */

@@ -7,9 +7,10 @@
  *   "+ New Channel" (`ChannelCreateModal`), and scoped Quick Message Search.
  * - Top strip: `ResourceGroupBar` + Channel metadata/dispatch policy/archive/Machines link.
  * - Center pane: Live multiplexed `WS /api/stream` subscription driving `MessageTimeline`
- *   plus Composer with `@<agent>` mention chips, target bus/thread selector, `when` timing
- *   (`now | after_turn | when_idle | interrupt`), input `withdraw`, running/streaming-turn
- *   `cancel` (`cooperative` / `force`), and "+ Add Agent Member" (`AddMemberModal`).
+ *   with `mentioned_actor` filtering, plus Composer with `@<agent>` mention chips, `when`
+ *   timing (`now | after_turn | when_idle | interrupt`), input `withdraw` tracked from
+ *   `woken_thread_ids`, running/streaming-turn `cancel` (`cooperative` / `force`), and
+ *   "+ Add Member" (`AddMemberModal`).
  * - Right drawer: Collapsible `ThreadInspector` kept fresh via debounced stream/delivery refreshes.
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
@@ -17,17 +18,16 @@ import { RouterLink, useRoute, useRouter } from "vue-router";
 import { authRevision } from "../api/auth";
 import { formatApiError, kapyApi } from "../api/http";
 import { kapyStream, type SubscriptionState } from "../api/stream";
-import {
-  MESSAGE_KINDS,
-  type AgentResponse,
-  type BookmarkResponse,
-  type Channel,
-  type DeliveryWhen,
-  type DispatchPolicy,
-  type MessageEnvelope,
-  type MessageKind,
-  type ResourceGroup,
-  type Thread,
+import type {
+  AgentResponse,
+  BlockedThreadRecord,
+  BookmarkResponse,
+  Channel,
+  DeliveryWhen,
+  DispatchPolicy,
+  MessageEnvelope,
+  ResourceGroup,
+  Thread,
 } from "../api/types";
 import AddMemberModal from "../components/AddMemberModal.vue";
 import ChannelCreateModal from "../components/ChannelCreateModal.vue";
@@ -66,9 +66,10 @@ const pageError = ref<string | null>(null);
 const editingBookmarkId = ref<string | null>(null);
 const editingBookmarkTitle = ref("");
 
-// Quick search state
+// Quick search & timeline mention filter state
 const searchQuery = ref("");
-const searchKinds = ref<MessageKind[]>(["chat", "action_card"]);
+const searchMentionedActor = ref("");
+const timelineMentionFilter = ref("");
 const searchResults = ref<MessageEnvelope[]>([]);
 const searching = ref(false);
 const searchError = ref<string | null>(null);
@@ -77,10 +78,10 @@ const searchPerformed = ref(false);
 // Composer state
 const composerText = ref("");
 const selectedMentions = ref<string[]>([]);
-const targetChoice = ref<string>("channel");
 const deliveryWhen = ref<DeliveryWhen>("now");
 const sending = ref(false);
 const composerError = ref<string | null>(null);
+const blockedThreadsNotice = ref<BlockedThreadRecord[]>([]);
 const recentInputByThread = reactive<Record<string, string>>({});
 const cancelling = ref(false);
 
@@ -152,17 +153,42 @@ const isReadOnly = computed(
     activeSubState.value?.error?.code === "retired",
 );
 
+const mentionableActors = computed<Array<{ value: string; label: string }>>(() => {
+  const seen = new Set<string>();
+  const options: Array<{ value: string; label: string }> = [
+    { value: "user:chat_user", label: "@chat_user (user:chat_user)" },
+  ];
+  seen.add("user:chat_user");
+
+  for (const member of activeChannel.value?.members ?? []) {
+    const canonical = `${member.actor_kind}:${member.actor_id}`;
+    if (seen.has(canonical)) {
+      continue;
+    }
+    seen.add(canonical);
+    const agentName =
+      member.actor_kind === "thread" ? agentNamesByThreadId.value[member.actor_id] : undefined;
+    options.push({
+      value: canonical,
+      label: agentName ? `@${agentName} (${canonical})` : `@${canonical}`,
+    });
+  }
+  return options;
+});
+
 const timelineMessages = computed<MessageEnvelope[]>(() => {
   const records = activeSubState.value?.records ?? [];
   return records.map((rec) => {
     const ev = rec.event as Partial<MessageEnvelope>;
+    const rawMentions = Array.isArray(ev.mentions)
+      ? ev.mentions.filter((m): m is string => typeof m === "string")
+      : [];
     return {
       message_id: ev.message_id ?? `seq_${rec.seq}`,
       seq: typeof ev.seq === "number" ? ev.seq : rec.seq,
       channel_id: ev.channel_id ?? activeChannelId.value ?? "",
-      message_kind: ev.message_kind ?? "chat",
-      from: ev.from ?? { kind: "system", id: "runtime" },
-      to: ev.to ?? { kind: "channel", id: activeChannelId.value ?? "" },
+      from: ev.from ?? { kind: "user", id: "unknown" },
+      mentions: rawMentions,
       origin: ev.origin ?? "user",
       causation_id: ev.causation_id ?? null,
       correlation_id: ev.correlation_id ?? null,
@@ -174,6 +200,14 @@ const timelineMessages = computed<MessageEnvelope[]>(() => {
           : { text: typeof ev.content === "string" ? ev.content : "" },
     };
   });
+});
+
+const visibleTimelineMessages = computed<MessageEnvelope[]>(() => {
+  const filter = timelineMentionFilter.value.trim();
+  if (!filter) {
+    return timelineMessages.value;
+  }
+  return timelineMessages.value.filter((msg) => msg.mentions.includes(filter));
 });
 
 /**
@@ -231,8 +265,9 @@ function resetChannelViewState(): void {
   mobileChannelActionsOpen.value = false;
   composerText.value = "";
   selectedMentions.value = [];
-  targetChoice.value = "channel";
+  timelineMentionFilter.value = "";
   composerError.value = null;
+  blockedThreadsNotice.value = [];
   pageError.value = null;
   clearRecentInputs();
 }
@@ -461,10 +496,10 @@ async function handleChannelCreated(channelId: string): Promise<void> {
   await router.push({ name: "channels", params: { channelId } });
 }
 
-async function handleMemberAdded(created: Thread): Promise<void> {
+async function handleMemberAdded(created?: Thread): Promise<void> {
   showAddMemberModal.value = false;
   await refreshThreadsOnly();
-  if (!activeThreads.value.some((t) => t.thread_id === created.thread_id)) {
+  if (created && !activeThreads.value.some((t) => t.thread_id === created.thread_id)) {
     activeThreads.value = [...activeThreads.value, created];
   }
 }
@@ -510,18 +545,6 @@ async function confirmArchiveChannel(): Promise<void> {
 // Quick Message Search
 // ---------------------------------------------------------------------------
 
-// Kaly `POST /v3/messages/search` requires a non-empty `message_kinds` filter
-// scope, so prevent unchecking the last remaining kind.
-function toggleSearchKind(kind: MessageKind): void {
-  if (searchKinds.value.includes(kind)) {
-    if (searchKinds.value.length > 1) {
-      searchKinds.value = searchKinds.value.filter((k) => k !== kind);
-    }
-  } else {
-    searchKinds.value = [...searchKinds.value, kind];
-  }
-}
-
 async function runMessageSearch(): Promise<void> {
   const q = searchQuery.value.trim();
   if (!q) {
@@ -549,13 +572,14 @@ async function runMessageSearch(): Promise<void> {
       return;
     }
 
+    const mentionedActor = searchMentionedActor.value.trim();
     searchResults.value = await kapyApi.searchMessages({
       query: q,
       ...(rgScope ? { resource_group_ids: rgScope } : {}),
       ...(channelScope && selectedRgFilter.value === "all"
         ? { channel_ids: channelScope }
         : {}),
-      message_kinds: [...searchKinds.value],
+      ...(mentionedActor ? { mentioned_actor: mentionedActor } : {}),
       limit: 20,
     });
   } catch (err) {
@@ -598,47 +622,28 @@ async function handleSendMessage(): Promise<void> {
 
   sending.value = true;
   composerError.value = null;
+  blockedThreadsNotice.value = [];
   const inputId = generateId("in");
   const idempotencyKey = generateId("idem");
 
-  const isDirectThread = targetChoice.value.startsWith("thread:");
-  const targetThreadId = isDirectThread ? targetChoice.value.slice("thread:".length) : null;
-
   try {
-    // Include `mentions` both at top level (for Channel Router `mention_only`
-    // dispatch) and inside `content.mentions` (for durable message metadata).
-    await kapyApi.deliverChannelMessage(activeChannelId.value, {
+    const response = await kapyApi.deliverChannelMessage(activeChannelId.value, {
       idempotency_key: idempotencyKey,
       input_id: inputId,
-      message_kind: "chat",
       from: { kind: "user", id: "chat_user", display_name: "chat_user" },
-      to: targetThreadId
-        ? { kind: "thread", id: targetThreadId }
-        : { kind: "channel", id: activeChannelId.value },
       origin: "user",
       when: deliveryWhen.value,
-      ...(selectedMentions.value.length > 0 ? { mentions: [...selectedMentions.value] } : {}),
-      content: {
-        text,
-        ...(selectedMentions.value.length > 0 ? { mentions: [...selectedMentions.value] } : {}),
-      },
+      ...(selectedMentions.value.length > 0
+        ? { mentions: selectedMentions.value.map((tid) => `thread:${tid}`) }
+        : {}),
+      content: { text },
     });
 
-    // Track last submitted input_id per likely target thread for quick Withdraw.
-    if (targetThreadId) {
-      recentInputByThread[targetThreadId] = inputId;
-    } else if (selectedMentions.value.length > 0) {
-      for (const tid of selectedMentions.value) {
-        recentInputByThread[tid] = inputId;
-      }
-    } else if (activeChannel.value?.dispatch_policy === "broadcast") {
-      for (const th of activeMemberThreads.value) {
-        recentInputByThread[th.thread_id] = inputId;
-      }
-    } else if (activeChannel.value?.default_responder) {
-      recentInputByThread[activeChannel.value.default_responder] = inputId;
-    } else if (activeMemberThreads.value.length === 1) {
-      recentInputByThread[activeMemberThreads.value[0].thread_id] = inputId;
+    for (const tid of response.woken_thread_ids ?? []) {
+      recentInputByThread[tid] = inputId;
+    }
+    if (response.blocked_threads && response.blocked_threads.length > 0) {
+      blockedThreadsNotice.value = response.blocked_threads;
     }
 
     composerText.value = "";
@@ -693,9 +698,6 @@ const cancellableThreadIds = computed(() => {
   }
   if (activeRunSet.size > 0) {
     return Array.from(activeRunSet);
-  }
-  if (targetChoice.value.startsWith("thread:")) {
-    return [targetChoice.value.slice("thread:".length)];
   }
   if (activeMemberThreads.value.length === 1) {
     return [activeMemberThreads.value[0].thread_id];
@@ -902,21 +904,26 @@ function handleReloadHistory(): void {
             Go
           </button>
         </form>
-        <div class="row-wrap" style="gap: 6px">
-          <label
-            v-for="kind in MESSAGE_KINDS"
-            :key="kind"
-            class="checkbox-row"
-            style="font-size: 11px"
-          >
-            <input
-              type="checkbox"
-              :checked="searchKinds.includes(kind)"
-              :data-testid="`search-kind-${kind}`"
-              @change="toggleSearchKind(kind)"
-            />
-            <span class="mono">{{ kind }}</span>
+        <div class="field">
+          <label for="search-mentioned-actor-select" style="font-size: 11px">
+            Mentioned actor filter
           </label>
+          <select
+            id="search-mentioned-actor-select"
+            v-model="searchMentionedActor"
+            class="select mono"
+            style="padding: 3px 6px; font-size: 12px"
+            data-testid="search-mentioned-actor-select"
+          >
+            <option value="">All messages</option>
+            <option
+              v-for="opt in mentionableActors"
+              :key="opt.value"
+              :value="opt.value"
+            >
+              {{ opt.label }}
+            </option>
+          </select>
         </div>
 
         <div v-if="searchError" class="error-text">{{ searchError }}</div>
@@ -937,7 +944,7 @@ function handleReloadHistory(): void {
             @click="selectChannelBookmark(res.channel_id)"
           >
             <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
-              <strong class="mono">#{{ res.seq }}</strong> {{ res.content?.text || res.message_kind }}
+              <strong class="mono">#{{ res.seq }}</strong> {{ res.content?.text || "(empty)" }}
             </span>
           </button>
         </div>
@@ -1027,6 +1034,26 @@ function handleReloadHistory(): void {
               </select>
             </label>
 
+            <label v-if="activeChannel" class="row" style="font-size: 12px">
+              <span class="muted">mentioned</span>
+              <select
+                v-model="timelineMentionFilter"
+                class="select mono"
+                style="width: auto; padding: 3px 6px"
+                aria-label="Filter timeline by mentioned actor"
+                data-testid="timeline-mentioned-actor-select"
+              >
+                <option value="">all</option>
+                <option
+                  v-for="opt in mentionableActors"
+                  :key="opt.value"
+                  :value="opt.value"
+                >
+                  {{ opt.label }}
+                </option>
+              </select>
+            </label>
+
             <button
               type="button"
               class="btn btn-sm"
@@ -1034,7 +1061,7 @@ function handleReloadHistory(): void {
               data-testid="add-member-btn"
               @click="showAddMemberModal = true"
             >
-              + Add Agent Member
+              + Add Member
             </button>
 
             <RouterLink
@@ -1069,7 +1096,7 @@ function handleReloadHistory(): void {
         <div v-if="showArchiveConfirm" class="banner banner-warn" style="margin: 8px 14px 0">
           <span>
             Archive channel <code class="mono">{{ activeChannelId }}</code>? Writes will be locked
-            and member Threads archived while history stays readable.
+            and Thread memberships detached while history stays readable (Threads remain active).
           </span>
           <div class="row">
             <button type="button" class="btn btn-sm" @click="showArchiveConfirm = false">
@@ -1089,16 +1116,14 @@ function handleReloadHistory(): void {
 
         <!-- Timeline -->
         <MessageTimeline
-          :messages="timelineMessages"
+          :messages="visibleTimelineMessages"
           :ephemeral-drafts="activeSubState?.ephemeralDrafts ?? []"
           :execution-steps="activeSubState?.executionSteps ?? []"
           :stream-error="activeSubState?.error ?? null"
           :synced="activeSubState?.synced ?? false"
           :channel-status="activeChannel?.status ?? 'active'"
-          :read-only="isReadOnly"
           :agent-names-by-thread-id="agentNamesByThreadId"
           @reload-history="handleReloadHistory"
-          @action-resolved="refreshThreadsOnly"
         />
 
         <!-- Composer & Multi-Agent Delivery Controls -->
@@ -1124,23 +1149,6 @@ function handleReloadHistory(): void {
             </div>
 
             <div class="row-wrap composer-selects">
-              <select
-                v-model="targetChoice"
-                class="select composer-select"
-                aria-label="Delivery target"
-                :disabled="isReadOnly"
-                data-testid="composer-target-select"
-              >
-                <option value="channel">to: channel:{{ activeChannelId }}</option>
-                <option
-                  v-for="th in activeMemberThreads"
-                  :key="th.thread_id"
-                  :value="`thread:${th.thread_id}`"
-                >
-                  to: thread:{{ th.thread_id }} ({{ agentNamesByThreadId[th.thread_id] || "agent" }})
-                </option>
-              </select>
-
               <select
                 v-model="deliveryWhen"
                 class="select composer-select"
@@ -1221,6 +1229,25 @@ function handleReloadHistory(): void {
                 Force Stop
               </button>
             </div>
+          </div>
+
+          <div
+            v-if="blockedThreadsNotice.length > 0"
+            class="banner banner-warn"
+            style="padding: 5px 8px; font-size: 12px"
+            data-testid="blocked-threads-banner"
+          >
+            <span>
+              <strong>Auto-wake blocked:</strong>
+              {{
+                blockedThreadsNotice
+                  .map(
+                    (b) =>
+                      `${agentNamesByThreadId[b.thread_id] || b.thread_id} (${b.reason}, credits=${b.remaining_credits ?? "unlimited"})`,
+                  )
+                  .join(", ")
+              }}
+            </span>
           </div>
 
           <div v-if="composerError" class="error-text" data-testid="composer-error">

@@ -244,68 +244,66 @@ export interface ResourceGroupRetireRequest {
 
 export type ChannelStatus = "active" | "archived";
 export type DispatchPolicy = "mention_only" | "moderator" | "broadcast";
-export type ChannelMemberRole =
-  | "member"
-  | "moderator"
-  | "direct"
-  | "chat_user"
-  | "observer"
-  | "external_sender";
+export type ChannelMemberRole = "member" | "moderator" | "observer";
 
 export interface ChannelMember {
+  channel_id?: string;
   actor_kind: string;
   actor_id: string;
   role: ChannelMemberRole;
-  display_name?: string;
+  auto_wake: boolean;
+  last_consumed_seq: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ChannelMemberInput {
+  actor_kind: string;
+  actor_id: string;
+  role?: ChannelMemberRole;
+  auto_wake?: boolean;
 }
 
 export interface Channel {
   channel_id: string;
   resource_group_id: string;
+  namespace?: string;
   status: ChannelStatus;
   dispatch_policy: DispatchPolicy;
   default_responder: string | null;
+  last_seq?: number;
   members?: ChannelMember[];
   created_at?: string;
   updated_at?: string;
+  archived_at?: string | null;
 }
 
 export interface ChannelCreateRequest {
   resource_group_id: string;
+  channel_id?: string;
   /** Kapy-only bookmark title stripped by `kapy-backend` before forwarding to Kaly. */
   title?: string;
   dispatch_policy?: DispatchPolicy;
-  default_responder?: string | null;
-  members?: ChannelMember[];
+  members?: ChannelMemberInput[];
 }
 
 export interface ChannelPatchRequest {
-  status?: ChannelStatus;
   dispatch_policy?: DispatchPolicy;
   default_responder?: string | null;
 }
 
-export interface ChannelMemberMutationRequest {
-  actor_kind?: string;
-  actor_id?: string;
-  member_id?: string;
-  role?: ChannelMemberRole;
+export interface ResourceGroupChannelsResponse {
+  resource_group_id: string;
+  channels: Channel[];
 }
 
-export interface ChannelArchiveRequest {
-  retire_exclusive_machines?: boolean;
+export interface ResourceGroupThreadsResponse {
+  resource_group_id: string;
+  threads: Thread[];
 }
 
-export type MessageKind = "chat" | "action_card" | "actor_signal" | "system";
 export type MessageOrigin = "user" | "notification" | "automation";
 export type DeliveryWhen = "now" | "after_turn" | "when_idle" | "interrupt";
-
-export const MESSAGE_KINDS: readonly MessageKind[] = [
-  "chat",
-  "action_card",
-  "actor_signal",
-  "system",
-] as const;
 
 export interface ActorRef {
   kind: string;
@@ -324,33 +322,9 @@ export interface MessageAttachment {
   [key: string]: unknown;
 }
 
-export type PendingActionStatus =
-  | "pending"
-  | "approved"
-  | "denied"
-  | "cancelled"
-  | "executed"
-  | "rejected_by_config_change";
-
-export interface PendingAction {
-  action_id: string;
-  thread_id: string;
-  tool_name: string;
-  args_hash?: string;
-  validated_args: Record<string, unknown>;
-  override_args?: Record<string, unknown> | null;
-  answered_by?: string | null;
-  status: PendingActionStatus;
-  reason?: string | null;
-  created_at?: string;
-  updated_at?: string;
-}
-
 export interface MessageContent {
   text?: string;
   attachments?: MessageAttachment[];
-  action?: PendingAction;
-  mentions?: string[];
   [key: string]: unknown;
 }
 
@@ -358,9 +332,8 @@ export interface MessageEnvelope {
   message_id: string;
   seq: number;
   channel_id: string;
-  message_kind: MessageKind;
   from: ActorRef;
-  to: ActorRef;
+  mentions: string[];
   origin: MessageOrigin;
   causation_id?: string | null;
   correlation_id?: string | null;
@@ -372,26 +345,33 @@ export interface MessageEnvelope {
 export interface ChannelDeliverRequest {
   idempotency_key: string;
   input_id: string;
-  message_kind: MessageKind;
   from: ActorRef;
-  to: ActorRef;
   origin: MessageOrigin;
   when: DeliveryWhen;
   causation_id?: string | null;
   correlation_id?: string | null;
-  /**
-   * Top-level targeted thread IDs for Channel Router `mention_only` dispatch;
-   * mirrored into `content.mentions` so persisted message content retains mention metadata.
-   */
+  /** Canonical `"kind:id"` strings (or bare thread IDs normalized by Kaly) persisted on the message. */
   mentions?: string[];
   content: MessageContent;
+  metadata?: Record<string, unknown>;
+}
+
+export interface BlockedThreadRecord {
+  thread_id: string;
+  reason: string;
+  remaining_credits: number | null;
 }
 
 export interface ChannelDeliverResponse {
+  message?: MessageEnvelope;
   message_id?: string;
+  channel_id?: string;
   seq?: number;
-  input_id?: string;
-  status?: string;
+  created?: boolean;
+  woken_thread_ids?: string[];
+  delivery_ids?: string[];
+  blocked_threads?: BlockedThreadRecord[];
+  budget_hints?: Record<string, unknown>;
   [key: string]: unknown;
 }
 
@@ -402,9 +382,22 @@ export interface ChannelMessagesResponse {
 }
 
 export type ThreadStatus = "idle" | "running" | "interrupted" | "archived";
-export type AddressingMode = "strict_addressed" | "implicit_default_recipient";
-export type ThreadChannelRole = "member" | "moderator" | "direct";
 export type MountPermissions = "rw" | "ro";
+
+export interface ThreadChannelMembership {
+  channel_id: string;
+  role: ChannelMemberRole;
+  auto_wake: boolean;
+  last_consumed_seq: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ThreadChannelMembershipInput {
+  channel_id: string;
+  role?: ChannelMemberRole;
+  auto_wake?: boolean;
+}
 
 /**
  * Thread <-> Machine M:N mount descriptor.
@@ -422,29 +415,27 @@ export interface ThreadMachineMount {
 
 export interface Thread {
   thread_id: string;
+  namespace?: string;
   resource_group_id: string;
-  channel_id: string;
   status: ThreadStatus;
   profile_id: string | null;
+  has_pending_work?: boolean;
   harness_config?: Record<string, unknown> | null;
-  harness?: AgentHarness | Record<string, unknown>;
   last_config_hash: string | null;
   last_seq: number;
-  last_consumed_channel_seq: number;
-  addressing_mode?: AddressingMode;
+  channel_memberships: ThreadChannelMembership[];
   machines: ThreadMachineMount[];
-  pending_actions: PendingAction[];
   created_at?: string;
   updated_at?: string;
+  archived_at?: string | null;
 }
 
 export interface ThreadCreateRequest {
-  resource_group_id?: string;
-  channel_id?: string;
-  channel_role: ThreadChannelRole;
+  resource_group_id: string;
+  thread_id?: string;
   profile_id?: string | null;
-  addressing_mode?: AddressingMode;
   harness_config?: Record<string, unknown> | null;
+  channel_memberships?: ThreadChannelMembershipInput[];
   machine_mounts?: ThreadMachineMount[];
 }
 
@@ -475,17 +466,7 @@ export interface ThreadWithdrawRequest {
 }
 
 export interface ThreadArchiveRequest {
-  archive_channel_if_last?: boolean;
-  cascade_channel?: boolean;
   retire_exclusive_machines?: boolean;
-}
-
-export type ActionDecision = "approve" | "deny" | "cancel";
-
-export interface ActionDecisionRequest {
-  override_args?: Record<string, unknown>;
-  answered_by?: string;
-  reason?: string;
 }
 
 export type MachineStatus = "active" | "retired" | "destroyed" | "detached";
@@ -557,7 +538,6 @@ export interface Machine {
   base_snapshot_id: string | null;
   status: MachineStatus;
   access_mode: MachineAccessMode;
-  allow_cross_group_mount: boolean;
   last_used_at: string | null;
   awake_until: string | null;
   mounted_thread_ids?: string[];
@@ -575,7 +555,6 @@ export interface MachineCreateRequest {
   ownership_mode?: OwnershipMode;
   source?: MachineSource | null;
   access_mode?: MachineAccessMode;
-  allow_cross_group_mount?: boolean;
   keep_awake_seconds?: number;
   machine_id?: string;
   options?: Record<string, unknown>;
@@ -584,7 +563,6 @@ export interface MachineCreateRequest {
 export interface MachineForkRequest {
   fidelity?: RequestedForkFidelity;
   target_resource_group_id?: string | null;
-  allow_cross_group_mount?: boolean;
   keep_awake_seconds?: number;
   machine_id?: string;
 }
@@ -699,15 +677,14 @@ export interface SnapshotResponse {
 }
 
 /**
- * Full-text message search payload.
- * `message_kinds` is mandatory and must be non-empty so restricted callers cannot
- * accidentally match internal `actor_signal` prompts.
+ * Full-text message search payload scoped by `resource_group_ids` / `channel_ids`
+ * with optional canonical `"kind:id"` `mentioned_actor` filtering.
  */
 export interface MessageSearchRequest {
   query: string;
   resource_group_ids?: string[];
   channel_ids?: string[];
-  message_kinds: MessageKind[];
+  mentioned_actor?: string;
   limit?: number;
 }
 
@@ -758,7 +735,6 @@ export interface StreamSubscribeFrame {
   after_seq: number;
   include_ephemeral?: boolean;
   include_execution_steps?: boolean;
-  message_kinds?: MessageKind[];
 }
 
 export interface StreamUnsubscribeFrame {

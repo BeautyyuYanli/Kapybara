@@ -29,7 +29,14 @@ from kaly.egress.router import serialize_channel_message
 from kaly.spi.plumbing import render_prometheus_metrics
 from kaly.spi.standalone import LocalFsArtifactStore
 from kaly.storage import repositories
-from kaly.storage.models import Channel, Machine, ResourceGroup, Thread, ThreadMachine
+from kaly.storage.models import (
+    Channel,
+    ChannelMember,
+    Machine,
+    ResourceGroup,
+    Thread,
+    ThreadMachine,
+)
 from kaly.storage.redis import thread_control_key
 
 from .auth import require_gateway_auth
@@ -76,9 +83,9 @@ async def search_messages(
     messages = await repositories.search_channel_messages(
         session,
         query=body.query,
-        message_kinds=body.message_kinds,  # type: ignore[arg-type]
         resource_group_ids=body.resource_group_ids,
         channel_ids=body.channel_ids,
+        mentioned_actor=body.mentioned_actor,
         limit=body.limit,
         offset=body.offset,
     )
@@ -127,15 +134,16 @@ async def create_revocations(
         ch_threads = (
             (
                 await session.execute(
-                    select(col(Thread.thread_id)).where(
-                        col(Thread.channel_id).in_(list(channel_ids))
+                    select(col(ChannelMember.thread_id)).where(
+                        col(ChannelMember.channel_id).in_(list(channel_ids)),
+                        col(ChannelMember.thread_id).is_not(None),
                     )
                 )
             )
             .scalars()
             .all()
         )
-        thread_ids.update(ch_threads)
+        thread_ids.update(tid for tid in ch_threads if tid is not None)
 
     # Insert durable revocation_check control signals for every existing affected Thread.
     existing_tids: list[str] = []

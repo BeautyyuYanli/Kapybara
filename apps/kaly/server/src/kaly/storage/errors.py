@@ -51,8 +51,9 @@ class NotFoundError(StorageError):
 class ForbiddenError(StorageError):
     """Raised when an operation violates isolation or permission invariants.
 
-    Examples: cross-group Machine mount without ``allow_cross_group_mount``,
-    cross-namespace mount/mirror, or missing/invalid FTS ``message_kinds`` scope.
+    Examples: ``cross_namespace_forbidden`` (cross-namespace Machine mount,
+    Channel membership, or derivation) and ``channel_write_forbidden``
+    (non-writable sender attempting to post to a Channel).
     """
 
     default_code: ClassVar[str] = "forbidden"

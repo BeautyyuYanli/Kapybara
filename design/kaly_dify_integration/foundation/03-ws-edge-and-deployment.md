@@ -19,7 +19,7 @@ Browser / External Client
     v
 api_websocket (Dify's existing standalone GeventWebSocketWorker pool)
     |  - Natively executes all 5 Dify auth schemes in-process and real-time RBAC on every subscribe (DIFY-SEC-01/03)
-    |  - Enforces role-based narrowing of message_kinds and include_execution_steps
+    |  - Enforces role-based narrowing of channel visibility and include_execution_steps
     |  - Zero browser ticket orchestration; dify-agent stays 100% internal-only with no cross-service Redis/DB coupling
     |  - Maintains only a few multiplexed internal WS connections per worker (Authorization: Bearer DIFY_AGENT_API_TOKEN)
     v
@@ -37,7 +37,7 @@ kaly-worker (pushes coalesced deltas and committed events via Redis Pub/Sub)
    - **Hard security rule (`DIFY-SEC-10`)**: Long-lived tokens must never be passed in URL query strings, preventing leakage into Nginx or gateway access logs.
 2. **Per-subscription real-time RBAC verification and tiered view narrowing**:
    - Whenever a client sends `{ "type": "subscribe", "sub_id": "...", "target": { "kind": "channel | thread", "id": "..." }, "after_seq": ... }`, `api_websocket` queries `agent_v3_sessions` locally in-process and runs real-time RBAC / membership / `CallerScope` checks (no decision caching, satisfying `DIFY-SEC-03`);
-   - If verification fails, it immediately returns `{ "type": "error", "sub_id": "...", "code": "forbidden" }`; if verification succeeds, it forcibly narrows the permitted `message_kinds` and `include_execution_steps` for that `sub_id` according to caller privileges (for example, Console/developers may subscribe to all `chat | action_card | actor_signal | system` kinds with `include_execution_steps = true` to receive execution steps from all `Participant`s and dynamic Subagents on the same stream, whereas external EndUsers are hard-locked to `include_execution_steps = false` and permitted only `chat | action_card`, hiding internal Subagent/workflow prompts and tool traces), assigns an internal mapped `upstream_sub_id`, forwards the subscription over the multiplexed internal connection to `kaly-gateway`, and fans upstream frames back out under the client's `sub_id`.
+   - If verification fails, it immediately returns `{ "type": "error", "sub_id": "...", "code": "forbidden" }`; if verification succeeds, it forcibly locks `include_execution_steps` and channel-level access for that `sub_id` according to caller privileges (for example, Console/developers may set `include_execution_steps = true` and inspect pairwise internal subagent channels/threads, whereas external EndUsers are hard-locked to `include_execution_steps = false` and permitted to subscribe only to their user-facing `Channel`, hiding internal subagent channels and tool traces), assigns an internal mapped `upstream_sub_id`, forwards the subscription over the multiplexed internal connection to `kaly-gateway`, and fans upstream frames back out under the client's `sub_id`.
 
 ### 1.3 Real-Time Revocation Disconnect and Backpressure Isolation
 

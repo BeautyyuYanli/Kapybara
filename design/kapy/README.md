@@ -15,7 +15,7 @@ Kapy（`apps/kapy/`）是一个**独立的前后端 Web 应用**（`FastAPI` 后
 
 | 维度 | Kapy 包含 | 明确排除（Non-Goals） |
 | --- | --- | --- |
-| **核心能力呈现** | 直接 1:1 呈现 Kaly 原语：`ResourceGroup`、`Channel`（1:1 & 多 Agent `@mention`）、`Thread`（`steer`/`cancel`/`withdraw`/`compact`/`rebuild-context`）、非阻塞 `PendingAction`、`Machine`（OpenSOL `managed`/`attached` 挂载/`exec`/`files`/`keep-awake`/`fork`/逻辑 `snapshot`）、`WS /v3/stream` | 不在 Kapy 中二次造一套复杂产品概念，不向 Kapy DB 双写聊天消息正文或执行事件 |
+| **核心能力呈现** | 直接 1:1 呈现 Kaly 原语：`ResourceGroup`、纯同构 `Channel`（1:1 & 多 Agent `@mention`、`kaly_channel_members` 角色 `member\|moderator\|observer` 与 `auto_wake`）、正交 M:N `Thread`（`steer`/`cancel`/`withdraw`/`compact`/`rebuild-context` 与二元 `allow\|deny` 工具策略）、`Machine`（OpenSOL `managed`/`attached` 挂载/`exec`/`files`/`keep-awake`/`fork`/逻辑 `snapshot`）、`WS /v3/stream` | 不在 Kapy 中二次造一套复杂产品概念，不向 Kapy DB 双写聊天消息正文或执行事件 |
 | **用户与鉴权** | 单命名空间（默认 `namespace = "default"`）+ 简单单口令/Token 鉴权（本机开发可无鉴权） | 多租户工作空间、复杂 RBAC、OAuth 账号中心、`CallerScope`、KMS 密钥托管 |
 | **生态扩展** | 仅保留 Kapy 自身前后端 | IM 连接器矩阵（Telegram / Slack / Lark）、`packages/mcp_gateway`（已延后，见 [../memos/mcp-gateway-persistent-sessions.md](../memos/mcp-gateway-persistent-sessions.md)）、Temporal、`shellctl` |
 

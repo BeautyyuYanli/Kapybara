@@ -22,13 +22,14 @@ _STRICT_ALLOWED_JSON_ROUTES: frozenset[tuple[str, str]] = frozenset(
     {
         ("POST", "/v3/resource-groups"),
         ("GET", "/v3/resource-groups/rg_1"),
+        ("GET", "/v3/resource-groups/rg_1/channels"),
+        ("GET", "/v3/resource-groups/rg_1/threads"),
         ("POST", "/v3/resource-groups/rg_1/credits"),
         ("POST", "/v3/resource-groups/rg_1/retire"),
         ("POST", "/v3/channels"),
         ("GET", "/v3/channels/ch_created_1"),
         ("PATCH", "/v3/channels/ch_created_1"),
         ("POST", "/v3/channels/ch_created_1/members"),
-        ("PATCH", "/v3/channels/ch_created_1/members"),
         ("DELETE", "/v3/channels/ch_created_1/members"),
         ("POST", "/v3/channels/ch_created_1/deliver"),
         ("GET", "/v3/channels/ch_created_1/messages"),
@@ -42,9 +43,6 @@ _STRICT_ALLOWED_JSON_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/v3/threads/th_1/withdraw"),
         ("POST", "/v3/threads/th_1/compact"),
         ("POST", "/v3/threads/th_1/rebuild-context"),
-        ("POST", "/v3/threads/th_1/actions/act_1/approve"),
-        ("POST", "/v3/threads/th_1/actions/act_1/deny"),
-        ("POST", "/v3/threads/th_1/actions/act_1/cancel"),
         ("POST", "/v3/threads/th_1/archive"),
         ("GET", "/v3/machine-backends"),
         ("POST", "/v3/resource-groups/rg_1/machines"),
@@ -110,11 +108,13 @@ def _make_strict_recorder() -> tuple[list[dict[str, Any]], Any]:
 
         if key == ("POST", "/v3/channels"):
             payload = json.loads(request.content or b"{}")
+            rg_id = payload.get("resource_group_id", "rg_1")
+            channel_id = "ch_created_1" if rg_id == "rg_1" else f"ch_{rg_id}"
             return httpx.Response(
                 201,
                 json={
-                    "channel_id": "ch_created_1",
-                    "resource_group_id": payload.get("resource_group_id", "rg_1"),
+                    "channel_id": channel_id,
+                    "resource_group_id": rg_id,
                     "status": "active",
                 },
             )
@@ -125,8 +125,8 @@ def _make_strict_recorder() -> tuple[list[dict[str, Any]], Any]:
                 201,
                 json={
                     "thread_id": "th_created_1",
-                    "channel_id": payload.get("channel_id", "ch_implicit_1"),
-                    "resource_group_id": payload.get("resource_group_id", "rg_implicit_1"),
+                    "resource_group_id": payload.get("resource_group_id", "rg_1"),
+                    "channel_memberships": payload.get("channel_memberships", []),
                     "status": "idle",
                 },
             )
@@ -217,6 +217,20 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
         _assert_proxied(
             client,
             calls,
+            method="GET",
+            api_path="/api/resource-groups/rg_1/channels",
+            expected_v3_path="/v3/resource-groups/rg_1/channels",
+        )
+        _assert_proxied(
+            client,
+            calls,
+            method="GET",
+            api_path="/api/resource-groups/rg_1/threads",
+            expected_v3_path="/v3/resource-groups/rg_1/threads",
+        )
+        _assert_proxied(
+            client,
+            calls,
             method="POST",
             api_path="/api/resource-groups/rg_1/credits",
             expected_v3_path="/v3/resource-groups/rg_1/credits",
@@ -257,7 +271,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
         assert bm.json()["title"] == "Design Room"
         assert bm.json()["resource_group_id"] == "rg_1"
 
-        # Channel CRUD, members (body & query-param DELETE), deliver, messages, archive
+        # Channel CRUD, members (upsert POST & query-param DELETE), deliver, messages, archive
         _assert_proxied(
             client,
             calls,
@@ -279,39 +293,42 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             method="POST",
             api_path="/api/channels/ch_created_1/members",
             expected_v3_path="/v3/channels/ch_created_1/members",
-            json_body={"member_id": "u_1", "role": "chat_user"},
+            json_body={"actor_kind": "user", "actor_id": "u_1", "role": "member"},
         )
-        _assert_proxied(
-            client,
-            calls,
-            method="PATCH",
-            api_path="/api/channels/ch_created_1/members",
-            expected_v3_path="/v3/channels/ch_created_1/members",
-            json_body={"member_id": "th_1", "role": "member"},
+        before_patch = len(calls)
+        assert (
+            client.patch(
+                "/api/channels/ch_created_1/members",
+                json={"actor_kind": "thread", "actor_id": "th_1", "role": "member"},
+            ).status_code
+            == 405
         )
-        _assert_proxied(
-            client,
-            calls,
-            method="DELETE",
-            api_path="/api/channels/ch_created_1/members",
-            expected_v3_path="/v3/channels/ch_created_1/members",
-            json_body={"member_id": "u_1"},
-        )
+        assert len(calls) == before_patch
+
         _assert_proxied(
             client,
             calls,
             method="DELETE",
             api_path="/api/channels/ch_created_1/members",
             expected_v3_path="/v3/channels/ch_created_1/members",
-            params=[("member_id", "u_2")],
+            params=[("actor_kind", "user"), ("actor_id", "u_1")],
         )
+        before_bad_del = len(calls)
+        assert client.delete("/api/channels/ch_created_1/members").status_code == 422
+        assert len(calls) == before_bad_del
+
         _assert_proxied(
             client,
             calls,
             method="POST",
             api_path="/api/channels/ch_created_1/deliver",
             expected_v3_path="/v3/channels/ch_created_1/deliver",
-            json_body={"idempotency_key": "k1", "content": "hi", "when": "now"},
+            json_body={
+                "idempotency_key": "k1",
+                "from": {"kind": "user", "id": "u_1"},
+                "content": "hi",
+                "when": "now",
+            },
         )
         _assert_proxied(
             client,
@@ -322,13 +339,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             params=[
                 ("after_seq", "10"),
                 ("limit", "50"),
-                ("message_kinds", "chat,action_card"),
-            ],
-            expected_params=[
-                ("after_seq", "10"),
-                ("limit", "50"),
-                ("message_kinds", "chat"),
-                ("message_kinds", "action_card"),
+                ("mentioned_actor", "thread:th_1"),
             ],
         )
         _assert_proxied(
@@ -341,22 +352,30 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
         # Archive is pure pass-through and does not delete local bookmark.
         assert client.get("/api/bookmarks/ch_created_1").status_code == 200
 
-        # Thread create on existing channel MUST NOT overwrite existing bookmark title.
-        th_existing = client.post(
-            "/api/threads",
-            json={"resource_group_id": "rg_1", "channel_id": "ch_created_1", "profile_id": "agt_1"},
+        # Second channel in rg_2 to verify scoped tombstone cleanup later.
+        ch_rg2 = client.post(
+            "/api/channels",
+            json={"resource_group_id": "rg_2", "title": "Other Room"},
         )
-        assert th_existing.status_code == 200
-        assert th_existing.json()["thread_id"] == "th_created_1"
+        assert ch_rg2.status_code == 200
+        assert client.get("/api/bookmarks/ch_rg_2").status_code == 200
+
+        # Thread create is pure pass-through: does not create or overwrite bookmarks.
+        th_resp = client.post(
+            "/api/threads",
+            json={
+                "resource_group_id": "rg_1",
+                "profile_id": "agt_1",
+                "channel_memberships": [
+                    {"channel_id": "ch_created_1", "role": "member", "auto_wake": True}
+                ],
+            },
+        )
+        assert th_resp.status_code == 200
+        assert th_resp.json()["thread_id"] == "th_created_1"
         assert calls[-1]["path"] == "/v3/threads"
         assert client.get("/api/bookmarks/ch_created_1").json()["title"] == "Design Room"
-
-        # Thread create with implicit channel ensures a new bookmark exists.
-        th_implicit = client.post("/api/threads", json={"profile_id": "agt_1"})
-        assert th_implicit.status_code == 200
-        implicit_bm = client.get("/api/bookmarks/ch_implicit_1")
-        assert implicit_bm.status_code == 200
-        assert implicit_bm.json()["resource_group_id"] == "rg_implicit_1"
+        assert len(client.get("/api/bookmarks").json()) == 2
 
         # Thread operations
         _assert_proxied(
@@ -372,7 +391,17 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             method="GET",
             api_path="/api/threads/th_1/events",
             expected_v3_path="/v3/threads/th_1/events",
-            params=[("after_seq", "3"), ("limit", "20")],
+            params=[
+                ("after_seq", "3"),
+                ("limit", "20"),
+                ("event_types", "transcript_input,transcript_output"),
+            ],
+            expected_params=[
+                ("after_seq", "3"),
+                ("limit", "20"),
+                ("event_types", "transcript_input"),
+                ("event_types", "transcript_output"),
+            ],
         )
         _assert_proxied(
             client,
@@ -419,18 +448,9 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             api_path="/api/threads/th_1/rebuild-context",
             expected_v3_path="/v3/threads/th_1/rebuild-context",
         )
-        for decision in ("approve", "deny", "cancel"):
-            _assert_proxied(
-                client,
-                calls,
-                method="POST",
-                api_path=f"/api/threads/th_1/actions/act_1/{decision}",
-                expected_v3_path=f"/v3/threads/th_1/actions/act_1/{decision}",
-                json_body={"reason": f"dec_{decision}"},
-            )
-        before_invalid = len(calls)
-        assert client.post("/api/threads/th_1/actions/act_1/invalid").status_code == 422
-        assert len(calls) == before_invalid
+        before_removed = len(calls)
+        assert client.post("/api/threads/th_1/actions/act_1/approve").status_code == 404
+        assert len(calls) == before_removed
 
         _assert_proxied(
             client,
@@ -438,7 +458,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             method="POST",
             api_path="/api/threads/th_1/archive",
             expected_v3_path="/v3/threads/th_1/archive",
-            json_body={"cascade_channel": False},
+            json_body={"retire_exclusive_machines": True},
         )
 
         # Machines, Backends & Snapshots
@@ -593,7 +613,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             method="POST",
             api_path="/api/messages/search",
             expected_v3_path="/v3/messages/search",
-            json_body={"query": "hello", "message_kinds": ["chat"]},
+            json_body={"query": "hello", "mentioned_actor": "thread:th_1"},
         )
         _assert_proxied(
             client,
@@ -614,7 +634,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             json_body={"scope_type": "namespace", "scope_id": "rg_1"},
         )
         assert client.get("/api/bookmarks/ch_created_1").status_code == 200
-        assert client.get("/api/bookmarks/ch_implicit_1").status_code == 200
+        assert client.get("/api/bookmarks/ch_rg_2").status_code == 200
 
         # Resource-group tombstone purges only matching local bookmarks.
         _assert_proxied(
@@ -626,7 +646,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             json_body={"scope_type": "resource_group", "scope_id": "rg_1"},
         )
         assert client.get("/api/bookmarks/ch_created_1").status_code == 404
-        assert client.get("/api/bookmarks/ch_implicit_1").status_code == 200
+        assert client.get("/api/bookmarks/ch_rg_2").status_code == 200
 
         # Every upstream request carried Authorization: Bearer <token>.
         assert all(call["auth"] == "Bearer va-bearer-token" for call in calls)
@@ -687,7 +707,9 @@ def test_kaly_upstream_error_and_transport_mapping(tmp_path: Path) -> None:
 
     def error_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v3/threads/th_403":
-            return httpx.Response(403, json={"code": "cross_group_denied", "detail": "Not allowed"})
+            return httpx.Response(
+                403, json={"code": "cross_namespace_forbidden", "detail": "Not allowed"}
+            )
         if request.url.path == "/v3/threads/th_text_502":
             return httpx.Response(502, text="Upstream proxy text error")
         if request.url.path == "/v3/threads/th_non_json":
@@ -702,7 +724,7 @@ def test_kaly_upstream_error_and_transport_mapping(tmp_path: Path) -> None:
     with TestClient(app) as client:
         r403 = client.get("/api/threads/th_403")
         assert r403.status_code == 403
-        assert r403.json() == {"code": "cross_group_denied", "detail": "Not allowed"}
+        assert r403.json() == {"code": "cross_namespace_forbidden", "detail": "Not allowed"}
 
         r_text = client.get("/api/threads/th_text_502")
         assert r_text.status_code == 502

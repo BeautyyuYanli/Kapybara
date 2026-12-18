@@ -134,13 +134,10 @@ export function normalizeHarness(harness: string | undefined): AgentHarness {
   return harness === "oar" ? "oar" : "pydantic_ai";
 }
 
-/** Format a Thread's `harness` (string or structured harness object) for UI display. */
-export function formatHarnessLabel(harness: Thread["harness"]): string {
+/** Format a Thread's `harness_config` object for UI display. */
+export function formatHarnessLabel(harness: Thread["harness_config"]): string {
   if (!harness) {
     return "pydantic_ai";
-  }
-  if (typeof harness === "string") {
-    return harness;
   }
   if (typeof harness.type === "string") {
     return harness.type;
@@ -152,12 +149,11 @@ export function formatHarnessLabel(harness: Thread["harness"]): string {
 }
 
 /**
- * Resolve all Kaly `Thread` objects belonging to a `Channel`.
+ * Resolve all Kaly `Thread` objects currently attached to a `Channel`.
  *
- * Kaly returns channel membership edges (`channel.members`) and
- * `default_responder` as IDs rather than embedding full `Thread` records, so we
- * collect unique thread IDs and hydrate them via `Promise.allSettled` so a single
- * missing/archived thread lookup does not blank the rest of the channel.
+ * Filters `channel.members` strictly by `member.actor_kind === "thread"` and
+ * hydrates each unique thread via `Promise.allSettled` so a single missing or
+ * archived thread lookup does not blank the rest of the channel.
  */
 export async function hydrateChannelThreads(
   channel: Channel,
@@ -165,19 +161,9 @@ export async function hydrateChannelThreads(
 ): Promise<Thread[]> {
   const threadIds = new Set<string>();
   for (const member of channel.members ?? []) {
-    if (
-      member.actor_kind === "thread" ||
-      member.role === "member" ||
-      member.role === "moderator" ||
-      member.role === "direct"
-    ) {
-      if (member.actor_id) {
-        threadIds.add(member.actor_id);
-      }
+    if (member.actor_kind === "thread" && member.actor_id) {
+      threadIds.add(member.actor_id);
     }
-  }
-  if (channel.default_responder) {
-    threadIds.add(channel.default_responder);
   }
 
   if (threadIds.size === 0) {

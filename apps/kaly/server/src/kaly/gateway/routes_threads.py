@@ -1,4 +1,4 @@
-"""HTTP API v3 routes for ``Thread`` identity, mounts, controls, and ``PendingAction`` resolution.
+"""HTTP API v3 routes for standalone ``Thread`` identity, mounts, controls, and archive.
 
 Endpoints (Design 05 §1.3):
 - ``POST /v3/threads``
@@ -11,15 +11,15 @@ Endpoints (Design 05 §1.3):
 - ``POST /v3/threads/{thread_id}/compact``
 - ``POST /v3/threads/{thread_id}/rebuild-context``
 - ``POST /v3/threads/{thread_id}/archive``
-- ``POST /v3/threads/{thread_id}/actions/{action_id}/{approve,deny,cancel}``
 
-Pre-lock validation on control/archive routes uses scalar column selects rather
-than loading unlocked ``Thread`` / ``Channel`` ORM objects so ``FOR UPDATE``
-calls in ``kaly.storage.repositories`` never read stale identity-map state.
+Pre-lock validation on control routes uses scalar column selects rather than
+loading unlocked ``Thread`` ORM objects so ``FOR UPDATE`` calls in
+``kaly.storage.repositories`` never read stale identity-map state.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, Depends, Query
@@ -30,14 +30,7 @@ from kaly.egress.router import serialize_thread_event
 from kaly.machine.registry import extract_static_machine_capabilities
 from kaly.storage import repositories
 from kaly.storage.errors import ConflictError, NotFoundError
-from kaly.storage.models import (
-    Channel,
-    DeliveryKind,
-    Machine,
-    PendingAction,
-    Thread,
-    ThreadMachine,
-)
+from kaly.storage.models import ChannelMember, Machine, Thread, ThreadMachine
 from kaly.storage.redis import WAKE_CHANNEL, thread_control_key
 
 from .auth import require_gateway_auth
@@ -50,13 +43,11 @@ from .deps import (
     publish_subscription_control,
     safe_publish_json,
 )
-from .routes_channels import retire_exclusive_machines_for_threads
 from .schemas import (
     ArchiveThreadRequest,
     CancelThreadRequest,
     CreateThreadRequest,
     MountMachineRequest,
-    ResolvePendingActionRequest,
     ThreadSignalRequest,
     WithdrawInputRequest,
 )
@@ -66,34 +57,6 @@ router = APIRouter(
     tags=["threads"],
     dependencies=[Depends(require_gateway_auth)],
 )
-
-_ACTION_DELIVERY_MAP: dict[
-    Literal["approve", "deny"],
-    tuple[Literal["approved", "denied"], DeliveryKind],
-] = {
-    "approve": ("approved", "execute_approved_action"),
-    "deny": ("denied", "action_denied"),
-}
-
-
-def serialize_pending_action(action: PendingAction) -> dict[str, Any]:
-    """Serialize a ``PendingAction`` ORM row."""
-    return {
-        "action_id": action.action_id,
-        "thread_id": action.thread_id,
-        "turn_id": action.turn_id,
-        "tool_call_id": action.tool_call_id,
-        "tool_name": action.tool_name,
-        "args_hash": action.args_hash,
-        "validated_args": dict(action.validated_args),
-        "override_args": dict(action.override_args) if action.override_args is not None else None,
-        "answered_by": action.answered_by,
-        "status": action.status,
-        "channel_message_id": action.channel_message_id,
-        "created_at": action.created_at.isoformat(),
-        "updated_at": action.updated_at.isoformat(),
-        "resolved_at": action.resolved_at.isoformat() if action.resolved_at is not None else None,
-    }
 
 
 def serialize_thread_mount(mount: ThreadMachine, machine: Machine | None) -> dict[str, Any]:
@@ -114,13 +77,54 @@ def serialize_thread_mount(mount: ThreadMachine, machine: Machine | None) -> dic
         data["base_snapshot_id"] = machine.base_snapshot_id
         data["status"] = machine.status
         data["access_mode"] = machine.access_mode
-        data["allow_cross_group_mount"] = machine.allow_cross_group_mount
         data["last_used_at"] = machine.last_used_at.isoformat()
         data["awake_until"] = (
             machine.awake_until.isoformat() if machine.awake_until is not None else None
         )
         data["capabilities"] = extract_static_machine_capabilities(machine)
     return data
+
+
+def serialize_thread_channel_membership(member: ChannelMember) -> dict[str, Any]:
+    """Serialize one Channel membership entry inside ``GET /v3/threads/{id}``."""
+    return {
+        "channel_id": member.channel_id,
+        "role": member.role,
+        "auto_wake": member.auto_wake,
+        "last_consumed_seq": member.last_consumed_seq,
+        "created_at": member.created_at.isoformat(),
+        "updated_at": member.updated_at.isoformat(),
+    }
+
+
+def serialize_thread_detail(
+    thread: Thread,
+    *,
+    mounts: Sequence[ThreadMachine] = (),
+    machines_by_id: Mapping[str, Machine] = {},
+    memberships: Sequence[ChannelMember] = (),
+) -> dict[str, Any]:
+    """Serialize a standalone ``Thread`` together with its Channel memberships and mounts."""
+    return {
+        "thread_id": thread.thread_id,
+        "namespace": thread.namespace,
+        "resource_group_id": thread.resource_group_id,
+        "profile_id": thread.profile_id,
+        "status": thread.status,
+        "has_pending_work": thread.has_pending_work,
+        "last_seq": thread.last_seq,
+        "last_config_hash": thread.last_config_hash,
+        "harness_config": (
+            dict(thread.harness_config) if thread.harness_config is not None else None
+        ),
+        "channel_memberships": [
+            serialize_thread_channel_membership(m) for m in memberships
+        ],
+        "machines": [serialize_thread_mount(m, machines_by_id.get(m.machine_id)) for m in mounts],
+        "created_at": thread.created_at.isoformat(),
+        "updated_at": thread.updated_at.isoformat(),
+        "archived_at": thread.archived_at.isoformat() if thread.archived_at is not None else None,
+    }
 
 
 async def _require_thread_guard(
@@ -163,30 +167,25 @@ async def _load_thread_detail(session: AsyncSession, thread: Thread) -> dict[str
             .all()
         )
         machines_by_id = {m.machine_id: m for m in rows}
-    pending_actions = await repositories.list_pending_actions(
-        session, thread.thread_id, status="pending"
+    memberships = await repositories.list_thread_channels(session, thread.thread_id)
+    return serialize_thread_detail(
+        thread,
+        mounts=mounts,
+        machines_by_id=machines_by_id,
+        memberships=memberships,
     )
-    return {
-        "thread_id": thread.thread_id,
-        "namespace": thread.namespace,
-        "resource_group_id": thread.resource_group_id,
-        "channel_id": thread.channel_id,
-        "profile_id": thread.profile_id,
-        "status": thread.status,
-        "addressing_mode": thread.addressing_mode,
-        "has_pending_work": thread.has_pending_work,
-        "last_seq": thread.last_seq,
-        "last_consumed_channel_seq": thread.last_consumed_channel_seq,
-        "last_config_hash": thread.last_config_hash,
-        "harness_config": (
-            dict(thread.harness_config) if thread.harness_config is not None else None
-        ),
-        "machines": [serialize_thread_mount(m, machines_by_id.get(m.machine_id)) for m in mounts],
-        "pending_actions": [serialize_pending_action(a) for a in pending_actions],
-        "created_at": thread.created_at.isoformat(),
-        "updated_at": thread.updated_at.isoformat(),
-        "archived_at": thread.archived_at.isoformat() if thread.archived_at is not None else None,
-    }
+
+
+def _parse_event_types_query(raw_types: list[str] | None) -> list[str] | None:
+    if not raw_types:
+        return None
+    parsed: list[str] = []
+    for item in raw_types:
+        for part in item.split(","):
+            token = part.strip()
+            if token and token not in parsed:
+                parsed.append(token)
+    return parsed or None
 
 
 @router.post("/threads", status_code=201)
@@ -194,38 +193,35 @@ async def create_thread(
     body: CreateThreadRequest,
     session: DbSessionDep,
 ) -> dict[str, Any]:
-    """Create a ``Thread``, auto-creating RG/Channel when omitted and mounting Machines."""
-    auto_created_channel = body.channel_id is None
+    """Create a standalone ``Thread`` and atomically apply initial memberships and mounts."""
+    membership_specs = [
+        repositories.ChannelMembershipSpec(
+            channel_id=m.channel_id,
+            role=m.role,
+            auto_wake=m.auto_wake,
+        )
+        for m in body.channel_memberships
+    ]
+    mount_specs = [
+        repositories.MachineMountSpec(
+            machine_id=m.machine_id,
+            alias=m.alias,
+            is_default=m.is_default,
+            is_execution_host=m.is_execution_host,
+            permissions=m.permissions,
+        )
+        for m in body.machine_mounts
+    ]
     thread = await repositories.create_thread(
         session,
         resource_group_id=body.resource_group_id,
-        channel_id=body.channel_id,
-        channel_role=body.channel_role,
         thread_id=body.thread_id,
-        namespace=body.namespace,
         profile_id=body.profile_id,
-        addressing_mode=body.addressing_mode,
         harness_config=body.harness_config,
         inline_runtime_config=body.inline_runtime_config,
-        auto_wake_credit_limit=body.auto_wake_credit_limit,
-        credit_pool_group_id=body.credit_pool_group_id,
+        channel_memberships=membership_specs,
+        machine_mounts=mount_specs,
     )
-    if auto_created_channel and body.channel_role == "member":
-        await repositories.update_channel(
-            session,
-            thread.channel_id,
-            default_responder=thread.thread_id,
-        )
-    for mount in body.machine_mounts:
-        await repositories.mount_machine(
-            session,
-            thread_id=thread.thread_id,
-            machine_id=mount.machine_id,
-            alias=mount.alias,
-            is_default=mount.is_default,
-            is_execution_host=mount.is_execution_host,
-            permissions=mount.permissions,
-        )
     detail = await _load_thread_detail(session, thread)
     await session.commit()
     return detail
@@ -236,7 +232,7 @@ async def get_thread(
     thread_id: str,
     session: DbSessionDep,
 ) -> dict[str, Any]:
-    """Read logical ``Thread`` status, watermarks, mounted Machines, and pending actions."""
+    """Read logical ``Thread`` status, ``channel_memberships``, and mounted ``machines``."""
     thread = await repositories.get_thread(session, thread_id)
     if thread is None:
         raise NotFoundError(f"Thread '{thread_id}' not found", details={"thread_id": thread_id})
@@ -249,8 +245,9 @@ async def list_thread_events(
     session: DbSessionDep,
     after_seq: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    event_types: Annotated[list[str] | None, Query()] = None,
 ) -> dict[str, Any]:
-    """Paginate durable execution observation events for ``thread_id`` by monotonic ``seq``."""
+    """Paginate durable ``ThreadEvent`` rows for ``thread_id`` with optional ``event_types``."""
     exists = (
         await session.execute(
             select(col(Thread.thread_id)).where(col(Thread.thread_id) == thread_id)
@@ -258,8 +255,13 @@ async def list_thread_events(
     ).scalar_one_or_none()
     if exists is None:
         raise NotFoundError(f"Thread '{thread_id}' not found", details={"thread_id": thread_id})
+    parsed_types = _parse_event_types_query(event_types)
     events = await repositories.list_thread_events(
-        session, thread_id, after_seq=after_seq, limit=limit
+        session,
+        thread_id,
+        after_seq=after_seq,
+        limit=limit,
+        event_types=parsed_types,
     )
     return {
         "thread_id": thread_id,
@@ -274,7 +276,7 @@ async def mount_thread_machine(
     body: MountMachineRequest,
     session: DbSessionDep,
 ) -> dict[str, Any]:
-    """Mount a logical ``Machine`` onto a ``Thread`` enforcing group/namespace isolation."""
+    """Mount a same-namespace logical ``Machine`` onto a ``Thread``."""
     mount = await repositories.mount_machine(
         session,
         thread_id=thread_id,
@@ -443,51 +445,51 @@ async def archive_thread(
     deps: GatewayDepsDep,
     body: Annotated[ArchiveThreadRequest | None, Body()] = None,
 ) -> dict[str, Any]:
-    """Idempotently archive a ``Thread`` with optional channel cascade and Machine retirement."""
-    # Use scalar selects before repositories.archive_thread acquires FOR UPDATE locks.
-    pre_row = (
-        await session.execute(
-            select(col(Thread.status), col(Thread.channel_id)).where(
-                col(Thread.thread_id) == thread_id
-            )
-        )
-    ).one_or_none()
-    if pre_row is None:
-        raise NotFoundError(f"Thread '{thread_id}' not found", details={"thread_id": thread_id})
-    status_before, channel_id_before = pre_row
-    was_running = status_before == "running"
-    ch_status_before = (
-        await session.execute(
-            select(col(Channel.status)).where(col(Channel.channel_id) == channel_id_before)
-        )
-    ).scalar_one_or_none()
-    ch_was_active = ch_status_before == "active"
-
-    archive_channel_if_last = body.should_archive_channel_if_last() if body is not None else False
-    thread = await repositories.archive_thread(
-        session,
-        thread_id,
-        archive_channel_if_last=archive_channel_if_last,
-    )
-
-    ch_status_after = (
-        await session.execute(
-            select(col(Channel.status)).where(col(Channel.channel_id) == thread.channel_id)
-        )
-    ).scalar_one_or_none()
-    channel_archived = ch_was_active and ch_status_after == "archived"
+    """Idempotently archive only this ``Thread`` and optionally retire exclusive owned Machines."""
+    res = await repositories.archive_thread(session, thread_id)
+    thread = res.thread
 
     retired_machines: list[Machine] = []
-    if body is not None and body.retire_exclusive_machines:
-        retired_machines = await retire_exclusive_machines_for_threads(
-            session,
-            owner_rg_id=thread.resource_group_id,
-            archived_thread_ids=[thread.thread_id],
+    if body is not None and body.retire_exclusive_machines and res.detached_machine_ids:
+        detached_ids = list(res.detached_machine_ids)
+        still_mounted = set(
+            (
+                await session.execute(
+                    select(col(ThreadMachine.machine_id))
+                    .join(Thread, col(Thread.thread_id) == col(ThreadMachine.thread_id))
+                    .where(
+                        col(ThreadMachine.machine_id).in_(detached_ids),
+                        col(Thread.status) != "archived",
+                    )
+                    .distinct()
+                )
+            )
+            .scalars()
+            .all()
         )
+        exclusive_ids = sorted(mid for mid in detached_ids if mid not in still_mounted)
+        if exclusive_ids:
+            # Select scalar IDs so Machine ORM rows are not cached before FOR UPDATE locks.
+            candidate_ids = sorted(
+                (
+                    await session.execute(
+                        select(col(Machine.machine_id)).where(
+                            col(Machine.machine_id).in_(exclusive_ids),
+                            col(Machine.resource_group_id) == thread.resource_group_id,
+                            col(Machine.status) == "active",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for machine_id in candidate_ids:
+                retire_res = await repositories.retire_machine(session, machine_id)
+                retired_machines.append(retire_res.machine)
 
     await session.commit()
 
-    if was_running:
+    if res.cancelled:
         await publish_cancel_nudges(deps.redis, (thread_id,), mode="force", reason="archived")
     await publish_subscription_control(
         deps.redis,
@@ -495,13 +497,6 @@ async def archive_thread(
         reason="thread_archived",
         thread_ids=(thread_id,),
     )
-    if channel_archived:
-        await publish_subscription_control(
-            deps.redis,
-            action="retired",
-            reason="channel_archived",
-            channel_ids=(thread.channel_id,),
-        )
     await best_effort_retire_machines(deps.machine_dispatcher, retired_machines)
     if retired_machines:
         await publish_keep_awake_cancel(
@@ -510,176 +505,17 @@ async def archive_thread(
 
     return {
         "thread_id": thread.thread_id,
-        "channel_id": thread.channel_id,
+        "resource_group_id": thread.resource_group_id,
         "status": thread.status,
         "archived_at": thread.archived_at.isoformat() if thread.archived_at is not None else None,
-        "channel_archived": channel_archived,
+        "detached_machine_ids": list(res.detached_machine_ids),
         "retired_machine_ids": [m.machine_id for m in retired_machines],
     }
 
 
-async def _resolve_thread_action(
-    *,
-    thread_id: str,
-    action_id: str,
-    decision: Literal["approve", "deny", "cancel"],
-    body: ResolvePendingActionRequest | None,
-    session: AsyncSession,
-    deps: GatewayDepsDep,
-) -> dict[str, Any]:
-    await _require_thread_guard(session, thread_id, reject_archived=True)
-
-    action = await session.get(PendingAction, action_id, with_for_update=True)
-    if action is None or action.thread_id != thread_id:
-        raise NotFoundError(
-            f"PendingAction '{action_id}' not found on Thread '{thread_id}'",
-            details={"thread_id": thread_id, "action_id": action_id},
-        )
-    if action.status != "pending":
-        raise ConflictError(
-            f"PendingAction '{action_id}' is already '{action.status}'",
-            code="invalid_state",
-            details={"action_id": action_id, "status": action.status},
-        )
-
-    answered_by = body.answered_by if body is not None else None
-    override_args = body.override_args if body is not None else None
-    reason = body.reason if body is not None else None
-
-    if decision != "cancel":
-        target_status, delivery_kind = _ACTION_DELIVERY_MAP[decision]
-        resolved = await repositories.resolve_pending_action(
-            session,
-            action_id=action_id,
-            status=target_status,
-            override_args=override_args if decision == "approve" else None,
-            answered_by=answered_by,
-        )
-        delivery = await repositories.enqueue_inbox_delivery(
-            session,
-            target_thread_id=thread_id,
-            action_id=action_id,
-            delivery_kind=delivery_kind,
-            when="now",
-            priority=100,
-        )
-        await session.commit()
-        await safe_publish_json(
-            deps.redis,
-            WAKE_CHANNEL,
-            {
-                "type": "wake",
-                "thread_id": thread_id,
-                "action_id": action_id,
-                "delivery_id": delivery.delivery_id,
-            },
-        )
-        await safe_publish_json(
-            deps.redis,
-            thread_control_key(thread_id),
-            {
-                "type": "action_resolved",
-                "decision": target_status,
-                "thread_id": thread_id,
-                "action_id": action_id,
-                "delivery_id": delivery.delivery_id,
-            },
-        )
-        out = serialize_pending_action(resolved)
-        out["delivery_id"] = delivery.delivery_id
-        return out
-
-    # decision == "cancel"
-    resolved = await repositories.resolve_pending_action(
-        session,
-        action_id=action_id,
-        status="cancelled",
-        answered_by=answered_by,
-    )
-    cancel_reason = reason or "action_cancelled"
-    signal = await repositories.create_control_signal(
-        session,
-        thread_id=thread_id,
-        kind="cancel",
-        payload_json={
-            "mode": "cooperative",
-            "reason": cancel_reason,
-            "action_id": action_id,
-        },
-    )
-    await session.commit()
-    await safe_publish_json(
-        deps.redis,
-        thread_control_key(thread_id),
-        {
-            "type": "cancel",
-            "signal_id": signal.signal_id,
-            "thread_id": thread_id,
-            "mode": "cooperative",
-            "reason": cancel_reason,
-            "action_id": action_id,
-        },
-    )
-    out = serialize_pending_action(resolved)
-    out["signal_id"] = signal.signal_id
-    return out
-
-
-@router.post("/threads/{thread_id}/actions/{action_id}/approve")
-async def approve_thread_action(
-    thread_id: str,
-    action_id: str,
-    session: DbSessionDep,
-    deps: GatewayDepsDep,
-    body: Annotated[ResolvePendingActionRequest | None, Body()] = None,
-) -> dict[str, Any]:
-    """Approve a pending high-risk tool action and enqueue high-priority execution."""
-    return await _resolve_thread_action(
-        thread_id=thread_id,
-        action_id=action_id,
-        decision="approve",
-        body=body,
-        session=session,
-        deps=deps,
-    )
-
-
-@router.post("/threads/{thread_id}/actions/{action_id}/deny")
-async def deny_thread_action(
-    thread_id: str,
-    action_id: str,
-    session: DbSessionDep,
-    deps: GatewayDepsDep,
-    body: Annotated[ResolvePendingActionRequest | None, Body()] = None,
-) -> dict[str, Any]:
-    """Deny a pending high-risk tool action and notify the Thread via high-priority inbox."""
-    return await _resolve_thread_action(
-        thread_id=thread_id,
-        action_id=action_id,
-        decision="deny",
-        body=body,
-        session=session,
-        deps=deps,
-    )
-
-
-@router.post("/threads/{thread_id}/actions/{action_id}/cancel")
-async def cancel_thread_action(
-    thread_id: str,
-    action_id: str,
-    session: DbSessionDep,
-    deps: GatewayDepsDep,
-    body: Annotated[ResolvePendingActionRequest | None, Body()] = None,
-) -> dict[str, Any]:
-    """Cancel a pending high-risk tool action and issue a cooperative cancel signal."""
-    return await _resolve_thread_action(
-        thread_id=thread_id,
-        action_id=action_id,
-        decision="cancel",
-        body=body,
-        session=session,
-        deps=deps,
-    )
-
-
-__all__ = ["router", "serialize_pending_action", "serialize_thread_mount"]
+__all__ = [
+    "router",
+    "serialize_thread_channel_membership",
+    "serialize_thread_detail",
+    "serialize_thread_mount",
+]

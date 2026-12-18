@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
- * Merged channel message timeline for `chat`, `system`, `actor_signal`, and
- * `action_card` records plus inline collapsible `execution_step` traces and
+ * Homogeneous channel message timeline displaying committed messages with
+ * persisted `mentions` chips, inline collapsible `execution_step` traces, and
  * live `ephemeral_delta` draft bubbles.
  *
  * Also renders structured lifecycle/error banners for `retired`, `revoked`,
@@ -13,15 +13,8 @@ import type {
   ExecutionStepRecord,
   SubscriptionError,
 } from "../api/stream";
-import type {
-  ActionDecision,
-  ChannelStatus,
-  MessageEnvelope,
-  PendingAction,
-  PendingActionStatus,
-} from "../api/types";
+import type { ChannelStatus, MessageEnvelope } from "../api/types";
 import { assignExecutionSteps } from "../utils/helpers";
-import ActionCard from "./ActionCard.vue";
 import ExecutionSteps from "./ExecutionSteps.vue";
 
 const props = withDefaults(
@@ -32,7 +25,6 @@ const props = withDefaults(
     streamError?: SubscriptionError | null;
     synced?: boolean;
     channelStatus?: ChannelStatus;
-    readOnly?: boolean;
     agentNamesByThreadId?: Record<string, string>;
   }>(),
   {
@@ -41,77 +33,24 @@ const props = withDefaults(
     streamError: null,
     synced: false,
     channelStatus: "active",
-    readOnly: false,
     agentNamesByThreadId: () => ({}),
   },
 );
 
 const emit = defineEmits<{
   "reload-history": [];
-  "action-resolved": [
-    payload: {
-      actionId: string;
-      decision: ActionDecision;
-      status: PendingActionStatus;
-    },
-  ];
 }>();
 
 interface TimelineRow {
   key: string;
   msg: MessageEnvelope;
   bodyText: string;
-  pendingAction: PendingAction | null;
   steps: ExecutionStepRecord[];
-}
-
-/**
- * Extract a `PendingAction` from either nested `content.action` envelopes or
- * flat `action_card` payloads where action fields sit directly on `content`.
- */
-function extractPendingAction(message: MessageEnvelope): PendingAction | null {
-  const content = message.content;
-  if (!content || typeof content !== "object") {
-    return null;
-  }
-  if (content.action && typeof content.action === "object" && "action_id" in content.action) {
-    return content.action;
-  }
-  if (
-    message.message_kind === "action_card" &&
-    typeof content.action_id === "string" &&
-    typeof content.tool_name === "string"
-  ) {
-    return {
-      action_id: content.action_id,
-      thread_id:
-        typeof content.thread_id === "string"
-          ? content.thread_id
-          : message.from?.id ?? "",
-      tool_name: content.tool_name,
-      validated_args:
-        content.validated_args && typeof content.validated_args === "object"
-          ? (content.validated_args as Record<string, unknown>)
-          : {},
-      override_args:
-        content.override_args && typeof content.override_args === "object"
-          ? (content.override_args as Record<string, unknown>)
-          : null,
-      answered_by: typeof content.answered_by === "string" ? content.answered_by : null,
-      status: (typeof content.status === "string"
-        ? content.status
-        : "pending") as PendingActionStatus,
-    };
-  }
-  return null;
 }
 
 function messageBodyText(message: MessageEnvelope): string {
   if (typeof message.content?.text === "string") {
     return message.content.text;
-  }
-  if (message.message_kind === "action_card") {
-    return "";
   }
   return JSON.stringify(message.content ?? {}, null, 2);
 }
@@ -121,7 +60,7 @@ const stepAssignment = computed(() =>
 );
 
 // Memoize per-message view models so unrelated ephemeral_delta updates do not
-// recompute body text, step slices, or flat PendingAction projections.
+// recompute body text or step slices.
 const timelineRows = computed<TimelineRow[]>(() =>
   props.messages.map((msg) => {
     const key = `${msg.seq}:${msg.message_id}`;
@@ -129,7 +68,6 @@ const timelineRows = computed<TimelineRow[]>(() =>
       key,
       msg,
       bodyText: messageBodyText(msg),
-      pendingAction: extractPendingAction(msg),
       steps: stepAssignment.value.byMessageKey.get(key) ?? [],
     };
   }),
@@ -151,6 +89,17 @@ function formatActor(
     }
   }
   return `${refObj.kind}:${refObj.id}`;
+}
+
+function formatMention(mention: string): string {
+  if (mention.startsWith("thread:")) {
+    const threadId = mention.slice("thread:".length);
+    const agentName = props.agentNamesByThreadId[threadId];
+    if (agentName) {
+      return `@${agentName} (${mention})`;
+    }
+  }
+  return `@${mention}`;
 }
 
 function formatTimestamp(iso?: string): string {
@@ -251,15 +200,20 @@ const otherStreamError = computed(() => {
       v-for="row in timelineRows"
       :key="row.key"
       class="message-card"
-      :class="`kind-${row.msg.message_kind}`"
       data-testid="timeline-message"
     >
       <div class="message-meta">
         <div class="row-wrap">
-          <span class="badge">{{ row.msg.message_kind }}</span>
           <strong>{{ formatActor(row.msg.from) }}</strong>
-          <span class="muted">-> {{ formatActor(row.msg.to) }}</span>
           <span v-if="row.msg.origin" class="badge">{{ row.msg.origin }}</span>
+          <span
+            v-for="mention in row.msg.mentions"
+            :key="mention"
+            class="badge badge-info"
+            data-testid="message-mention-chip"
+          >
+            {{ formatMention(mention) }}
+          </span>
         </div>
         <div class="row mono">
           <span>seq={{ row.msg.seq }}</span>
@@ -284,13 +238,6 @@ const otherStreamError = computed(() => {
           {{ att.name || att.artifact_uri || att.uri || `attachment-${idx + 1}` }}
         </span>
       </div>
-
-      <ActionCard
-        v-if="row.pendingAction"
-        :action="row.pendingAction"
-        :disabled="readOnly"
-        @resolved="(payload) => emit('action-resolved', payload)"
-      />
 
       <ExecutionSteps
         v-if="row.steps.length > 0"

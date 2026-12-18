@@ -1161,7 +1161,7 @@ async def verify_live_agent_turn_and_governance(
         f"/api/channels/{channel_id}/deliver",
         json={
             "from": "user:e2e_user",
-            "to": f"thread:{thread_a_id}",
+            "mentions": [f"thread:{thread_a_id}"],
             "content": f"Hello Agent A, please echo {search_token} now.",
         },
     )
@@ -1192,6 +1192,7 @@ async def verify_live_agent_turn_and_governance(
     if assistant_live_event is None:
         raise AssertionError("Assistant live_event missing")
     assistant_msg_seq = int(assistant_live_event["seq"])
+    assistant_msg_id = assistant_live_event.get("event", {}).get("message_id")
     assistant_text = assistant_live_event.get("event", {}).get("content", {}).get("text", "")
     check(
         search_token in assistant_text,
@@ -1202,7 +1203,7 @@ async def verify_live_agent_turn_and_governance(
         f"deltas={len(ephemeral_deltas)}, assistant_seq={assistant_msg_seq}",
     )
 
-    # Confirm strict_addressed routing to thread_a did not spuriously wake agent-b / thread_b.
+    # Confirm mention_only routing to thread_a did not spuriously wake agent-b / thread_b.
     r_th_b = await client.get(f"/api/threads/{thread_b_id}")
     check(r_th_b.status_code == 200, f"GET thread_b failed: {r_th_b.text}")
     check(r_th_b.json().get("status") == "idle", f"thread_b unexpectedly active: {r_th_b.json()}")
@@ -1242,24 +1243,32 @@ async def verify_live_agent_turn_and_governance(
         f"after_seq={user_msg_seq} -> replayed={replayed_seqs}",
     )
 
-    # Scoped FTS search.
+    # Scoped FTS search (with mentioned_actor filter verification).
     r_search = await client.post(
         "/api/messages/search",
         json={
             "query": search_token,
-            "message_kinds": ["chat"],
             "resource_group_ids": [rg_id],
             "channel_ids": [channel_id],
+            "mentioned_actor": f"thread:{thread_a_id}",
         },
     )
     check(r_search.status_code == 200, f"FTS search failed: {r_search.text}")
     search_body = r_search.json()
     check(search_body.get("count", 0) >= 1, f"FTS search returned 0 hits: {search_body}")
+    search_msgs = search_body.get("messages", [])
     check(
-        any(
-            search_token in m.get("content", {}).get("text", "")
-            for m in search_body.get("messages", [])
-        ),
+        all(f"thread:{thread_a_id}" in m.get("mentions", []) for m in search_msgs),
+        f"FTS search returned messages not mentioning thread:{thread_a_id}: {search_body}",
+    )
+    if assistant_msg_id is not None:
+        check(
+            all(m.get("message_id") != assistant_msg_id for m in search_msgs),
+            "FTS search with mentioned_actor leaked unmentioned assistant echo "
+            f"{assistant_msg_id}: {search_body}",
+        )
+    check(
+        any(search_token in m.get("content", {}).get("text", "") for m in search_msgs),
         f"FTS search did not return marker {search_token!r}: {search_body}",
     )
     tracker.ok("search.fts_scoped", f"hits={search_body['count']}")
@@ -1313,7 +1322,7 @@ async def verify_live_agent_turn_and_governance(
         f"/api/channels/{channel_id}/deliver",
         json={
             "from": "user:e2e_user",
-            "to": f"thread:{thread_a_id}",
+            "mentions": [f"thread:{thread_a_id}"],
             "content": f"Second turn verifying config change {token2}.",
         },
     )
@@ -1365,7 +1374,7 @@ async def verify_stage2_retire_and_stage3_tombstone(
         f"/api/channels/{channel_id}/deliver",
         json={
             "from": "user:e2e_user",
-            "to": f"thread:{thread_a_id}",
+            "mentions": [f"thread:{thread_a_id}"],
             "content": "Should be rejected on retired resource group.",
         },
     )
@@ -1546,7 +1555,7 @@ async def run_live_e2e(
                     "harness": "pydantic_ai",
                     "machine_profile_id": profile_id,
                     "system_prompt": "You are Agent A (v1) in production E2E verification.",
-                    "tool_policies_json": {"machine_exec": "require_approval"},
+                    "tool_policies_json": {"machine_exec": "deny"},
                 },
             )
             check(r_agent_a.status_code == 201, f"create agent-a failed: {r_agent_a.text}")
@@ -1584,7 +1593,7 @@ async def run_live_e2e(
                     "title": channel_title,
                     "dispatch_policy": "mention_only",
                     "members": [
-                        {"actor_kind": "user", "actor_id": "e2e_user", "role": "chat_user"}
+                        {"actor_kind": "user", "actor_id": "e2e_user", "role": "member"}
                     ],
                 },
             )
@@ -1606,10 +1615,10 @@ async def run_live_e2e(
                 "/api/threads",
                 json={
                     "resource_group_id": rg_id,
-                    "channel_id": channel_id,
-                    "channel_role": "member",
                     "profile_id": agent_a_id,
-                    "addressing_mode": "strict_addressed",
+                    "channel_memberships": [
+                        {"channel_id": channel_id, "role": "member", "auto_wake": True}
+                    ],
                 },
             )
             check(r_th_a.status_code in (200, 201), f"create thread-a failed: {r_th_a.text}")
@@ -1619,14 +1628,24 @@ async def run_live_e2e(
                 "/api/threads",
                 json={
                     "resource_group_id": rg_id,
-                    "channel_id": channel_id,
-                    "channel_role": "member",
                     "profile_id": agent_b_id,
-                    "addressing_mode": "strict_addressed",
                 },
             )
             check(r_th_b.status_code in (200, 201), f"create thread-b failed: {r_th_b.text}")
             thread_b_id = r_th_b.json()["thread_id"]
+            r_join_b = await client.post(
+                f"/api/channels/{channel_id}/members",
+                json={
+                    "actor_kind": "thread",
+                    "actor_id": thread_b_id,
+                    "role": "member",
+                    "auto_wake": True,
+                },
+            )
+            check(
+                r_join_b.status_code in (200, 201),
+                f"attach thread-b member failed: {r_join_b.text}",
+            )
             tracker.ok(
                 "kaly.rg_channel_bookmark_threads",
                 f"rg={rg_id}, ch={channel_id}, threads=({thread_a_id},{thread_b_id})",

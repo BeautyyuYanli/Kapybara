@@ -75,7 +75,6 @@ from kaly.storage import repositories
 from kaly.storage.models import (
     Channel,
     ChannelMessage,
-    MessageKind,
     ResourceGroup,
     Thread,
     ThreadEvent,
@@ -126,7 +125,6 @@ class _SubscribeFrameInput(BaseModel):
     after_seq: StrictInt = Field(default=0, ge=0)
     include_ephemeral: StrictBool = True
     include_execution_steps: StrictBool = False
-    message_kinds: list[MessageKind] | None = None
 
     @field_validator("sub_id")
     @classmethod
@@ -147,7 +145,6 @@ class ParsedSubscribe:
     after_seq: int
     include_ephemeral: bool
     include_execution_steps: bool
-    message_kinds: tuple[MessageKind, ...] | None
 
 
 def parse_subscribe_target(raw: Any) -> tuple[TargetKind, str]:
@@ -181,7 +178,6 @@ def parse_subscribe_frame(frame: dict[str, Any]) -> ParsedSubscribe:
         after_seq=model.after_seq,
         include_ephemeral=model.include_ephemeral,
         include_execution_steps=model.include_execution_steps,
-        message_kinds=tuple(model.message_kinds) if model.message_kinds is not None else None,
     )
 
 
@@ -603,7 +599,6 @@ class _StreamConnection:
                     channel_id,
                     after_seq=cursor,
                     limit=batch_size,
-                    message_kinds=sub.message_kinds,
                 )
             if not rows:
                 break
@@ -707,7 +702,6 @@ class _StreamConnection:
         payload: dict[str, Any],
         *,
         watermarks: dict[str, int],
-        kind_allowlist: set[MessageKind] | None,
         include_channel_id: bool,
         control_filter: Callable[[str], bool],
     ) -> bool:
@@ -729,12 +723,6 @@ class _StreamConnection:
             if seq <= watermarks.get(ch_id, 0):
                 return True
             watermarks[ch_id] = seq
-            if kind_allowlist is not None:
-                mk = payload.get("message_kind")
-                if mk is None and isinstance(payload.get("event"), dict):
-                    mk = payload["event"].get("message_kind")
-                if mk not in kind_allowlist:
-                    return True
             out: dict[str, Any] = {
                 "type": "live_event",
                 "sub_id": sub.sub_id,
@@ -905,7 +893,6 @@ class _StreamConnection:
                 return
 
             watermarks = {sub.target_id: watermark}
-            kind_allowlist = set(sub.message_kinds) if sub.message_kinds is not None else None
             await self._consume_live_stream(
                 sub,
                 stream,
@@ -913,7 +900,6 @@ class _StreamConnection:
                     sub,
                     payload,
                     watermarks=watermarks,
-                    kind_allowlist=kind_allowlist,
                     include_channel_id=False,
                     control_filter=lambda _action: True,
                 ),
@@ -1126,7 +1112,6 @@ class _StreamConnection:
                 )
                 return
 
-            kind_allowlist = set(sub.message_kinds) if sub.message_kinds is not None else None
             await self._consume_live_stream(
                 sub,
                 stream,
@@ -1134,7 +1119,6 @@ class _StreamConnection:
                     sub,
                     payload,
                     watermarks=watermarks,
-                    kind_allowlist=kind_allowlist,
                     include_channel_id=True,
                     # Ignore single-channel "retired" on an active RG subscription;
                     # terminate on RG-level control frames or any "revoked" frame.

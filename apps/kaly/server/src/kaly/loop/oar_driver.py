@@ -20,12 +20,14 @@ Implements Design 06 §2–3 and Proposal §3.4:
      ``TransportRouter`` + turn-scoped ``TunnelContext``, and opens/resumes an
      isolated OAR session via ``POST /v1/oar/sessions``.
   4. Streams OAR events through ``TurnStreamFilter`` -> ``EgressGate`` while
-     concurrently handling ``steer`` (consuming pending ``InboxDelivery`` rows
-     and advancing ``last_consumed_channel_seq``), ``interrupt``, ``compact``,
+     concurrently handling ``steer`` (consuming pending ``InboxDelivery`` rows,
+     recording ``transcript_input`` events, and advancing per-Channel
+     ``kaly_channel_members.last_consumed_seq``), ``interrupt``, ``compact``,
      ``revocation_check`` (renewing admission), ``cancel``, and ``drain_event``.
   5. Persists ``locality="machine_local"`` ``ThreadCheckpoint`` columns
-     directly via ``repositories.save_checkpoint``, aborting uncommitted drafts
-     on cancel / drain / interrupt / revocation / runner crash.
+     (recording ``last_transcript_event_seq``) directly via
+     ``repositories.save_checkpoint``, aborting uncommitted drafts on cancel /
+     drain / interrupt / revocation / runner crash.
   6. In ``finally``, unconditionally tears down ONLY this Thread's
      ``ReverseH2TunnelClient``, clears its ``RuntimeMcpApp`` sessions, deletes
      its OAR process (with ``cleanup=False`` to preserve ``session_dir``),
@@ -39,7 +41,7 @@ import asyncio
 import contextlib
 import logging
 import ssl
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -50,7 +52,6 @@ import websockets.exceptions as ws_exceptions
 from sqlmodel import col
 
 from kaly.egress.gate import EgressGate, TurnStreamFilter
-from kaly.egress.router import ActorRef
 from kaly.machine.backend import (
     ControlEndpoint,
     MachineDaemonError,
@@ -87,6 +88,7 @@ from kaly.transport.runtime_mcp import (
 
 from ._stream import (
     DeltaCoalescer,
+    drain_mid_turn_inbox,
     emit_execution_step_committed,
     finalize_turn_stream_filter,
     publish_thinking_delta,
@@ -94,11 +96,6 @@ from ._stream import (
     touch_machine_last_used,
 )
 from .checkpoint import (
-    format_inbound_channel_message,
-    get_thread_channel_role,
-    is_message_visible_to_thread,
-    list_pending_inbox_deliveries,
-    load_channel_messages_by_ids,
     machine_handle_from_row,
     record_tool_effect_finished,
     record_tool_effect_started,
@@ -108,7 +105,6 @@ logger = logging.getLogger(__name__)
 
 ControlClientFactory = Callable[[ControlEndpoint], MachineDaemonClient]
 TunnelClientFactory = Callable[[TunnelDialConfig, ASGIApp, TunnelContext], ReverseH2TunnelClient]
-SteerConsumerFn = Callable[[], Awaitable[tuple[list[str], int]]]
 RenewAdmissionFn = Callable[[], Awaitable[bool]]
 
 
@@ -169,7 +165,7 @@ def parse_external_mcp_servers(
 
 @dataclass(frozen=True)
 class _ActiveTunnelTurnMeta:
-    channel_id: str
+    origin_channel_id: str | None
     egress_gate: EgressGate
     causation_message_id: str | None
 
@@ -200,14 +196,6 @@ class _ToolEffectRecordingExecutor:
             return list(extra_fn())
         return []
 
-    async def request_approval(
-        self,
-        ctx: TunnelContext,
-        tool_name: str,
-        arguments: Mapping[str, Any],
-    ) -> Any:
-        return await self._inner.request_approval(ctx, tool_name, arguments)
-
     async def call_tool(
         self,
         ctx: TunnelContext,
@@ -232,7 +220,6 @@ class _ToolEffectRecordingExecutor:
             if meta is not None:
                 start_step = await meta.egress_gate.emit_execution_step(
                     session,
-                    channel_id=meta.channel_id,
                     thread_id=ctx.thread_id,
                     expected_token=ctx.fencing_token,
                     turn_id=turn_id,
@@ -242,6 +229,7 @@ class _ToolEffectRecordingExecutor:
                         "tool_name": tool_name,
                         "source": "runtime_mcp",
                     },
+                    origin_channel_id=meta.origin_channel_id,
                     causation_message_id=meta.causation_message_id,
                     auto_commit=False,
                 )
@@ -307,7 +295,6 @@ class _ToolEffectRecordingExecutor:
                     with contextlib.suppress(ConflictError):
                         end_step = await meta.egress_gate.emit_execution_step(
                             session,
-                            channel_id=meta.channel_id,
                             thread_id=ctx.thread_id,
                             expected_token=ctx.fencing_token,
                             turn_id=turn_id,
@@ -318,6 +305,7 @@ class _ToolEffectRecordingExecutor:
                                 "status": status,
                                 "source": "runtime_mcp",
                             },
+                            origin_channel_id=meta.origin_channel_id,
                             causation_message_id=meta.causation_message_id,
                             auto_commit=False,
                         )
@@ -338,7 +326,7 @@ class OarTurnOutcome:
     checkpoint_id: str | None = None
     usage: dict[str, int] = field(default_factory=dict)
     committed_message_id: str | None = None
-    last_consumed_channel_seq: int = 0
+    last_transcript_event_seq: int = 0
     cancel_mode: Literal["cooperative", "force"] | None = None
 
 
@@ -356,7 +344,6 @@ class _OarRunState:
     egress_retries: int = 0
     committed_message_id: str | None = None
     observed_harness_session_id: str | None = None
-    last_channel_seq: int = 0
     usage_totals: dict[str, int] = field(
         default_factory=lambda: {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     )
@@ -488,6 +475,7 @@ class OarTurnDriver:
         fencing_token: int,
         turn_id: str,
         egress_gate: EgressGate,
+        origin_channel_id: str | None,
         causation_message_id: str | None,
     ) -> (
         tuple[ThreadMachine, Machine, MachineHandle, ControlEndpoint, MachineLease | None]
@@ -500,12 +488,12 @@ class OarTurnDriver:
             if not exec_mounts:
                 await egress_gate.emit_execution_step(
                     session,
-                    channel_id=thread.channel_id,
                     thread_id=thread.thread_id,
                     expected_token=fencing_token,
                     turn_id=turn_id,
                     event_type="turn_failed",
                     payload={"reason": "missing_execution_host"},
+                    origin_channel_id=origin_channel_id,
                     causation_message_id=causation_message_id,
                     auto_commit=True,
                 )
@@ -516,7 +504,6 @@ class OarTurnDriver:
             if machine is None or machine.status != "active":
                 await egress_gate.emit_execution_step(
                     session,
-                    channel_id=thread.channel_id,
                     thread_id=thread.thread_id,
                     expected_token=fencing_token,
                     turn_id=turn_id,
@@ -525,6 +512,7 @@ class OarTurnDriver:
                         "reason": "execution_host_unavailable",
                         "machine_id": exec_mount.machine_id,
                     },
+                    origin_channel_id=origin_channel_id,
                     causation_message_id=causation_message_id,
                     auto_commit=True,
                 )
@@ -551,7 +539,6 @@ class OarTurnDriver:
                 egress_gate=egress_gate,
                 telemetry=self._telemetry,
                 thread_id=thread.thread_id,
-                channel_id=thread.channel_id,
                 resource_group_id=thread.resource_group_id,
                 namespace=thread.namespace,
                 fencing_token=fencing_token,
@@ -559,6 +546,7 @@ class OarTurnDriver:
                 machine=machine,
                 alias=exec_mount.alias,
                 exc=exc,
+                origin_channel_id=origin_channel_id,
                 causation_message_id=causation_message_id,
             )
             return OarTurnOutcome(
@@ -570,12 +558,12 @@ class OarTurnDriver:
             await emit_execution_step_committed(
                 database=self._database,
                 egress_gate=egress_gate,
-                channel_id=thread.channel_id,
                 thread_id=thread.thread_id,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
                 event_type="turn_failed",
                 payload={"reason": exc.code, "message": str(exc)},
+                origin_channel_id=origin_channel_id,
                 causation_message_id=causation_message_id,
                 suppress_errors=True,
             )
@@ -591,46 +579,6 @@ class OarTurnDriver:
 
         return exec_mount, machine, handle, endpoint, lease
 
-    async def _default_consume_steer(
-        self,
-        *,
-        thread: Thread,
-        fencing_token: int,
-    ) -> tuple[list[str], int]:
-        """Fallback DB steer consumer when ``execute_turn`` is called directly without runner."""
-        async with self._database.session() as session:
-            pending = await list_pending_inbox_deliveries(session, thread.thread_id)
-            now_ids = [
-                d.delivery_id
-                for d in pending
-                if d.delivery_kind == "message" and d.when == "now"
-            ]
-            if not now_ids:
-                return [], 0
-            consumed = await repositories.consume_inbox_deliveries(
-                session,
-                thread_id=thread.thread_id,
-                expected_token=fencing_token,
-                delivery_ids=now_ids,
-            )
-            role = await get_thread_channel_role(
-                session, channel_id=thread.channel_id, thread_id=thread.thread_id
-            )
-            msg_ids = [d.channel_message_id for d in consumed if d.channel_message_id]
-            blocks: list[str] = []
-            highest_seq = 0
-            if msg_ids:
-                msgs = await load_channel_messages_by_ids(session, msg_ids)
-                for msg in msgs:
-                    if not is_message_visible_to_thread(
-                        msg, thread_id=thread.thread_id, thread_role=role
-                    ):
-                        continue
-                    highest_seq = max(highest_seq, msg.seq)
-                    blocks.append(format_inbound_channel_message(msg))
-            await session.commit()
-            return blocks, highest_seq
-
     async def _run_control_loop(
         self,
         *,
@@ -643,7 +591,6 @@ class OarTurnDriver:
         drain_event: asyncio.Event | None,
         supports_mid_turn_steer: bool,
         supports_compact: bool,
-        steer_consumer: SteerConsumerFn,
         renew_admission: RenewAdmissionFn | None,
         state: _OarRunState,
     ) -> None:
@@ -715,9 +662,14 @@ class OarTurnDriver:
                             return
                     elif ctype == "steer":
                         if supports_mid_turn_steer:
-                            blocks, new_seq = await steer_consumer()
-                            if new_seq > state.last_channel_seq:
-                                state.last_channel_seq = new_seq
+                            blocks = await drain_mid_turn_inbox(
+                                database=self._database,
+                                redis=self._redis,
+                                thread=thread,
+                                fencing_token=fencing_token,
+                                turn_id=turn_id,
+                                include_interrupt=False,
+                            )
                             steer_text = "\n\n".join(blocks) if blocks else str(
                                 ctrl.get("text") or ""
                             )
@@ -762,6 +714,7 @@ class OarTurnDriver:
         fencing_token: int,
         turn_id: str,
         egress_gate: EgressGate,
+        origin_channel_id: str | None,
         causation_message_id: str | None,
     ) -> None:
         if ev.event_type == "tool_call":
@@ -780,7 +733,6 @@ class OarTurnDriver:
                 )
                 step = await egress_gate.emit_execution_step(
                     session,
-                    channel_id=thread.channel_id,
                     thread_id=thread.thread_id,
                     expected_token=fencing_token,
                     turn_id=turn_id,
@@ -790,6 +742,7 @@ class OarTurnDriver:
                         "tool_name": tool_name,
                         "source": "oar_local",
                     },
+                    origin_channel_id=origin_channel_id,
                     causation_message_id=causation_message_id,
                     auto_commit=False,
                 )
@@ -815,7 +768,6 @@ class OarTurnDriver:
                 )
             step = await egress_gate.emit_execution_step(
                 session,
-                channel_id=thread.channel_id,
                 thread_id=thread.thread_id,
                 expected_token=fencing_token,
                 turn_id=turn_id,
@@ -826,6 +778,7 @@ class OarTurnDriver:
                     "status": eff_status,
                     "source": "oar_local",
                 },
+                origin_channel_id=origin_channel_id,
                 causation_message_id=causation_message_id,
                 auto_commit=False,
             )
@@ -844,17 +797,15 @@ class OarTurnDriver:
         checkpoint: ThreadCheckpoint | None,
         rebuilt_context_text: str | None,
         egress_gate: EgressGate,
-        authorized_targets: Sequence[ActorRef | str] | Mapping[str, ActorRef],
-        default_target: ActorRef | None,
-        implicit_default_eligible: bool,
+        authorized_channel_ids: Collection[str],
+        default_channel_id: str | None,
         control_queue: asyncio.Queue[dict[str, Any]],
+        origin_channel_id: str | None = None,
         drain_event: asyncio.Event | None = None,
         causation_message_id: str | None = None,
-        last_channel_seq: int = 0,
         last_machine_state_digest: str | None = None,
         mounted_machines: Sequence[Mapping[str, Any]] | None = None,
         want_compact: bool = False,
-        steer_consumer: SteerConsumerFn | None = None,
         renew_admission: RenewAdmissionFn | None = None,
     ) -> OarTurnOutcome:
         """Execute one leased OAR turn with strict per-Thread tunnel isolation and cleanup.
@@ -864,7 +815,7 @@ class OarTurnDriver:
           ``env`` (``Mapping[str, str]``), and ``capabilities`` (``supports_mid_turn_steer``,
           ``supports_compact`` — both default ``True``).
         - ``rebuilt_context_text``: when non-empty, disables hot session resumption
-          (``harness_session_id=""``) and prepends the Channel Replay Projection to
+          (``harness_session_id=""``) and prepends the Thread Transcript Projection to
           the first prompt so a fresh OAR session seeds rebuilt history.
         - ``control_queue``: accepts ``{"type": "cancel"|"steer"|"interrupt"|"compact"|
           "revocation_check", ...}`` dictionaries pushed by the Worker's Redis listener;
@@ -878,6 +829,7 @@ class OarTurnDriver:
             fencing_token=fencing_token,
             turn_id=turn_id,
             egress_gate=egress_gate,
+            origin_channel_id=origin_channel_id,
             causation_message_id=causation_message_id,
         )
         if isinstance(resolved, OarTurnOutcome):
@@ -891,7 +843,10 @@ class OarTurnDriver:
         oar_session_dir: str | None = None
         control_task: asyncio.Task[None] | None = None
         touch_last_used = False
-        state = _OarRunState(last_channel_seq=last_channel_seq)
+        state = _OarRunState()
+        prior_transcript_seq = (
+            checkpoint.last_transcript_event_seq if checkpoint is not None else 0
+        )
 
         try:
             harness_cfg = (
@@ -931,7 +886,7 @@ class OarTurnDriver:
                     host_machine_id=machine.machine_id,
                     session_dir=checkpoint.session_dir if checkpoint is not None else None,
                     checkpoint_id=checkpoint.checkpoint_id if checkpoint is not None else None,
-                    last_consumed_channel_seq=last_channel_seq,
+                    last_transcript_event_seq=prior_transcript_seq,
                 )
 
             td = self._control_client_factory(endpoint)
@@ -943,7 +898,6 @@ class OarTurnDriver:
                 await emit_execution_step_committed(
                     database=self._database,
                     egress_gate=egress_gate,
-                    channel_id=thread.channel_id,
                     thread_id=thread.thread_id,
                     fencing_token=fencing_token,
                     turn_id=turn_id,
@@ -952,6 +906,7 @@ class OarTurnDriver:
                         "reason": "oar_disabled",
                         "machine_id": machine.machine_id,
                     },
+                    origin_channel_id=origin_channel_id,
                     causation_message_id=causation_message_id,
                     suppress_errors=True,
                 )
@@ -959,7 +914,7 @@ class OarTurnDriver:
                     status="failed",
                     reason="oar_disabled",
                     host_machine_id=machine.machine_id,
-                    last_consumed_channel_seq=state.last_channel_seq,
+                    last_transcript_event_seq=prior_transcript_seq,
                 )
 
             tunnel_desc = await td.create_tunnel(
@@ -968,7 +923,7 @@ class OarTurnDriver:
             )
             tunnel_id = tunnel_desc.tunnel_id
             self._active_turns[tunnel_id] = _ActiveTunnelTurnMeta(
-                channel_id=thread.channel_id,
+                origin_channel_id=origin_channel_id,
                 egress_gate=egress_gate,
                 causation_message_id=causation_message_id,
             )
@@ -1032,9 +987,6 @@ class OarTurnDriver:
             if not state.observed_harness_session_id:
                 state.observed_harness_session_id = oar_sess.session_id
 
-            effective_steer = steer_consumer or (
-                lambda: self._default_consume_steer(thread=thread, fencing_token=fencing_token)
-            )
             control_task = asyncio.create_task(
                 self._run_control_loop(
                     td=td,
@@ -1046,7 +998,6 @@ class OarTurnDriver:
                     drain_event=drain_event,
                     supports_mid_turn_steer=supports_mid_turn_steer,
                     supports_compact=supports_compact,
-                    steer_consumer=effective_steer,
                     renew_admission=renew_admission,
                     state=state,
                 ),
@@ -1063,6 +1014,7 @@ class OarTurnDriver:
                         fencing_token=fencing_token,
                         turn_id=turn_id,
                         egress_gate=egress_gate,
+                        origin_channel_id=origin_channel_id,
                         causation_message_id=causation_message_id,
                         state=state,
                     )
@@ -1077,16 +1029,16 @@ class OarTurnDriver:
                         await emit_execution_step_committed(
                             database=self._database,
                             egress_gate=egress_gate,
-                            channel_id=thread.channel_id,
                             thread_id=thread.thread_id,
                             fencing_token=fencing_token,
                             turn_id=turn_id,
                             event_type="context_compacted",
                             payload={"harness_type": "oar", "session_id": oar_session_id},
+                            origin_channel_id=origin_channel_id,
                             causation_message_id=causation_message_id,
                             suppress_errors=True,
                         )
-                    # Standalone compact sends no prompt: preserve prior digest/mounts.
+                    # Standalone compact sends no prompt: preserve prior watermark/mounts.
                     prev_digest = (
                         checkpoint.last_machine_state_digest if checkpoint is not None else None
                     )
@@ -1108,18 +1060,19 @@ class OarTurnDriver:
                         egress_gate=egress_gate,
                         drain_event=drain_event,
                         state=state,
+                        preserved_transcript_seq=prior_transcript_seq,
                         last_machine_state_digest=prev_digest,
                         mounted_machines=prev_mounts,
                     )
                 await emit_execution_step_committed(
                     database=self._database,
                     egress_gate=egress_gate,
-                    channel_id=thread.channel_id,
                     thread_id=thread.thread_id,
                     fencing_token=fencing_token,
                     turn_id=turn_id,
                     event_type="context_compacted",
                     payload={"harness_type": "oar", "session_id": oar_session_id},
+                    origin_channel_id=origin_channel_id,
                     causation_message_id=causation_message_id,
                     suppress_errors=True,
                 )
@@ -1141,9 +1094,9 @@ class OarTurnDriver:
                 fencing_token=fencing_token,
                 turn_id=turn_id,
                 egress_gate=egress_gate,
-                authorized_targets=authorized_targets,
-                default_target=default_target,
-                implicit_default_eligible=implicit_default_eligible,
+                authorized_channel_ids=authorized_channel_ids,
+                default_channel_id=default_channel_id,
+                origin_channel_id=origin_channel_id,
                 causation_message_id=causation_message_id,
                 drain_event=drain_event,
                 state=state,
@@ -1185,19 +1138,17 @@ class OarTurnDriver:
             await emit_execution_step_committed(
                 database=self._database,
                 egress_gate=egress_gate,
-                channel_id=thread.channel_id,
                 thread_id=thread.thread_id,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
                 event_type="turn_failed",
                 payload={"reason": reason, "message": str(exc)},
+                origin_channel_id=origin_channel_id,
                 causation_message_id=causation_message_id,
                 suppress_errors=True,
             )
             with contextlib.suppress(ConflictError):
-                await egress_gate.abort_turn(
-                    thread.channel_id, thread.thread_id, turn_id, reason=reason
-                )
+                await egress_gate.abort_turn(thread.thread_id, turn_id, reason=reason)
             return OarTurnOutcome(
                 status="failed",
                 reason=reason,
@@ -1205,7 +1156,7 @@ class OarTurnDriver:
                 host_machine_id=machine.machine_id,
                 session_dir=oar_session_dir,
                 usage=state.usage_totals,
-                last_consumed_channel_seq=state.last_channel_seq,
+                last_transcript_event_seq=prior_transcript_seq,
             )
         finally:
             if control_task is not None and not control_task.done():
@@ -1243,6 +1194,7 @@ class OarTurnDriver:
         fencing_token: int,
         turn_id: str,
         egress_gate: EgressGate,
+        origin_channel_id: str | None,
         causation_message_id: str | None,
         state: _OarRunState,
     ) -> None:
@@ -1275,7 +1227,6 @@ class OarTurnDriver:
                     await emit_execution_step_committed(
                         database=self._database,
                         egress_gate=egress_gate,
-                        channel_id=thread.channel_id,
                         thread_id=thread.thread_id,
                         fencing_token=fencing_token,
                         turn_id=turn_id,
@@ -1285,6 +1236,7 @@ class OarTurnDriver:
                             "exit_code": exit_code,
                             "signal": sig,
                         },
+                        origin_channel_id=origin_channel_id,
                         causation_message_id=causation_message_id,
                         suppress_errors=True,
                     )
@@ -1299,26 +1251,26 @@ class OarTurnDriver:
         fencing_token: int,
         turn_id: str,
         egress_gate: EgressGate,
-        authorized_targets: Sequence[ActorRef | str] | Mapping[str, ActorRef],
-        default_target: ActorRef | None,
-        implicit_default_eligible: bool,
+        authorized_channel_ids: Collection[str],
+        default_channel_id: str | None,
+        origin_channel_id: str | None,
         causation_message_id: str | None,
         drain_event: asyncio.Event | None,
         state: _OarRunState,
     ) -> None:
+        auth_list = list(authorized_channel_ids)
+
         def _make_filter() -> TurnStreamFilter:
             return TurnStreamFilter(
                 turn_id=turn_id,
-                authorized_targets=authorized_targets,
-                addressing_mode=thread.addressing_mode,  # type: ignore[arg-type]
-                default_target=default_target,
-                implicit_default_eligible=implicit_default_eligible,
+                authorized_channel_ids=auth_list,
+                default_channel_id=default_channel_id,
             )
 
         stream_filter = _make_filter()
         coalescer = DeltaCoalescer(
             egress_gate=egress_gate,
-            channel_id=thread.channel_id,
+            channel_id_resolver=lambda: stream_filter.target_channel_id,
             thread_id=thread.thread_id,
             turn_id=turn_id,
             flush_interval_seconds=self._delta_flush_interval,
@@ -1331,13 +1283,12 @@ class OarTurnDriver:
                 database=self._database,
                 egress_gate=egress_gate,
                 stream_filter=stream_filter,
-                channel_id=thread.channel_id,
                 thread_id=thread.thread_id,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
-                default_target=default_target,
                 causation_message_id=causation_message_id,
                 coalescer=coalescer,
+                authorized_channel_ids=auth_list,
             )
             if fin.action == "committed":
                 state.committed_message_id = fin.committed_message_id
@@ -1364,17 +1315,17 @@ class OarTurnDriver:
             await emit_execution_step_committed(
                 database=self._database,
                 egress_gate=egress_gate,
-                channel_id=thread.channel_id,
                 thread_id=thread.thread_id,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
                 event_type="turn_failed",
                 payload={"reason": state.failed_reason},
+                origin_channel_id=origin_channel_id,
                 causation_message_id=causation_message_id,
             )
             with contextlib.suppress(ConflictError):
                 await egress_gate.abort_turn(
-                    thread.channel_id, thread.thread_id, turn_id, reason=state.failed_reason
+                    thread.thread_id, turn_id, reason=state.failed_reason
                 )
             state.finalized = True
             return True
@@ -1403,6 +1354,7 @@ class OarTurnDriver:
                     fencing_token=fencing_token,
                     turn_id=turn_id,
                     egress_gate=egress_gate,
+                    origin_channel_id=origin_channel_id,
                     causation_message_id=causation_message_id,
                 )
             elif ev.event_type == "usage":
@@ -1433,7 +1385,6 @@ class OarTurnDriver:
                     await emit_execution_step_committed(
                         database=self._database,
                         egress_gate=egress_gate,
-                        channel_id=thread.channel_id,
                         thread_id=thread.thread_id,
                         fencing_token=fencing_token,
                         turn_id=turn_id,
@@ -1443,6 +1394,7 @@ class OarTurnDriver:
                             "exit_code": exit_code,
                             "signal": sig,
                         },
+                        origin_channel_id=origin_channel_id,
                         causation_message_id=causation_message_id,
                         suppress_errors=True,
                     )
@@ -1472,12 +1424,12 @@ class OarTurnDriver:
             await emit_execution_step_committed(
                 database=self._database,
                 egress_gate=egress_gate,
-                channel_id=thread.channel_id,
                 thread_id=thread.thread_id,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
                 event_type="turn_failed",
                 payload={"reason": state.failed_reason},
+                origin_channel_id=origin_channel_id,
                 causation_message_id=causation_message_id,
                 suppress_errors=True,
             )
@@ -1495,6 +1447,7 @@ class OarTurnDriver:
         egress_gate: EgressGate,
         drain_event: asyncio.Event | None,
         state: _OarRunState,
+        preserved_transcript_seq: int | None = None,
         last_machine_state_digest: str | None = None,
         mounted_machines: Sequence[Mapping[str, Any]] | None = None,
     ) -> OarTurnOutcome:
@@ -1516,9 +1469,7 @@ class OarTurnDriver:
                 or "oar_aborted"
             )
             with contextlib.suppress(ConflictError):
-                await egress_gate.abort_turn(
-                    thread.channel_id, thread.thread_id, turn_id, reason=abort_reason
-                )
+                await egress_gate.abort_turn(thread.thread_id, turn_id, reason=abort_reason)
 
         is_interrupted = (
             state.cancel_mode == "force"
@@ -1535,6 +1486,7 @@ class OarTurnDriver:
             else None
         )
         checkpoint_id: str | None = None
+        saved_transcript_seq = preserved_transcript_seq or 0
         with contextlib.suppress(FencingError):
             async with self._database.session() as session:
                 saved_chk = await repositories.save_checkpoint(
@@ -1545,7 +1497,7 @@ class OarTurnDriver:
                     harness_type="oar",
                     state=chk_state,
                     config_hash=admission.config_hash,
-                    last_consumed_channel_seq=state.last_channel_seq,
+                    last_transcript_event_seq=preserved_transcript_seq,
                     snapshot_payload=metadata_payload,
                     oar_runtime=oar_runtime,
                     harness_session_id=state.observed_harness_session_id,
@@ -1555,6 +1507,7 @@ class OarTurnDriver:
                 )
                 await session.commit()
                 checkpoint_id = saved_chk.checkpoint_id
+                saved_transcript_seq = saved_chk.last_transcript_event_seq
 
         common_kwargs: dict[str, Any] = {
             "harness_session_id": state.observed_harness_session_id,
@@ -1562,7 +1515,7 @@ class OarTurnDriver:
             "session_dir": oar_session_dir,
             "checkpoint_id": checkpoint_id,
             "usage": state.usage_totals,
-            "last_consumed_channel_seq": state.last_channel_seq,
+            "last_transcript_event_seq": saved_transcript_seq,
         }
 
         if state.revocation_denied:
@@ -1610,7 +1563,6 @@ __all__ = [
     "OarTurnDriver",
     "OarTurnOutcome",
     "RenewAdmissionFn",
-    "SteerConsumerFn",
     "TunnelClientFactory",
     "parse_external_mcp_servers",
 ]

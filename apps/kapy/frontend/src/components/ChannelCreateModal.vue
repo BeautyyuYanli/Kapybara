@@ -4,8 +4,9 @@
  *
  * Mounted conditionally (`v-if`) so form state initializes cleanly each time it opens.
  * Optionally creates a new `ResourceGroup`, creates a `Channel` with an initial
- * `chat_user` member and optional Kapy bookmark `title`, spawns a `member` `Thread`
- * per selected Kapy Agent, and patches `default_responder` when exactly 1 Agent is chosen.
+ * writable workbench user member (`{ actor_kind: "user", actor_id: "chat_user", role: "member" }`)
+ * and optional Kapy bookmark `title`, spawns a `Thread` per selected Kapy Agent attached
+ * via `channel_memberships`, and patches `default_responder` when exactly 1 Agent is chosen.
  */
 import { computed, ref } from "vue";
 import { RouterLink } from "vue-router";
@@ -98,7 +99,7 @@ async function handleSubmit(): Promise<void> {
       resource_group_id: rgId,
       ...(trimmedTitle ? { title: trimmedTitle } : {}),
       dispatch_policy: dispatchPolicy.value,
-      members: [{ actor_kind: "user", actor_id: "chat_user", role: "chat_user" }],
+      members: [{ actor_kind: "user", actor_id: "chat_user", role: "member" }],
     });
 
     const createdThreads: Thread[] = [];
@@ -106,10 +107,11 @@ async function handleSubmit(): Promise<void> {
       const agent = agentsById.value[agentId];
       const th = await kapyApi.createThread({
         resource_group_id: rgId,
-        channel_id: channel.channel_id,
-        channel_role: "member",
         profile_id: agentId,
         harness_config: { type: normalizeHarness(agent?.harness) },
+        channel_memberships: [
+          { channel_id: channel.channel_id, role: "member", auto_wake: true },
+        ],
       });
       createdThreads.push(th);
     }

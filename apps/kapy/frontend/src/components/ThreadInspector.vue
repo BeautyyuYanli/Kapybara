@@ -4,13 +4,20 @@
  *
  * Surfaces each Thread's 4-state lifecycle (`idle | running | interrupted | archived`),
  * `profile_id` matched against Kapy Agents, `harness` (`pydantic_ai | oar`),
- * `last_config_hash` drift vs `Agent.active_snapshot_hash` (LD-9), mounted Machines
- * with unmount controls, durable thread event inspection, and direct thread actions
- * (`compact`, `rebuild-context`, `archive`).
+ * `last_config_hash` drift vs `Agent.active_snapshot_hash` (LD-9), M:N
+ * `channel_memberships` (`channel_id`, `role`, `auto_wake` toggle, `last_consumed_seq`,
+ * and `Leave`), mounted Machines with unmount controls, durable thread event
+ * inspection, and direct thread actions (`compact`, `rebuild-context`, `archive`).
  */
 import { computed, reactive, ref, watch } from "vue";
 import { formatApiError, kapyApi } from "../api/http";
-import type { AgentResponse, Thread, ThreadEvent, ThreadStatus } from "../api/types";
+import type {
+  AgentResponse,
+  Thread,
+  ThreadChannelMembership,
+  ThreadEvent,
+  ThreadStatus,
+} from "../api/types";
 import { formatHarnessLabel } from "../utils/helpers";
 
 const props = withDefaults(
@@ -95,17 +102,13 @@ const threadRows = computed(() =>
     const hasDrift = Boolean(
       agent?.active_snapshot_hash && thread.last_config_hash !== agent.active_snapshot_hash,
     );
-    const pendingCount = (thread.pending_actions ?? []).filter(
-      (a) => a.status === "pending",
-    ).length;
     return {
       thread,
       agent,
       displayName: agent?.name || thread.profile_id || "Unbound Thread",
-      harnessLabel: formatHarnessLabel(thread.harness_config ?? thread.harness),
+      harnessLabel: formatHarnessLabel(thread.harness_config),
       statusClass: statusBadgeClass(thread.status),
       hasDrift,
-      pendingCount,
     };
   }),
 );
@@ -136,10 +139,28 @@ function handleRebuildContext(threadId: string): void {
 
 function handleArchive(threadId: string): void {
   archivingThreadId.value = null;
-  // Pass `cascade_channel: false` so removing one participant Thread keeps a
-  // multi-agent Channel active; archiving the whole channel uses Channel Archive.
+  void runThreadAction(threadId, () => kapyApi.archiveThread(threadId));
+}
+
+function handleToggleAutoWake(
+  threadId: string,
+  membership: ThreadChannelMembership,
+  event: Event,
+): void {
+  const checked = (event.target as HTMLInputElement).checked;
   void runThreadAction(threadId, () =>
-    kapyApi.archiveThread(threadId, { cascade_channel: false }),
+    kapyApi.upsertChannelMember(membership.channel_id, {
+      actor_kind: "thread",
+      actor_id: threadId,
+      role: membership.role,
+      auto_wake: checked,
+    }),
+  );
+}
+
+function handleLeaveChannel(threadId: string, channelId: string): void {
+  void runThreadAction(threadId, () =>
+    kapyApi.deleteChannelMember(channelId, "thread", threadId),
   );
 }
 
@@ -218,24 +239,12 @@ async function toggleEvents(threadId: string): Promise<void> {
 
         <div class="row-wrap">
           <span class="badge">harness={{ row.harnessLabel }}</span>
-          <span v-if="row.thread.addressing_mode" class="badge">
-            {{ row.thread.addressing_mode }}
-          </span>
-          <span
-            class="badge"
-            :class="row.pendingCount > 0 ? 'badge-warn' : ''"
-            data-testid="thread-pending-count"
-          >
-            pending_actions={{ row.pendingCount }}
-          </span>
+          <span class="badge">channels={{ row.thread.channel_memberships?.length ?? 0 }}</span>
         </div>
 
         <div class="col" style="gap: 3px; font-size: 12px">
           <div class="mono">profile_id: {{ row.thread.profile_id ?? "(none)" }}</div>
-          <div class="mono">
-            last_seq: {{ row.thread.last_seq }} · consumed_channel_seq:
-            {{ row.thread.last_consumed_channel_seq }}
-          </div>
+          <div class="mono">last_seq: {{ row.thread.last_seq }}</div>
           <div class="mono" :title="row.thread.last_config_hash ?? ''">
             last_config_hash: {{ shortHash(row.thread.last_config_hash) }}
           </div>
@@ -252,6 +261,62 @@ async function toggleEvents(threadId: string): Promise<void> {
               </code>
               will take effect on the next turn.
             </span>
+          </div>
+        </div>
+
+        <!-- M:N Channel Memberships -->
+        <div class="col" style="gap: 4px">
+          <strong style="font-size: 12px">
+            Channel Memberships ({{ row.thread.channel_memberships?.length ?? 0 }})
+          </strong>
+          <div
+            v-if="!row.thread.channel_memberships || row.thread.channel_memberships.length === 0"
+            class="muted"
+          >
+            Not attached to any channel.
+          </div>
+          <div
+            v-for="membership in row.thread.channel_memberships"
+            :key="membership.channel_id"
+            class="file-entry"
+            style="cursor: default"
+            data-testid="thread-membership-item"
+          >
+            <div class="col" style="gap: 3px">
+              <span class="mono">
+                <strong>{{ membership.channel_id }}</strong>
+              </span>
+              <div class="row-wrap">
+                <span class="badge">{{ membership.role }}</span>
+                <span class="muted mono">seq={{ membership.last_consumed_seq }}</span>
+                <label class="checkbox-row" style="font-size: 11.5px">
+                  <input
+                    type="checkbox"
+                    :checked="membership.auto_wake"
+                    :disabled="
+                      readOnly ||
+                      busyThreadIds[row.thread.thread_id] ||
+                      row.thread.status === 'archived' ||
+                      membership.role === 'observer'
+                    "
+                    data-testid="membership-auto-wake-toggle"
+                    @change="handleToggleAutoWake(row.thread.thread_id, membership, $event)"
+                  />
+                  auto_wake
+                </label>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm btn-danger-outline"
+              :disabled="
+                readOnly || busyThreadIds[row.thread.thread_id] || row.thread.status === 'archived'
+              "
+              data-testid="membership-leave-btn"
+              @click="handleLeaveChannel(row.thread.thread_id, membership.channel_id)"
+            >
+              Leave
+            </button>
           </div>
         </div>
 

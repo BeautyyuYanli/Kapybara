@@ -37,7 +37,6 @@ from .gateway.machine_dispatch import (
 )
 from .gateway.router import register_gateway
 from .loop.oar_driver import OarTurnDriver
-from .loop.pending_actions import PendingActionGate
 from .loop.runner import ThreadLoopRunner
 from .loop.tools import KalyRuntimeToolExecutor
 from .machine.keepalive import KeepAwakeManager
@@ -189,7 +188,6 @@ class WorkerRuntime:
     snapshot_backend: PortableSnapshotBackend
     message_router: MessageRouter
     egress_gate: EgressGate
-    pending_action_gate: PendingActionGate
     admission_guard: AdmissionGuard
     machine_dispatcher: LocalMachineCommandDispatcher
     tool_executor: KalyRuntimeToolExecutor
@@ -371,10 +369,6 @@ def create_worker_runtime(
 
     message_router = MessageRouter(resolved_infra.redis)
     egress_gate = EgressGate(router=message_router, redis=resolved_infra.redis)
-    pending_action_gate = PendingActionGate(
-        database=resolved_infra.database,
-        router=message_router,
-    )
     admission_guard = AdmissionGuard(resolved_infra.integration.admission)
 
     machine_dispatcher = LocalMachineCommandDispatcher(
@@ -387,7 +381,6 @@ def create_worker_runtime(
     tool_executor = KalyRuntimeToolExecutor(
         database=resolved_infra.database,
         egress_gate=egress_gate,
-        pending_action_gate=pending_action_gate,
         machine_dispatcher=machine_dispatcher,
         artifact_store=effective_artifact_store,
         telemetry=resolved_infra.integration.telemetry,
@@ -410,7 +403,6 @@ def create_worker_runtime(
         model_gateway=resolved_infra.integration.model_gateway,
         egress_gate=egress_gate,
         tool_executor=tool_executor,
-        pending_action_gate=pending_action_gate,
         telemetry=resolved_infra.integration.telemetry,
         actor_callbacks=resolved_infra.integration.actor_callbacks,
         oar_driver=oar_driver,
@@ -458,7 +450,6 @@ def create_worker_runtime(
         snapshot_backend=snapshot_backend,
         message_router=message_router,
         egress_gate=egress_gate,
-        pending_action_gate=pending_action_gate,
         admission_guard=admission_guard,
         machine_dispatcher=machine_dispatcher,
         tool_executor=tool_executor,

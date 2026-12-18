@@ -24,12 +24,10 @@ import type {
   Channel,
   Machine,
   MachineProfileResponse,
-  PendingAction,
   ProviderResponse,
   ResourceGroup,
   Thread,
 } from "../api/types";
-import ActionCard from "../components/ActionCard.vue";
 import AuthModal from "../components/AuthModal.vue";
 import ResourceGroupBar from "../components/ResourceGroupBar.vue";
 import ThreadInspector from "../components/ThreadInspector.vue";
@@ -134,8 +132,20 @@ function makeChannel(overrides: Partial<Channel> = {}): Channel {
     dispatch_policy: "mention_only",
     default_responder: "th_1",
     members: [
-      { actor_kind: "user", actor_id: "chat_user", role: "chat_user" },
-      { actor_kind: "thread", actor_id: "th_1", role: "member" },
+      {
+        actor_kind: "user",
+        actor_id: "chat_user",
+        role: "member",
+        auto_wake: false,
+        last_consumed_seq: 0,
+      },
+      {
+        actor_kind: "thread",
+        actor_id: "th_1",
+        role: "member",
+        auto_wake: true,
+        last_consumed_seq: 2,
+      },
     ],
     ...overrides,
   };
@@ -158,15 +168,20 @@ function makeThread(overrides: Partial<Thread> = {}): Thread {
   return {
     thread_id: "th_1",
     resource_group_id: "rg_1",
-    channel_id: "ch_1",
     status: "idle",
     profile_id: "agt_1",
-    harness: "pydantic_ai",
+    harness_config: { type: "pydantic_ai" },
     last_config_hash: "snap_hash_v1",
     last_seq: 4,
-    last_consumed_channel_seq: 2,
+    channel_memberships: [
+      {
+        channel_id: "ch_1",
+        role: "member",
+        auto_wake: true,
+        last_consumed_seq: 2,
+      },
+    ],
     machines: [],
-    pending_actions: [],
     ...overrides,
   };
 }
@@ -181,7 +196,6 @@ function makeMachine(overrides: Partial<Machine> = {}): Machine {
     base_snapshot_id: "snap_base",
     status: "active",
     access_mode: "concurrent",
-    allow_cross_group_mount: false,
     last_used_at: "2026-12-16T10:00:00Z",
     awake_until: null,
     mounted_thread_ids: ["th_1"],
@@ -310,141 +324,6 @@ describe("Kapy Vue components and views", () => {
 
       wrapper.unmount();
       expect(disconnectSpy).toHaveBeenCalled();
-    });
-  });
-
-  // -------------------------------------------------------------------------
-  // ActionCard
-  // -------------------------------------------------------------------------
-
-  describe("ActionCard", () => {
-    const pendingAction: PendingAction = {
-      action_id: "act_1",
-      thread_id: "th_1",
-      tool_name: "machine_exec",
-      validated_args: { command: "rm -rf /tmp/cache", dry_run: true },
-      status: "pending",
-    };
-
-    it("rejects invalid and non-object JSON, and sends override_args when edited on Approve", async () => {
-      const resolveSpy = vi
-        .spyOn(kapyApi, "resolveThreadAction")
-        .mockResolvedValue({ status: "approved" });
-
-      const wrapper = mount(ActionCard, { props: { action: pendingAction } });
-      const textarea = wrapper.find('[data-testid="action-args-textarea"]');
-      const approveBtn = wrapper.find('[data-testid="action-approve-btn"]');
-
-      for (const invalidInput of ["{ broken json", "[]", "null"]) {
-        await textarea.setValue(invalidInput);
-        expect(wrapper.find('[data-testid="action-json-error"]').exists()).toBe(true);
-        expect((approveBtn.element as HTMLButtonElement).disabled).toBe(true);
-      }
-
-      await textarea.setValue(JSON.stringify({ command: "ls /tmp/cache", dry_run: true }, null, 2));
-      expect(wrapper.find('[data-testid="action-json-error"]').exists()).toBe(false);
-      await approveBtn.trigger("click");
-      await flushPromises();
-
-      expect(resolveSpy).toHaveBeenCalledWith("th_1", "act_1", "approve", {
-        answered_by: "chat_user",
-        override_args: { command: "ls /tmp/cache", dry_run: true },
-      });
-      expect(wrapper.find('[data-testid="action-status"]').text()).toBe("approved");
-      expect(wrapper.emitted("resolved")?.[0]).toEqual([
-        { actionId: "act_1", decision: "approve", status: "approved" },
-      ]);
-    });
-
-    it("omits override_args for untouched Approve, supports Deny and Cancel with reason, respects disabled prop, and surfaces API errors", async () => {
-      const resolveSpy = vi
-        .spyOn(kapyApi, "resolveThreadAction")
-        .mockResolvedValue({ status: "ok" });
-
-      // Untouched Approve omits override_args.
-      const approveWrap = mount(ActionCard, { props: { action: pendingAction } });
-      await approveWrap.find('[data-testid="action-approve-btn"]').trigger("click");
-      await flushPromises();
-      expect(resolveSpy).toHaveBeenLastCalledWith("th_1", "act_1", "approve", {
-        answered_by: "chat_user",
-      });
-
-      // Deny with reason.
-      const denyWrap = mount(ActionCard, { props: { action: pendingAction } });
-      await denyWrap.find('[data-testid="action-reason-input"]').setValue("Too risky");
-      await denyWrap.find('[data-testid="action-deny-btn"]').trigger("click");
-      await flushPromises();
-      expect(resolveSpy).toHaveBeenLastCalledWith("th_1", "act_1", "deny", {
-        answered_by: "chat_user",
-        reason: "Too risky",
-      });
-      expect(denyWrap.find('[data-testid="action-status"]').text()).toBe("denied");
-
-      // Cancel with reason.
-      const cancelWrap = mount(ActionCard, { props: { action: pendingAction } });
-      await cancelWrap.find('[data-testid="action-reason-input"]').setValue("No longer needed");
-      await cancelWrap.find('[data-testid="action-cancel-btn"]').trigger("click");
-      await flushPromises();
-      expect(resolveSpy).toHaveBeenLastCalledWith("th_1", "act_1", "cancel", {
-        answered_by: "chat_user",
-        reason: "No longer needed",
-      });
-      expect(cancelWrap.find('[data-testid="action-status"]').text()).toBe("cancelled");
-
-      // disabled prop locks all controls.
-      const disabledWrap = mount(ActionCard, {
-        props: { action: pendingAction, disabled: true },
-      });
-      expect(
-        (disabledWrap.find('[data-testid="action-approve-btn"]').element as HTMLButtonElement)
-          .disabled,
-      ).toBe(true);
-      expect(
-        (disabledWrap.find('[data-testid="action-deny-btn"]').element as HTMLButtonElement)
-          .disabled,
-      ).toBe(true);
-      expect(
-        (disabledWrap.find('[data-testid="action-cancel-btn"]').element as HTMLButtonElement)
-          .disabled,
-      ).toBe(true);
-
-      // KapyApiError surfaces inside card.
-      resolveSpy.mockRejectedValueOnce(new KapyApiError(409, "conflict", "Already resolved"));
-      const errWrap = mount(ActionCard, { props: { action: pendingAction } });
-      await errWrap.find('[data-testid="action-approve-btn"]').trigger("click");
-      await flushPromises();
-      expect(errWrap.find('[data-testid="action-submit-error"]').text()).toContain(
-        "Already resolved",
-      );
-      expect(errWrap.find('[data-testid="action-status"]').text()).toBe("pending");
-    });
-
-    it("preserves in-progress JSON edits and optimistic resolved status across fresh identical action prop objects", async () => {
-      vi.spyOn(kapyApi, "resolveThreadAction").mockResolvedValue({ status: "approved" });
-
-      const wrapper = mount(ActionCard, { props: { action: { ...pendingAction } } });
-      const edited = JSON.stringify({ command: "echo safe", dry_run: true }, null, 2);
-      await wrapper.find('[data-testid="action-args-textarea"]').setValue(edited);
-
-      // Parent re-renders with a cloned object reference carrying the same prop values.
-      await wrapper.setProps({
-        action: {
-          ...pendingAction,
-          validated_args: { ...pendingAction.validated_args },
-        },
-      });
-      expect(
-        (wrapper.find('[data-testid="action-args-textarea"]').element as HTMLTextAreaElement)
-          .value,
-      ).toBe(edited);
-
-      // Resolve locally, then re-render with unchanged incoming pending prop -> must stay approved.
-      await wrapper.find('[data-testid="action-approve-btn"]').trigger("click");
-      await flushPromises();
-      expect(wrapper.find('[data-testid="action-status"]').text()).toBe("approved");
-
-      await wrapper.setProps({ action: { ...pendingAction } });
-      expect(wrapper.find('[data-testid="action-status"]').text()).toBe("approved");
     });
   });
 
@@ -581,27 +460,15 @@ describe("Kapy Vue components and views", () => {
   // -------------------------------------------------------------------------
 
   describe("ThreadInspector", () => {
-    it("shows config drift when hashes diverge, hides drift when matching, and counts only pending actions", () => {
+    it("shows config drift when hashes diverge, hides drift when matching, and renders M:N channel memberships", () => {
       const agent = makeAgent({ id: "agt_1", active_snapshot_hash: "sha256_new_999" });
       const drifted = makeThread({
         thread_id: "th_drift",
         status: "idle",
         last_config_hash: "sha256_old_111",
-        pending_actions: [
-          {
-            action_id: "a1",
-            thread_id: "th_drift",
-            tool_name: "exec",
-            validated_args: {},
-            status: "pending",
-          },
-          {
-            action_id: "a2",
-            thread_id: "th_drift",
-            tool_name: "exec",
-            validated_args: {},
-            status: "executed",
-          },
+        channel_memberships: [
+          { channel_id: "ch_1", role: "member", auto_wake: true, last_consumed_seq: 5 },
+          { channel_id: "ch_2", role: "observer", auto_wake: false, last_consumed_seq: 1 },
         ],
       });
       const synced = makeThread({
@@ -617,18 +484,26 @@ describe("Kapy Vue components and views", () => {
       const cards = wrapper.findAll('[data-testid="inspector-thread-card"]');
       expect(cards).toHaveLength(2);
       expect(cards[0].find('[data-testid="config-drift-badge"]').exists()).toBe(true);
-      expect(cards[0].find('[data-testid="thread-pending-count"]').text()).toContain(
-        "pending_actions=1",
-      );
+      expect(cards[0].findAll('[data-testid="thread-membership-item"]')).toHaveLength(2);
+      expect(cards[0].text()).toContain("ch_2");
       expect(cards[1].find('[data-testid="config-drift-badge"]').exists()).toBe(false);
       expect(cards[1].find('[data-testid="thread-status-badge"]').text()).toBe("interrupted");
     });
 
-    it("executes compact, rebuild-context, unmount, archive, and durable events fetch; archived/readOnly keeps Events readable", async () => {
+    it("executes auto_wake toggle, Leave channel, compact, rebuild-context, unmount, archive, and durable events fetch; archived/readOnly keeps Events readable", async () => {
       const compactSpy = vi.spyOn(kapyApi, "compactThread").mockResolvedValue({});
       const rebuildSpy = vi.spyOn(kapyApi, "rebuildThreadContext").mockResolvedValue({});
       const archiveSpy = vi.spyOn(kapyApi, "archiveThread").mockResolvedValue({});
       const unmountSpy = vi.spyOn(kapyApi, "unmountThreadMachine").mockResolvedValue({});
+      const upsertMemberSpy = vi.spyOn(kapyApi, "upsertChannelMember").mockResolvedValue({
+        channel_id: "ch_1",
+        actor_kind: "thread",
+        actor_id: "th_1",
+        role: "member",
+        auto_wake: false,
+        last_consumed_seq: 2,
+      });
+      const deleteMemberSpy = vi.spyOn(kapyApi, "deleteChannelMember").mockResolvedValue({});
       const eventsSpy = vi
         .spyOn(kapyApi, "listThreadEvents")
         .mockResolvedValue([{ seq: 1, event_type: "turn_started" }]);
@@ -651,6 +526,20 @@ describe("Kapy Vue components and views", () => {
         props: { threads: [thread], agents: [makeAgent()] },
       });
 
+      const autoWakeCheckbox = wrapper.find('[data-testid="membership-auto-wake-toggle"]');
+      await autoWakeCheckbox.setValue(false);
+      await flushPromises();
+      expect(upsertMemberSpy).toHaveBeenCalledWith("ch_1", {
+        actor_kind: "thread",
+        actor_id: "th_1",
+        role: "member",
+        auto_wake: false,
+      });
+
+      await wrapper.find('[data-testid="membership-leave-btn"]').trigger("click");
+      await flushPromises();
+      expect(deleteMemberSpy).toHaveBeenCalledWith("ch_1", "thread", "th_1");
+
       await wrapper.find('[data-testid="thread-compact-btn"]').trigger("click");
       await flushPromises();
       expect(compactSpy).toHaveBeenCalledWith("th_1");
@@ -666,7 +555,7 @@ describe("Kapy Vue components and views", () => {
       await wrapper.find('[data-testid="thread-archive-btn"]').trigger("click");
       await wrapper.find('[data-testid="thread-archive-confirm-btn"]').trigger("click");
       await flushPromises();
-      expect(archiveSpy).toHaveBeenCalledWith("th_1", { cascade_channel: false });
+      expect(archiveSpy).toHaveBeenCalledWith("th_1");
 
       // Archived thread disables mutations but Events button remains enabled and readable.
       await wrapper.setProps({
@@ -700,9 +589,8 @@ describe("Kapy Vue components and views", () => {
         message_id: "msg_u1",
         seq: 1,
         channel_id: "ch_1",
-        message_kind: "chat" as const,
         from: { kind: "user", id: "chat_user" },
-        to: { kind: "channel", id: "ch_1" },
+        mentions: ["thread:th_1"],
         origin: "user" as const,
         content: { text: "Run check" },
       };
@@ -710,9 +598,8 @@ describe("Kapy Vue components and views", () => {
         message_id: "msg_a2",
         seq: 2,
         channel_id: "ch_1",
-        message_kind: "chat" as const,
         from: { kind: "thread", id: "th_1" },
-        to: { kind: "channel", id: "ch_1" },
+        mentions: ["user:chat_user"],
         origin: "automation" as const,
         causation_id: "msg_u1",
         content: { text: "Done" },
@@ -787,7 +674,13 @@ describe("Kapy Vue components and views", () => {
         makeRg({ resource_group_id: rgId }),
       );
       vi.spyOn(kapyApi, "getThread").mockResolvedValue(
-        makeThread({ thread_id: "th_2", channel_id: "ch_2", resource_group_id: "rg_2" }),
+        makeThread({
+          thread_id: "th_2",
+          resource_group_id: "rg_2",
+          channel_memberships: [
+            { channel_id: "ch_2", role: "member", auto_wake: true, last_consumed_seq: 0 },
+          ],
+        }),
       );
 
       const router = createKapyRouter(createMemoryHistory());
@@ -827,7 +720,7 @@ describe("Kapy Vue components and views", () => {
       expect(unsubscribeSpy).toHaveBeenCalledWith("channel:ch_2");
     });
 
-    it("drives MessageTimeline, turn-attached ExecutionSteps, inline ActionCards (nested & flat), multi-agent Cancel controls, and revoked banner from a real KapyStreamClient", async () => {
+    it("drives homogeneous MessageTimeline with mention chips & mention filter, turn-attached ExecutionSteps, multi-agent Cancel controls, and revoked banner from a real KapyStreamClient", async () => {
       const sockets: FakeWebSocket[] = [];
       const realStream = new KapyStreamClient({
         url: "ws://localhost/api/stream",
@@ -852,9 +745,27 @@ describe("Kapy Vue components and views", () => {
       vi.spyOn(kapyApi, "getChannel").mockResolvedValue(
         makeChannel({
           members: [
-            { actor_kind: "user", actor_id: "chat_user", role: "chat_user" },
-            { actor_kind: "thread", actor_id: "th_1", role: "member" },
-            { actor_kind: "thread", actor_id: "th_2", role: "member" },
+            {
+              actor_kind: "user",
+              actor_id: "chat_user",
+              role: "member",
+              auto_wake: false,
+              last_consumed_seq: 0,
+            },
+            {
+              actor_kind: "thread",
+              actor_id: "th_1",
+              role: "member",
+              auto_wake: true,
+              last_consumed_seq: 0,
+            },
+            {
+              actor_kind: "thread",
+              actor_id: "th_2",
+              role: "member",
+              auto_wake: true,
+              last_consumed_seq: 0,
+            },
           ],
         }),
       );
@@ -867,7 +778,6 @@ describe("Kapy Vue components and views", () => {
           profile_id: tid === "th_1" ? "agt_1" : "agt_2",
         }),
       );
-      vi.spyOn(kapyApi, "resolveThreadAction").mockResolvedValue({ status: "approved" });
 
       const router = createKapyRouter(createMemoryHistory());
       await router.push("/channels/ch_1");
@@ -880,7 +790,7 @@ describe("Kapy Vue components and views", () => {
       ws.triggerOpen();
       ws.triggerMessage({ type: "auth_ok" });
 
-      // 1. Replay chat message + nested action_card + flat action_card + execution_step.
+      // 1. Replay homogeneous messages (with persisted mentions) + execution_step.
       ws.triggerMessage({
         type: "replay_event",
         sub_id: "channel:ch_1",
@@ -889,9 +799,8 @@ describe("Kapy Vue components and views", () => {
           message_id: "msg_1",
           seq: 1,
           channel_id: "ch_1",
-          message_kind: "chat",
           from: { kind: "thread", id: "th_1" },
-          to: { kind: "channel", id: "ch_1" },
+          mentions: ["user:chat_user"],
           origin: "automation",
           turn_id: "turn_1",
           content: { text: "Checked logs" },
@@ -913,48 +822,22 @@ describe("Kapy Vue components and views", () => {
           message_id: "msg_2",
           seq: 2,
           channel_id: "ch_1",
-          message_kind: "action_card",
-          from: { kind: "thread", id: "th_1" },
-          to: { kind: "channel", id: "ch_1" },
-          origin: "automation",
-          content: {
-            action: {
-              action_id: "act_nested",
-              thread_id: "th_1",
-              tool_name: "deploy_prod",
-              validated_args: { env: "prod" },
-              status: "pending",
-            },
-          },
-        },
-      });
-      ws.triggerMessage({
-        type: "replay_event",
-        sub_id: "channel:ch_1",
-        seq: 3,
-        event: {
-          message_id: "msg_3",
-          seq: 3,
-          channel_id: "ch_1",
-          message_kind: "action_card",
           from: { kind: "thread", id: "th_2" },
-          to: { kind: "channel", id: "ch_1" },
+          mentions: ["thread:th_1"],
           origin: "automation",
-          content: {
-            action_id: "act_flat",
-            thread_id: "th_2",
-            tool_name: "restart_db",
-            validated_args: { force: false },
-            status: "pending",
-          },
+          content: { text: "Handing over to BotA" },
         },
       });
-      ws.triggerMessage({ type: "replay_end", sub_id: "channel:ch_1", last_seq: 3 });
+      ws.triggerMessage({ type: "replay_end", sub_id: "channel:ch_1", last_seq: 2 });
       await flushPromises();
 
-      // ExecutionSteps renders INSIDE the matching timeline message and expands to show payload.
+      // ExecutionSteps renders INSIDE the matching timeline message, and mention chips render.
       const messages = wrapper.findAll('[data-testid="timeline-message"]');
-      expect(messages).toHaveLength(3);
+      expect(messages).toHaveLength(2);
+      expect(messages[0].find('[data-testid="message-mention-chip"]').text()).toContain(
+        "@user:chat_user",
+      );
+      expect(messages[1].find('[data-testid="message-mention-chip"]').text()).toContain("BotA");
       const attachedSteps = messages[0].find('[data-testid="execution-steps"]');
       expect(attachedSteps.exists()).toBe(true);
       await attachedSteps.find('[data-testid="execution-steps-toggle"]').trigger("click");
@@ -962,34 +845,28 @@ describe("Kapy Vue components and views", () => {
         "fetch_logs",
       );
 
-      // Both nested and flat action cards rendered.
-      const cards = wrapper.findAll('[data-testid="action-card"]');
-      expect(cards).toHaveLength(2);
-
-      // Edit flat card JSON and approve nested card, then stream ephemeral_delta + live_event:
-      // neither edits nor resolved status may be wiped!
-      const flatEditedJson = JSON.stringify({ force: true }, null, 2);
-      await cards[1].find('[data-testid="action-args-textarea"]').setValue(flatEditedJson);
-      await cards[0].find('[data-testid="action-approve-btn"]').trigger("click");
-      await flushPromises();
-      expect(cards[0].find('[data-testid="action-status"]').text()).toBe("approved");
+      // Timeline mentioned_actor filter narrows visible messages and clears cleanly.
+      await wrapper
+        .find('[data-testid="timeline-mentioned-actor-select"]')
+        .setValue("user:chat_user");
+      expect(wrapper.findAll('[data-testid="timeline-message"]')).toHaveLength(1);
+      await wrapper.find('[data-testid="timeline-mentioned-actor-select"]').setValue("");
+      expect(wrapper.findAll('[data-testid="timeline-message"]')).toHaveLength(2);
 
       // Multi-agent channel with idle activeThreads:
       // 1) In-flight execution_step carrying BOTH an uncommitted turn_id AND an already-committed
-      //    user prompt's causation_message_id MUST stay in "In-flight execution steps" (NOT attach
-      //    to the triggering prompt) and immediately surface Cancel / Force Stop controls even
-      //    before text deltas start.
+      //    user prompt's causation_message_id MUST stay in "In-flight execution steps" and
+      //    immediately surface Cancel / Force Stop controls.
       ws.triggerMessage({
         type: "live_event",
         sub_id: "channel:ch_1",
-        seq: 4,
+        seq: 3,
         event: {
           message_id: "msg_user_prompt",
-          seq: 4,
+          seq: 3,
           channel_id: "ch_1",
-          message_kind: "chat",
           from: { kind: "user", id: "chat_user" },
-          to: { kind: "channel", id: "ch_1" },
+          mentions: ["thread:th_2"],
           origin: "user",
           content: { text: "Run the query" },
         },
@@ -1032,19 +909,17 @@ describe("Kapy Vue components and views", () => {
         "Streaming answer...",
       );
 
-      // 3) Live event finishes turn_live: draft clears, tool step attaches to committed reply,
-      //    and flat card edit & nested approval remain intact!
+      // 3) Live event finishes turn_live: draft clears and tool step attaches to committed reply.
       ws.triggerMessage({
         type: "live_event",
         sub_id: "channel:ch_1",
-        seq: 5,
+        seq: 4,
         event: {
-          message_id: "msg_5",
-          seq: 5,
+          message_id: "msg_4",
+          seq: 4,
           channel_id: "ch_1",
-          message_kind: "chat",
           from: { kind: "thread", id: "th_2" },
-          to: { kind: "channel", id: "ch_1" },
+          mentions: [],
           origin: "automation",
           turn_id: "turn_live",
           causation_id: "msg_user_prompt",
@@ -1057,11 +932,6 @@ describe("Kapy Vue components and views", () => {
       expect(
         msgsAfterTurn[msgsAfterTurn.length - 1].find('[data-testid="execution-steps"]').exists(),
       ).toBe(true);
-      expect(
-        (cards[1].find('[data-testid="action-args-textarea"]').element as HTMLTextAreaElement)
-          .value,
-      ).toBe(flatEditedJson);
-      expect(cards[0].find('[data-testid="action-status"]').text()).toBe("approved");
 
       // Revoked error frame renders revoked banner.
       ws.triggerMessage({
@@ -1078,7 +948,7 @@ describe("Kapy Vue components and views", () => {
       realStream.disconnect();
     });
 
-    it("delivers full envelopes with steer (when=now), direct thread target, broadcast withdraw, and cooperative/force cancel", async () => {
+    it("delivers homogeneous envelopes with canonical top-level mentions, tracks withdraw from woken_thread_ids, surfaces blocked_threads, and runs cooperative/force cancel", async () => {
       const subState = makeSubState("ch_1");
       vi.spyOn(kapyStream, "subscribe").mockReturnValue(subState);
       vi.spyOn(kapyStream, "unsubscribe").mockImplementation(() => undefined);
@@ -1091,9 +961,27 @@ describe("Kapy Vue components and views", () => {
         makeChannel({
           dispatch_policy: "broadcast",
           members: [
-            { actor_kind: "user", actor_id: "chat_user", role: "chat_user" },
-            { actor_kind: "thread", actor_id: "th_1", role: "member" },
-            { actor_kind: "thread", actor_id: "th_2", role: "member" },
+            {
+              actor_kind: "user",
+              actor_id: "chat_user",
+              role: "member",
+              auto_wake: false,
+              last_consumed_seq: 0,
+            },
+            {
+              actor_kind: "thread",
+              actor_id: "th_1",
+              role: "member",
+              auto_wake: true,
+              last_consumed_seq: 0,
+            },
+            {
+              actor_kind: "thread",
+              actor_id: "th_2",
+              role: "member",
+              auto_wake: true,
+              last_consumed_seq: 0,
+            },
           ],
         }),
       );
@@ -1107,7 +995,18 @@ describe("Kapy Vue components and views", () => {
       );
       const deliverSpy = vi
         .spyOn(kapyApi, "deliverChannelMessage")
-        .mockResolvedValue({ message_id: "msg_sent" });
+        .mockResolvedValueOnce({ message_id: "msg_sent_1", woken_thread_ids: ["th_1"] })
+        .mockResolvedValueOnce({
+          message_id: "msg_sent_2",
+          woken_thread_ids: ["th_1", "th_2"],
+        })
+        .mockResolvedValueOnce({
+          message_id: "msg_sent_3",
+          woken_thread_ids: [],
+          blocked_threads: [
+            { thread_id: "th_2", reason: "auto_wake_exhausted", remaining_credits: 0 },
+          ],
+        });
       const withdrawSpy = vi.spyOn(kapyApi, "withdrawThreadInput").mockResolvedValue({});
       const cancelSpy = vi.spyOn(kapyApi, "cancelThread").mockResolvedValue({});
 
@@ -1118,44 +1017,49 @@ describe("Kapy Vue components and views", () => {
       const wrapper = mount(ChannelsView, { global: { plugins: [router] } });
       await flushPromises();
 
-      // 1. Channel-bus steer (when: "now") with @mention chip -> verifies full envelope.
+      // Composer never renders legacy target dropdown.
+      expect(wrapper.find('[data-testid="composer-target-select"]').exists()).toBe(false);
+
+      // 1. Steer (when: "now") with @mention chip -> verifies canonical envelope without message_kind/to/content.mentions.
       await wrapper.findAll('[data-testid="mention-chip"]')[0].trigger("click");
       await wrapper.find('[data-testid="composer-textarea"]').setValue("@th_1 steer mid-turn");
       await wrapper.find('[data-testid="composer-form"]').trigger("submit");
       await flushPromises();
 
       expect(deliverSpy).toHaveBeenCalledTimes(1);
-      expect(deliverSpy.mock.calls[0][1]).toMatchObject({
-        message_kind: "chat",
+      const firstPayload = deliverSpy.mock.calls[0][1];
+      expect(firstPayload).toMatchObject({
         from: { kind: "user", id: "chat_user", display_name: "chat_user" },
-        to: { kind: "channel", id: "ch_1" },
         origin: "user",
         when: "now",
-        mentions: ["th_1"],
-        content: { text: "@th_1 steer mid-turn", mentions: ["th_1"] },
+        mentions: ["thread:th_1"],
+        content: { text: "@th_1 steer mid-turn" },
       });
-      const firstInputId = deliverSpy.mock.calls[0][1].input_id;
+      expect("message_kind" in firstPayload).toBe(false);
+      expect("to" in firstPayload).toBe(false);
+      expect("mentions" in firstPayload.content).toBe(false);
       await wrapper.find('[data-testid="withdraw-input-btn"]').trigger("click");
       await flushPromises();
-      expect(withdrawSpy).toHaveBeenCalledWith("th_1", { input_id: firstInputId });
+      expect(withdrawSpy).toHaveBeenCalledWith("th_1", { input_id: firstPayload.input_id });
 
-      // 2. Broadcast delivery without mentions populates Withdraw for all member threads.
+      // 2. Broadcast delivery populates Withdraw strictly from woken_thread_ids.
       await wrapper.find('[data-testid="composer-textarea"]').setValue("everyone check status");
       await wrapper.find('[data-testid="composer-form"]').trigger("submit");
       await flushPromises();
       expect(wrapper.findAll('[data-testid="withdraw-input-btn"]')).toHaveLength(2);
 
-      // 3. Direct thread target with interrupt timing.
-      await wrapper.find('[data-testid="composer-target-select"]').setValue("thread:th_2");
+      // 3. Interrupt timing + blocked_threads banner display.
       await wrapper.find('[data-testid="composer-when-select"]').setValue("interrupt");
-      await wrapper.find('[data-testid="composer-textarea"]').setValue("direct urgent task");
+      await wrapper.find('[data-testid="composer-textarea"]').setValue("urgent check");
       await wrapper.find('[data-testid="composer-form"]').trigger("submit");
       await flushPromises();
       expect(deliverSpy.mock.calls[2][1]).toMatchObject({
-        to: { kind: "thread", id: "th_2" },
         when: "interrupt",
-        content: { text: "direct urgent task" },
+        content: { text: "urgent check" },
       });
+      expect(wrapper.find('[data-testid="blocked-threads-banner"]').text()).toContain(
+        "auto_wake_exhausted",
+      );
 
       // 4. Cooperative and Force cancel target running threads.
       await wrapper.find('[data-testid="cancel-cooperative-btn"]').trigger("click");
@@ -1172,7 +1076,7 @@ describe("Kapy Vue components and views", () => {
       });
     });
 
-    it("supports Quick Message Search and bookmark RG filter, inline rename, and active bookmark deletion redirect", async () => {
+    it("supports Quick Message Search with mentioned_actor filter and bookmark RG filter, inline rename, and active bookmark deletion redirect", async () => {
       const subState = makeSubState("ch_1");
       vi.spyOn(kapyStream, "subscribe").mockReturnValue(subState);
       vi.spyOn(kapyStream, "unsubscribe").mockImplementation(() => undefined);
@@ -1196,9 +1100,8 @@ describe("Kapy Vue components and views", () => {
           message_id: "m_hit",
           seq: 9,
           channel_id: "ch_2",
-          message_kind: "chat",
           from: { kind: "user", id: "chat_user" },
-          to: { kind: "channel", id: "ch_2" },
+          mentions: ["user:chat_user"],
           origin: "user",
           content: { text: "deploy finished" },
         },
@@ -1219,16 +1122,17 @@ describe("Kapy Vue components and views", () => {
       await wrapper.find('[data-testid="rg-filter-select"]').setValue("rg_1");
       expect(wrapper.findAll('[data-testid="bookmark-item"]')).toHaveLength(1);
 
-      // Quick Message Search enforces >= 1 message_kind and navigates on result click.
-      await wrapper.find('[data-testid="search-kind-action_card"]').trigger("change");
-      await wrapper.find('[data-testid="search-kind-chat"]').trigger("change"); // blocked (last kind)
+      // Quick Message Search forwards optional mentioned_actor and navigates on result click.
+      await wrapper
+        .find('[data-testid="search-mentioned-actor-select"]')
+        .setValue("user:chat_user");
       await wrapper.find('[data-testid="message-search-input"]').setValue("deploy");
       await wrapper.find('[data-testid="message-search-form"]').trigger("submit");
       await flushPromises();
       expect(searchSpy).toHaveBeenCalledWith({
         query: "deploy",
         resource_group_ids: ["rg_1"],
-        message_kinds: ["chat"],
+        mentioned_actor: "user:chat_user",
         limit: 20,
       });
 
@@ -1252,28 +1156,19 @@ describe("Kapy Vue components and views", () => {
       expect(router.currentRoute.value.params.channelId).toBe("ch_1");
     });
 
-    it("reverts dispatch_policy on PATCH failure, locks channel & inline ActionCards on Archive, resets cursor on cursor_expired, and cleans up on RG tombstone", async () => {
+    it("reverts dispatch_policy on PATCH failure, locks composer on Archive, resets cursor on cursor_expired, and cleans up on RG tombstone", async () => {
       const subState = makeSubState("ch_1");
       subState.records = [
         {
           seq: 1,
           event: {
-            message_id: "msg_act",
+            message_id: "msg_1",
             seq: 1,
             channel_id: "ch_1",
-            message_kind: "action_card",
             from: { kind: "thread", id: "th_1" },
-            to: { kind: "channel", id: "ch_1" },
+            mentions: [],
             origin: "automation",
-            content: {
-              action: {
-                action_id: "act_1",
-                thread_id: "th_1",
-                tool_name: "exec",
-                validated_args: { command: "ls" },
-                status: "pending",
-              },
-            },
+            content: { text: "Ready to review." },
           },
         },
       ];
@@ -1336,7 +1231,7 @@ describe("Kapy Vue components and views", () => {
       expect(resetCursorSpy).toHaveBeenCalledWith("channel:ch_1", 0);
       subState.error = null;
 
-      // Archive Channel locks both composer and inline ActionCard controls.
+      // Archive Channel locks composer while keeping history readable.
       await wrapper.find('[data-testid="archive-channel-btn"]').trigger("click");
       await wrapper.find('[data-testid="archive-channel-confirm-btn"]').trigger("click");
       await flushPromises();
@@ -1345,10 +1240,7 @@ describe("Kapy Vue components and views", () => {
         (wrapper.find('[data-testid="composer-textarea"]').element as HTMLTextAreaElement)
           .disabled,
       ).toBe(true);
-      expect(
-        (wrapper.find('[data-testid="action-approve-btn"]').element as HTMLButtonElement)
-          .disabled,
-      ).toBe(true);
+      expect(wrapper.find('[data-testid="timeline-retired-banner"]').exists()).toBe(true);
 
       // RG Tombstone resets filtered RG to "all", unsubscribes, and redirects to ch_2.
       await wrapper.find('[data-testid="rg-filter-select"]').setValue("rg_1");
@@ -1364,7 +1256,7 @@ describe("Kapy Vue components and views", () => {
       expect(router.currentRoute.value.params.channelId).toBe("ch_2");
     });
 
-    it("creates single-agent channel with new RG (patching default_responder) and multi-agent channel in existing RG (without patching default_responder)", async () => {
+    it("creates single-agent and multi-agent orthogonal channels, and exercises both AddMemberModal modes (Create Thread & Attach existing actor)", async () => {
       vi.spyOn(kapyStream, "subscribe").mockImplementation((o) => makeSubState(o.target.id));
       vi.spyOn(kapyStream, "unsubscribe").mockImplementation(() => undefined);
 
@@ -1387,6 +1279,17 @@ describe("Kapy Vue components and views", () => {
         .mockResolvedValueOnce(makeThread({ thread_id: "th_m2" }))
         .mockResolvedValue(makeThread({ thread_id: "th_added" }));
       const patchChSpy = vi.spyOn(kapyApi, "patchChannel").mockResolvedValue(makeChannel());
+      const listRgThreadsSpy = vi
+        .spyOn(kapyApi, "listResourceGroupThreads")
+        .mockResolvedValue([makeThread({ thread_id: "th_existing_in_rg" })]);
+      const upsertMemberSpy = vi.spyOn(kapyApi, "upsertChannelMember").mockResolvedValue({
+        channel_id: "ch_multi",
+        actor_kind: "thread",
+        actor_id: "th_peer_rg",
+        role: "member",
+        auto_wake: false,
+        last_consumed_seq: 0,
+      });
       vi.spyOn(kapyApi, "getChannel").mockImplementation(async (id) =>
         makeChannel({ channel_id: id, resource_group_id: "rg_new" }),
       );
@@ -1400,7 +1303,7 @@ describe("Kapy Vue components and views", () => {
       const wrapper = mount(ChannelsView, { global: { plugins: [router] } });
       await flushPromises();
 
-      // Flow 1: New RG + 1 agent -> patches default_responder.
+      // Flow 1: New RG + 1 agent -> creates writable workbench user member + patches default_responder.
       listBmSpy.mockResolvedValue([
         makeBookmark({ channel_id: "ch_single", resource_group_id: "rg_new", title: "Release Room" }),
       ]);
@@ -1414,7 +1317,7 @@ describe("Kapy Vue components and views", () => {
         resource_group_id: "rg_new",
         title: "Release Room",
         dispatch_policy: "mention_only",
-        members: [{ actor_kind: "user", actor_id: "chat_user", role: "chat_user" }],
+        members: [{ actor_kind: "user", actor_id: "chat_user", role: "member" }],
       });
       expect(patchChSpy).toHaveBeenCalledWith("ch_single", { default_responder: "th_single" });
 
@@ -1432,30 +1335,54 @@ describe("Kapy Vue components and views", () => {
       expect(createThSpy).toHaveBeenCalledTimes(3);
       expect(createThSpy).toHaveBeenNthCalledWith(1, {
         resource_group_id: "rg_new",
-        channel_id: "ch_single",
-        channel_role: "member",
         profile_id: "agt_1",
         harness_config: { type: "pydantic_ai" },
+        channel_memberships: [
+          { channel_id: "ch_single", role: "member", auto_wake: true },
+        ],
       });
       expect(createThSpy).toHaveBeenNthCalledWith(3, {
         resource_group_id: "rg_new",
-        channel_id: "ch_multi",
-        channel_role: "member",
         profile_id: "agt_2",
         harness_config: { type: "oar" },
+        channel_memberships: [
+          { channel_id: "ch_multi", role: "member", auto_wake: true },
+        ],
       });
 
-      // Also verify "+ Add Agent Member" modal adds a member thread with structured harness_config.
+      // Flow 3: AddMemberModal mode 1 (Create new Agent Thread with channel_memberships).
       await wrapper.find('[data-testid="add-member-btn"]').trigger("click");
+      await flushPromises();
+      expect(listRgThreadsSpy).toHaveBeenCalledWith("rg_new");
       await wrapper.find('[data-testid="add-member-form"]').trigger("submit");
       await flushPromises();
       expect(createThSpy).toHaveBeenCalledTimes(4);
       expect(createThSpy).toHaveBeenLastCalledWith({
         resource_group_id: "rg_new",
-        channel_id: "ch_multi",
-        channel_role: "member",
         profile_id: "agt_1",
         harness_config: { type: "pydantic_ai" },
+        channel_memberships: [
+          { channel_id: "ch_multi", role: "member", auto_wake: true },
+        ],
+      });
+      expect(wrapper.find('[data-testid="add-member-modal"]').exists()).toBe(false);
+
+      // Flow 4: AddMemberModal mode 2 (Attach existing same-namespace thread with auto_wake=false).
+      await wrapper.find('[data-testid="add-member-btn"]').trigger("click");
+      await flushPromises();
+      await wrapper.find('[data-testid="add-member-mode-attach"]').setValue(true);
+      expect(wrapper.find('[data-testid="add-member-rg-threads"]').text()).toContain(
+        "th_existing_in_rg",
+      );
+      await wrapper.find('[data-testid="add-member-actor-id-input"]').setValue("th_peer_rg");
+      await wrapper.find('[data-testid="add-member-auto-wake-checkbox"]').setValue(false);
+      await wrapper.find('[data-testid="add-member-form"]').trigger("submit");
+      await flushPromises();
+      expect(upsertMemberSpy).toHaveBeenCalledWith("ch_multi", {
+        actor_kind: "thread",
+        actor_id: "th_peer_rg",
+        role: "member",
+        auto_wake: false,
       });
       expect(wrapper.find('[data-testid="add-member-modal"]').exists()).toBe(false);
     });
@@ -1540,7 +1467,15 @@ describe("Kapy Vue components and views", () => {
         return makeChannel({
           channel_id: cid,
           resource_group_id: cid === "ch_1" ? "rg_1" : "rg_2",
-          members: [{ actor_kind: "thread", actor_id: cid === "ch_1" ? "th_1" : "th_2", role: "member" }],
+          members: [
+            {
+              actor_kind: "thread",
+              actor_id: cid === "ch_1" ? "th_1" : "th_2",
+              role: "member",
+              auto_wake: true,
+              last_consumed_seq: 0,
+            },
+          ],
         });
       });
       vi.spyOn(kapyApi, "getBookmark").mockResolvedValue(
@@ -1628,7 +1563,6 @@ describe("Kapy Vue components and views", () => {
         ownership_mode: "managed",
         source: { kind: "snapshot", snapshot_id: "snap_e2b_v1" },
         access_mode: "concurrent",
-        allow_cross_group_mount: false,
         options: {
           machine_profile: {
             profile_id: "mp_e2b",

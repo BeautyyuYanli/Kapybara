@@ -3,15 +3,16 @@
 Covers:
 - 4-state ``TurnStreamFilter`` (``HEADER_BUFFERING``, ``STREAMING_AUTHORIZED``,
   ``SILENT_SUPPRESS``, ``VIOLATION_HOLD``), newline preservation across chunk
-  boundaries on ``VIOLATION_HOLD``, 128-byte UTF-8 header bound,
-  ``implicit_default_recipient`` strict eligibility and fast release, and
-  ``StagedDraft`` zero-rewrite recovery capture.
+  boundaries on ``VIOLATION_HOLD``, 128-byte UTF-8 header bound, optional
+  single-channel ``default_channel_id`` fast release, rejection of non-channel
+  ``@to:`` targets, and ``StagedDraft`` zero-rewrite recovery capture.
 - ``EgressGate`` 4-state ``TurnEgressState`` lifecycle, ``router.redis``
   fallback inheritance, bounded LRU eviction (including staged draft cleanup),
-  ephemeral-only text deltas, draft staging/discard/validation/size limits, and
-  idempotent ``abort_turn`` broadcasting.
-- Mention token extraction and ``ChannelMessage`` / ``ThreadEvent`` wire
-  serializers.
+  dual channel+thread ephemeral text deltas, ``reset_draft`` / ``abort_turn``
+  fan-out across ``streamed_channel_ids``, draft staging/discard/validation/size
+  limits, and idempotent ``abort_turn`` broadcasting.
+- All-member ``@mention`` resolution (compact + unique bare ``actor_id``, never
+  ``profile_id``) and ``ChannelMessage`` / ``ThreadEvent`` wire serializers.
 """
 
 from __future__ import annotations
@@ -23,19 +24,17 @@ from typing import Any
 import pytest
 
 from kaly.egress import (
-    ActorRef,
     EgressGate,
     FirstLineFilterState,
     MessageRouter,
     TurnEgressState,
     TurnStreamFilter,
-    is_implicit_default_eligible,
     serialize_channel_message,
     serialize_thread_event,
 )
-from kaly.egress.router import _extract_mentions
+from kaly.egress.router import _resolve_mentions_against_members
 from kaly.storage.errors import ConflictError, NotFoundError
-from kaly.storage.models import ChannelMember, ChannelMessage, Thread, ThreadEvent
+from kaly.storage.models import ChannelMember, ChannelMessage, ThreadEvent
 from kaly.storage.redis import channel_stream_key, thread_events_key
 
 
@@ -54,16 +53,15 @@ class _FakeRedis:
 
 
 # ---------------------------------------------------------------------------
-# 1. TurnStreamFilter (4-state first-line addressing filter)
+# 1. TurnStreamFilter (4-state first-line channel-only addressing filter)
 # ---------------------------------------------------------------------------
 
 
-def test_stream_filter_strict_addressed_strips_header_and_streams_body() -> None:
-    target = ActorRef(kind="channel", id="ch_1")
+def test_stream_filter_explicit_header_strips_header_and_streams_body() -> None:
     flt = TurnStreamFilter(
         turn_id="turn_1",
-        authorized_targets=[target],
-        addressing_mode="strict_addressed",
+        authorized_channel_ids=["ch_1"],
+        default_channel_id=None,
     )
 
     # Leading whitespace and partial header chunks must buffer silently.
@@ -72,11 +70,11 @@ def test_stream_filter_strict_addressed_strips_header_and_streams_body() -> None
     assert flt.feed("@to: ch") == ""
     assert flt.state == FirstLineFilterState.HEADER_BUFFERING
 
-    # Once newline arrives with authorized target, header is stripped and body emits.
+    # Once newline arrives with authorized channel, header is stripped and body emits.
     out = flt.feed("annel:ch_1\nHello ")
     assert out == "Hello "
     assert flt.state == FirstLineFilterState.STREAMING_AUTHORIZED
-    assert flt.target == target
+    assert flt.target_channel_id == "ch_1"
 
     assert flt.feed("world!") == "world!"
     assert flt.finish() == ""
@@ -87,7 +85,7 @@ def test_stream_filter_strict_addressed_strips_header_and_streams_body() -> None
 def test_stream_filter_done_suppresses_and_detects_unexpected_trailing_body() -> None:
     flt_clean = TurnStreamFilter(
         turn_id="turn_done_ok",
-        authorized_targets=["channel:ch_1"],
+        authorized_channel_ids=["ch_1"],
     )
     assert flt_clean.feed("  DONE  \n   \t ") == ""
     assert flt_clean.state == FirstLineFilterState.SILENT_SUPPRESS
@@ -96,14 +94,14 @@ def test_stream_filter_done_suppresses_and_detects_unexpected_trailing_body() ->
     assert flt_clean.staged_draft is None
 
     # DONE without trailing newline also suppresses cleanly at turn end.
-    flt_eof = TurnStreamFilter(turn_id="turn_done_eof", authorized_targets=["channel:ch_1"])
+    flt_eof = TurnStreamFilter(turn_id="turn_done_eof", authorized_channel_ids=["ch_1"])
     assert flt_eof.feed("DONE") == ""
     assert flt_eof.finish() == ""
     assert flt_eof.state == FirstLineFilterState.SILENT_SUPPRESS
     assert flt_eof.staged_draft is None
 
     # Unexpected non-whitespace content after DONE escalates to VIOLATION_HOLD on finish.
-    flt_dirty = TurnStreamFilter(turn_id="turn_done_dirty", authorized_targets=["channel:ch_1"])
+    flt_dirty = TurnStreamFilter(turn_id="turn_done_dirty", authorized_channel_ids=["ch_1"])
     assert flt_dirty.feed("DONE\nActually wait") == ""
     assert flt_dirty.feed(" here is more") == ""
     assert flt_dirty.finish() == ""
@@ -119,6 +117,7 @@ def test_stream_filter_done_suppresses_and_detects_unexpected_trailing_body() ->
         (["Hello without header\nBody"], "missing_addressing_header"),
         (["Summary:\n", "- item 1\n"], "missing_addressing_header"),
         (["@to: channel:unauth\n", "Secret line\n"], "unauthorized_target"),
+        (["@to: thread:th_2\n", "No direct thread egress\n"], "unauthorized_target"),
         (["@to:   \nEmpty target"], "invalid_addressing_header"),
         (["A" * 130, " more"], "header_exceeded_max_bytes"),
         # Multi-byte UTF-8: 45 * 3 bytes = 135 UTF-8 bytes > 128 bytes
@@ -131,8 +130,8 @@ def test_stream_filter_violation_hold_emits_zero_deltas_and_preserves_newlines(
 ) -> None:
     flt = TurnStreamFilter(
         turn_id="turn_v",
-        authorized_targets=["channel:ch_allowed"],
-        addressing_mode="strict_addressed",
+        authorized_channel_ids=["ch_allowed"],
+        default_channel_id=None,
     )
     emitted = "".join(flt.feed(chunk) for chunk in chunks)
     emitted += flt.finish()
@@ -146,20 +145,16 @@ def test_stream_filter_violation_hold_emits_zero_deltas_and_preserves_newlines(
     assert flt.staged_draft.content == "".join(chunks)
 
 
-def test_stream_filter_implicit_default_recipient_fast_release_and_safety() -> None:
-    default_target = ActorRef(kind="channel", id="ch_1on1")
-
+def test_stream_filter_default_channel_fast_release_and_safety() -> None:
     # 1. Plain response cannot start with @to: or DONE -> releases immediately without newline.
     flt = TurnStreamFilter(
         turn_id="t_imp_1",
-        authorized_targets=[default_target],
-        addressing_mode="implicit_default_recipient",
-        default_target=default_target,
-        implicit_default_eligible=True,
+        authorized_channel_ids=["ch_1on1"],
+        default_channel_id="ch_1on1",
     )
     assert flt.feed("H") == "H"
     assert flt.state == FirstLineFilterState.STREAMING_AUTHORIZED
-    assert flt.target == default_target
+    assert flt.target_channel_id == "ch_1on1"
     assert flt.feed("ello!") == "ello!"
     assert flt.finish() == ""
     assert flt.body == "Hello!"
@@ -167,111 +162,46 @@ def test_stream_filter_implicit_default_recipient_fast_release_and_safety() -> N
     # 2. Ambiguous prefix "DO" buffers until third char disproves "DONE".
     flt_prefix = TurnStreamFilter(
         turn_id="t_imp_2",
-        authorized_targets=[default_target],
-        addressing_mode="implicit_default_recipient",
-        default_target=default_target,
-        implicit_default_eligible=True,
+        authorized_channel_ids=["ch_1on1"],
+        default_channel_id="ch_1on1",
     )
     assert flt_prefix.feed("DO") == ""
     assert flt_prefix.state == FirstLineFilterState.HEADER_BUFFERING
     assert flt_prefix.feed("g") == "DOg"
     assert flt_prefix.state == FirstLineFilterState.STREAMING_AUTHORIZED
-    assert flt_prefix.target == default_target
+    assert flt_prefix.target_channel_id == "ch_1on1"
 
-    # 3. "DONE with task" disproves exact DONE on 'w' and streams to default_target.
+    # 3. "DONE with task" disproves exact DONE on 'w' and streams to default_channel_id.
     flt_done_sentence = TurnStreamFilter(
         turn_id="t_imp_3",
-        authorized_targets=[default_target],
-        addressing_mode="implicit_default_recipient",
-        default_target=default_target,
-        implicit_default_eligible=True,
+        authorized_channel_ids=["ch_1on1"],
+        default_channel_id="ch_1on1",
     )
     assert flt_done_sentence.feed("DONE ") == ""
     assert flt_done_sentence.feed("with task") == "DONE with task"
     assert flt_done_sentence.state == FirstLineFilterState.STREAMING_AUTHORIZED
 
-    # 4. Explicit unauthorized @to: MUST still enter VIOLATION_HOLD (never leak to human!).
+    # 4. Explicit unauthorized @to: MUST still enter VIOLATION_HOLD (never leak to default!).
     flt_unauth = TurnStreamFilter(
         turn_id="t_imp_4",
-        authorized_targets=[default_target],
-        addressing_mode="implicit_default_recipient",
-        default_target=default_target,
-        implicit_default_eligible=True,
+        authorized_channel_ids=["ch_1on1"],
+        default_channel_id="ch_1on1",
     )
     assert flt_unauth.feed("@to: thread:secret_sub\nInternal report") == ""
     assert flt_unauth.finish() == ""
     assert flt_unauth.state == FirstLineFilterState.VIOLATION_HOLD
     assert flt_unauth.violation_reason == "unauthorized_target"
 
-    # 5. If channel is NOT eligible (e.g. second thread joined), falls back to strict_addressed.
-    flt_escalated = TurnStreamFilter(
+    # 5. Multi-channel turns set default_channel_id=None -> explicit header required.
+    flt_multi = TurnStreamFilter(
         turn_id="t_imp_5",
-        authorized_targets=[default_target],
-        addressing_mode="implicit_default_recipient",
-        default_target=default_target,
-        implicit_default_eligible=False,
+        authorized_channel_ids=["ch_1", "ch_2"],
+        default_channel_id=None,
     )
-    assert flt_escalated.feed("Hello without header") == ""
-    assert flt_escalated.finish() == ""
-    assert flt_escalated.state == FirstLineFilterState.VIOLATION_HOLD
-    assert flt_escalated.violation_reason == "missing_addressing_header"
-
-
-def test_is_implicit_default_eligible_strict_topology_matrix() -> None:
-    def _m(kind: str, actor_id: str, role: str) -> ChannelMember:
-        return ChannelMember(channel_id="ch_1", actor_kind=kind, actor_id=actor_id, role=role)
-
-    # Pure 1:1: 1 active member Thread + 1 chat_user (+ optional observer / archived thread).
-    assert is_implicit_default_eligible(
-        [_m("thread", "th_1", "member"), _m("user", "u_1", "chat_user")],
-        active_thread_ids={"th_1"},
-    )
-    assert is_implicit_default_eligible(
-        [
-            _m("thread", "th_1", "member"),
-            _m("thread", "th_archived", "member"),
-            _m("user", "u_1", "chat_user"),
-            _m("user", "obs_1", "observer"),
-        ],
-        active_thread_ids={"th_1"},
-    )
-
-    # Any extra active Thread (member or direct subagent) disqualifies.
-    assert not is_implicit_default_eligible(
-        [
-            _m("thread", "th_1", "member"),
-            _m("thread", "th_sub", "direct"),
-            _m("user", "u_1", "chat_user"),
-        ],
-        active_thread_ids={"th_1", "th_sub"},
-    )
-    # external_sender edge disqualifies.
-    assert not is_implicit_default_eligible(
-        [
-            _m("thread", "th_1", "member"),
-            _m("user", "u_1", "chat_user"),
-            _m("thread", "th_ext", "external_sender"),
-        ],
-        active_thread_ids={"th_1"},
-    )
-    # 0 or 2 chat_users disqualifies.
-    assert not is_implicit_default_eligible(
-        [_m("thread", "th_1", "member")],
-        active_thread_ids={"th_1"},
-    )
-    assert not is_implicit_default_eligible(
-        [
-            _m("thread", "th_1", "member"),
-            _m("user", "u_1", "chat_user"),
-            _m("user", "u_2", "chat_user"),
-        ],
-        active_thread_ids={"th_1"},
-    )
-    # direct or moderator role for sole thread disqualifies.
-    assert not is_implicit_default_eligible(
-        [_m("thread", "th_1", "direct"), _m("user", "u_1", "chat_user")],
-        active_thread_ids={"th_1"},
-    )
+    assert flt_multi.feed("Hello without header") == ""
+    assert flt_multi.finish() == ""
+    assert flt_multi.state == FirstLineFilterState.VIOLATION_HOLD
+    assert flt_multi.violation_reason == "missing_addressing_header"
 
 
 # ---------------------------------------------------------------------------
@@ -302,8 +232,31 @@ async def test_egress_gate_inherits_router_redis_and_tracks_lru_eviction() -> No
                 "part_index": 1,
                 "delta": {"kind": "text_delta", "text": "Hello"},
             },
-        )
+        ),
+        (
+            thread_events_key("th_1"),
+            {
+                "type": "ephemeral_delta",
+                "channel_id": "ch_1",
+                "thread_id": "th_1",
+                "turn_id": "turn_1",
+                "part_index": 1,
+                "delta": {"kind": "text_delta", "text": "Hello"},
+            },
+        ),
     ]
+
+    # reset_draft fans out to thread stream and every streamed channel for this turn.
+    fake_redis.published.clear()
+    await gate.reset_draft("th_1", "turn_1", reason="tool_call_superseded")
+    assert [topic for topic, _ in fake_redis.published] == [
+        thread_events_key("th_1"),
+        channel_stream_key("ch_1"),
+    ]
+    assert fake_redis.published[0][1]["delta"] == {
+        "kind": "draft_reset",
+        "reason": "tool_call_superseded",
+    }
 
     assert gate.hold_for_tool("turn_1") == TurnEgressState.HOLDING_FOR_TOOL
     draft = gate.stage_draft("turn_1", "staged text", reason="missing_header")
@@ -313,19 +266,19 @@ async def test_egress_gate_inherits_router_redis_and_tracks_lru_eviction() -> No
     with pytest.raises(ValueError, match="max_draft_bytes"):
         gate.stage_draft("turn_1", "x" * 64)
 
-    # Can resume streaming after holding for tool.
-    assert await gate.emit_text_delta("ch_1", "th_1", "turn_1", " more") is True
+    # Can resume streaming to another channel after holding for tool.
+    assert await gate.emit_text_delta("ch_2", "th_1", "turn_1", " more") is True
     assert gate.get_turn_state("turn_1") == TurnEgressState.STREAMING_TEXT
 
-    # Abort clears staged drafts, publishes turn_aborted to channel & thread, and is idempotent.
+    # Abort clears staged drafts, publishes turn_aborted to thread & streamed channels, idempotent.
     fake_redis.published.clear()
-    assert await gate.abort_turn("ch_1", "th_1", "turn_1", "cancelled_by_user") == (
+    assert await gate.abort_turn("th_1", "turn_1", "cancelled_by_user") == (
         TurnEgressState.ABORTED
     )
     assert gate.get_staged_draft("turn_1", draft.draft_id) is None
     assert [topic for topic, _ in fake_redis.published] == [
-        channel_stream_key("ch_1"),
         thread_events_key("th_1"),
+        channel_stream_key("ch_2"),
     ]
     assert fake_redis.published[0][1]["delta"] == {
         "kind": "turn_aborted",
@@ -334,7 +287,7 @@ async def test_egress_gate_inherits_router_redis_and_tracks_lru_eviction() -> No
 
     # Idempotent second abort does not republish.
     fake_redis.published.clear()
-    assert await gate.abort_turn("ch_1", "th_1", "turn_1", "duplicate") == TurnEgressState.ABORTED
+    assert await gate.abort_turn("th_1", "turn_1", "duplicate") == TurnEgressState.ABORTED
     assert fake_redis.published == []
 
     # Terminal ABORTED turn rejects further deltas and tool holds.
@@ -367,9 +320,10 @@ async def test_egress_gate_deliver_draft_validation_errors() -> None:
     with pytest.raises(ValueError, match="either draft_id or content, not both"):
         await gate.deliver_draft(
             None,  # type: ignore[arg-type]
-            channel_id="ch_1",
+            target_channel_id="ch_1",
             thread_id="th_1",
             turn_id="turn_val",
+            expected_token=1,
             draft_id="drf_1",
             content="conflict",
         )
@@ -377,17 +331,19 @@ async def test_egress_gate_deliver_draft_validation_errors() -> None:
     with pytest.raises(ValueError, match="requires either draft_id or content"):
         await gate.deliver_draft(
             None,  # type: ignore[arg-type]
-            channel_id="ch_1",
+            target_channel_id="ch_1",
             thread_id="th_1",
             turn_id="turn_val",
+            expected_token=1,
         )
 
     with pytest.raises(NotFoundError) as exc_missing:
         await gate.deliver_draft(
             None,  # type: ignore[arg-type]
-            channel_id="ch_1",
+            target_channel_id="ch_1",
             thread_id="th_1",
             turn_id="turn_val",
+            expected_token=1,
             draft_id="drf_missing",
         )
     assert exc_missing.value.code == "not_found"
@@ -395,9 +351,10 @@ async def test_egress_gate_deliver_draft_validation_errors() -> None:
     with pytest.raises(ValueError, match="max_draft_bytes"):
         await gate.deliver_draft(
             None,  # type: ignore[arg-type]
-            channel_id="ch_1",
+            target_channel_id="ch_1",
             thread_id="th_1",
             turn_id="turn_val",
+            expected_token=1,
             content="x" * 32,
         )
 
@@ -408,43 +365,33 @@ async def test_egress_gate_redis_publish_error_returns_false_without_raising() -
         router=MessageRouter(failing_redis),  # type: ignore[arg-type]
     )
     assert await gate.emit_text_delta("ch_1", "th_1", "turn_err", "hi") is False
-    assert await gate.abort_turn("ch_1", "th_1", "turn_err") == TurnEgressState.ABORTED
+    assert await gate.abort_turn("th_1", "turn_err") == TurnEgressState.ABORTED
 
 
 # ---------------------------------------------------------------------------
-# 3. Mention extraction & wire serializers
+# 3. All-member mention extraction & wire serializers
 # ---------------------------------------------------------------------------
 
 
-def test_extract_mentions_handles_profiles_emails_punctuation_and_self_echo() -> None:
-    def _thread(tid: str, profile: str | None) -> Thread:
-        return Thread(
-            thread_id=tid,
-            resource_group_id="rg_1",
-            channel_id="ch_1",
-            profile_id=profile,
-        )
-
-    eligible = {
-        "th_1": _thread("th_1", "planner"),
-        "th_2": _thread("th_2", "worker"),
-        "th_3": _thread("th_3", "worker"),  # duplicate profile_id -> ambiguous
-        "th_4": _thread("th_4", "reviewer"),
-        "th_5": _thread("th_5", "design"),  # non-self unique profile_id
-        "th_6": _thread("th_6", "ops"),  # non-self unique profile_id used only in email
-    }
-    found = _extract_mentions(
-        explicit_mentions=["@thread:th_4"],
+def test_resolve_mentions_all_member_kinds_uniqueness_emails_and_unknown_tokens() -> None:
+    members = [
+        ChannelMember(channel_id="ch_1", actor_kind="thread", actor_id="th_1", thread_id="th_1"),
+        ChannelMember(channel_id="ch_1", actor_kind="thread", actor_id="th_2", thread_id="th_2"),
+        ChannelMember(channel_id="ch_1", actor_kind="user", actor_id="alice"),
+        ChannelMember(channel_id="ch_1", actor_kind="user", actor_id="shared_name"),
+        ChannelMember(channel_id="ch_1", actor_kind="external_actor", actor_id="shared_name"),
+        ChannelMember(channel_id="ch_1", actor_kind="external_actor", actor_id="ops_bot"),
+    ]
+    found = _resolve_mentions_against_members(
+        explicit_mentions=["@thread:th_2", "user:alice", "external_actor:shared_name"],
         body_text=(
-            "Email user@ops and user@ops.example.com should NOT match ops; "
-            "ping @design, @worker, @thread:th_2! Also self @planner and @th_1."
+            "Email foo@ops_bot.example.com should NOT match ops_bot; "
+            "ping @shared_name (ambiguous bare!), @th_1, @alice, and "
+            "@unknown_actor (not a member)."
         ),
-        eligible_threads=eligible,
-        self_thread_id="th_1",
+        active_members=members,
     )
-    # th_4 from explicit mention; th_5 matched via unique @design (with trailing comma);
-    # th_2 matched via @thread:th_2; th_6 NOT matched inside email; worker ambiguous; th_1 self.
-    assert found == ["th_4", "th_5", "th_2"]
+    assert found == ["thread:th_2", "user:alice", "external_actor:shared_name", "thread:th_1"]
 
 
 def test_serialize_channel_message_and_thread_event_wire_shapes() -> None:
@@ -454,15 +401,13 @@ def test_serialize_channel_message_and_thread_event_wire_shapes() -> None:
         channel_id="ch_1",
         seq=7,
         idempotency_key="idem_1",
-        message_kind="chat",
         from_kind="thread",
         from_id="th_1",
         from_display_name="Elysia",
-        to_kind="channel",
-        to_id="ch_1",
         origin="automation",
         causation_id="msg_0",
         correlation_id="corr_1",
+        mentions=["user:alice", "thread:th_2"],
         body_text="Done!",
         attachments_json=[{"artifact_uri": "artifact://1"}],
         metadata_json={"turn_id": "turn_9", "custom": True},
@@ -472,7 +417,9 @@ def test_serialize_channel_message_and_thread_event_wire_shapes() -> None:
     assert wire_msg["message_id"] == "msg_1"
     assert wire_msg["seq"] == 7
     assert wire_msg["from"] == {"kind": "thread", "id": "th_1", "display_name": "Elysia"}
-    assert wire_msg["to"] == {"kind": "channel", "id": "ch_1"}
+    assert wire_msg["mentions"] == ["user:alice", "thread:th_2"]
+    assert "message_kind" not in wire_msg
+    assert "to" not in wire_msg
     assert wire_msg["content"] == {
         "text": "Done!",
         "attachments": [{"artifact_uri": "artifact://1"}],

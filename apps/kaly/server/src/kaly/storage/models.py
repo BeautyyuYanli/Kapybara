@@ -1,13 +1,23 @@
-"""Authoritative SQLModel definitions for all 15 ``kaly_*`` PostgreSQL tables.
+"""Authoritative SQLModel definitions for all 14 ``kaly_*`` PostgreSQL tables.
 
-Invariants enforced by this schema (LD-4 / LD-6 / LD-7 / LD-11 / LD-12):
+Invariants enforced by this schema (LD-2 / LD-3 / LD-4 / LD-6 / LD-7 / LD-11 / LD-12):
 - All timestamps are UTC ``TIMESTAMPTZ`` and all structured blobs are ``JSONB``.
 - Zero plaintext API keys, tokens, or signing secrets are ever stored here.
-- ``ResourceGroup`` is strictly flat (no ``parent_resource_group_id``);
-  ``credit_pool_group_id`` exists solely for optional anti-loop quota pooling.
-- ``Channel`` is a single homogeneous scoped bus (no ``kind``, ``owner_thread_id``,
-  or ``human_chat_enabled``); every ``Thread`` binds immutably to a same-group
-  ``channel_id`` and registers an explicit role in ``kaly_channel_members``.
+- ``namespace`` is the sole isolation / tenant boundary; ``ResourceGroup`` is
+  strictly a flat fate-sharing lifecycle and anti-loop credit identifier
+  (no ``parent_resource_group_id``, never a permission boundary).
+- ``Channel`` and ``Thread`` are orthogonal ``M:N`` peers under flat
+  ``ResourceGroup``s (symmetric with ``Thread <-> Machine``):
+  - ``Channel`` is a pure homogeneous durable message bus (zero built-in
+    system members, zero ``message_kind`` split, all messages visible to all
+    members, persisted ``mentions`` array with GIN index).
+  - ``Thread`` is a standalone execution actor with ``0..N`` same-namespace
+    ``Channel`` memberships (``kaly_channel_members``) and ``0..N``
+    same-namespace ``Machine`` mounts (``kaly_thread_machines``); all Thread
+    reads and writes pass strictly through joined Channels.
+  - ``kaly_thread_events`` is the sole monotonic event and deterministic
+    context-rebuild transcript log (``transcript_input`` / ``transcript_output``)
+    backed by partial index ``ix_kaly_tev_thread_transcript_seq``.
 - ``Machine`` stores immutable ``ownership_mode`` (``managed | attached``) and
   honest 4-state logical lifecycle (``active | retired | destroyed | detached``),
   never underlying physical power/sleep state, plus non-cascading provenance
@@ -28,7 +38,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, get_args
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlmodel import Field, SQLModel
 
 # ---------------------------------------------------------------------------
@@ -43,15 +53,9 @@ SnapshotFidelity = Literal["memory_and_fs", "filesystem_only"]
 ChannelStatus = Literal["active", "archived"]
 ChannelDispatchPolicy = Literal["mention_only", "moderator", "broadcast"]
 ThreadStatus = Literal["idle", "running", "interrupted", "archived"]
-ThreadAddressingMode = Literal["strict_addressed", "implicit_default_recipient"]
 MountPermissions = Literal["rw", "ro"]
-ThreadChannelRole = Literal["member", "moderator", "direct"]
-ChannelMemberRole = Literal[
-    "member", "moderator", "direct", "chat_user", "observer", "external_sender"
-]
-MessageKind = Literal["chat", "action_card", "actor_signal", "system"]
+ChannelMemberRole = Literal["member", "moderator", "observer"]
 MessageOrigin = Literal["user", "notification", "automation"]
-DeliveryKind = Literal["message", "execute_approved_action", "action_denied"]
 DeliveryWhen = Literal["now", "after_turn", "when_idle", "interrupt"]
 DeliveryStatus = Literal["pending", "consumed", "withdrawn", "dropped"]
 ControlSignalKind = Literal["cancel", "compact", "revocation_check", "rebuild_context"]
@@ -61,9 +65,6 @@ HarnessType = Literal["pydantic_ai", "oar"]
 CheckpointState = Literal["complete", "interrupted", "invalidated"]
 ToolIdempotencyClass = Literal["idempotent", "non_idempotent", "read_only"]
 ToolEffectStatus = Literal["started", "completed", "failed", "interrupted"]
-PendingActionStatus = Literal[
-    "pending", "approved", "denied", "cancelled", "executed", "rejected_by_config_change"
-]
 TombstoneScopeType = Literal["namespace", "resource_group"]
 
 
@@ -81,13 +82,9 @@ VALID_MACHINE_OWNERSHIP_MODES: frozenset[str] = _literal_set(MachineOwnershipMod
 VALID_MACHINE_STATUSES: frozenset[str] = _literal_set(MachineStatus)
 VALID_SNAPSHOT_FIDELITIES: frozenset[str] = _literal_set(SnapshotFidelity)
 VALID_CHANNEL_DISPATCH_POLICIES: frozenset[str] = _literal_set(ChannelDispatchPolicy)
-VALID_THREAD_ADDRESSING_MODES: frozenset[str] = _literal_set(ThreadAddressingMode)
 VALID_MOUNT_PERMISSIONS: frozenset[str] = _literal_set(MountPermissions)
-VALID_THREAD_CHANNEL_ROLES: frozenset[str] = _literal_set(ThreadChannelRole)
 VALID_CHANNEL_MEMBER_ROLES: frozenset[str] = _literal_set(ChannelMemberRole)
-VALID_MESSAGE_KINDS: frozenset[str] = _literal_set(MessageKind)
 VALID_MESSAGE_ORIGINS: frozenset[str] = _literal_set(MessageOrigin)
-VALID_DELIVERY_KINDS: frozenset[str] = _literal_set(DeliveryKind)
 VALID_DELIVERY_WHEN: frozenset[str] = _literal_set(DeliveryWhen)
 VALID_CONTROL_SIGNAL_KINDS: frozenset[str] = _literal_set(ControlSignalKind)
 VALID_CHECKPOINT_LOCALITIES: frozenset[str] = _literal_set(CheckpointLocality)
@@ -95,7 +92,6 @@ VALID_HARNESS_TYPES: frozenset[str] = _literal_set(HarnessType)
 VALID_CHECKPOINT_STATES: frozenset[str] = _literal_set(CheckpointState)
 VALID_TOOL_IDEMPOTENCY_CLASSES: frozenset[str] = _literal_set(ToolIdempotencyClass)
 VALID_TOOL_EFFECT_STATUSES: frozenset[str] = _literal_set(ToolEffectStatus)
-VALID_PENDING_ACTION_STATUSES: frozenset[str] = _literal_set(PendingActionStatus)
 VALID_TOMBSTONE_SCOPE_TYPES: frozenset[str] = _literal_set(TombstoneScopeType)
 
 
@@ -222,10 +218,6 @@ class Machine(SQLModel, table=True):
         default="concurrent",
         sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'concurrent'")),
     )
-    allow_cross_group_mount: bool = Field(
-        default=False,
-        sa_column=sa.Column(sa.Boolean, nullable=False, server_default=sa.text("false")),
-    )
     status: str = Field(
         default="active",
         sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'active'")),
@@ -339,22 +331,19 @@ class Channel(SQLModel, table=True):
 
 
 class Thread(SQLModel, table=True):
-    """Stable logical execution identity bound N:1 to an immutable same-group Channel."""
+    """Standalone logical execution actor owned by a single ResourceGroup.
+
+    Participates in ``0..N`` same-namespace ``Channel``s via
+    ``kaly_channel_members`` and mounts ``0..N`` same-namespace ``Machine``s
+    via ``kaly_thread_machines``.
+    """
 
     __tablename__ = "kaly_threads"  # type: ignore[assignment]
     __table_args__ = (
         _in_check("status", ThreadStatus, "ck_kaly_threads_status"),
-        _in_check(
-            "addressing_mode", ThreadAddressingMode, "ck_kaly_threads_addressing_mode"
-        ),
-        sa.CheckConstraint(
-            "last_consumed_channel_seq >= 0",
-            name="ck_kaly_threads_last_consumed_seq_nonneg",
-        ),
         sa.CheckConstraint("fencing_token >= 0", name="ck_kaly_threads_fencing_token_nonneg"),
         sa.CheckConstraint("last_seq >= 0", name="ck_kaly_threads_last_seq_nonneg"),
         sa.Index("ix_kaly_threads_rg", "resource_group_id"),
-        sa.Index("ix_kaly_threads_channel", "channel_id"),
         sa.Index("ix_kaly_threads_ns_profile", "namespace", "profile_id"),
         sa.Index(
             "ix_kaly_threads_pending_wake",
@@ -381,17 +370,6 @@ class Thread(SQLModel, table=True):
             nullable=False,
         )
     )
-    channel_id: str = Field(
-        sa_column=sa.Column(
-            sa.Text,
-            sa.ForeignKey("kaly_channels.channel_id"),
-            nullable=False,
-        )
-    )
-    last_consumed_channel_seq: int = Field(
-        default=0,
-        sa_column=sa.Column(sa.BigInteger, nullable=False, server_default=sa.text("0")),
-    )
     status: str = Field(
         default="idle",
         sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'idle'")),
@@ -405,12 +383,6 @@ class Thread(SQLModel, table=True):
     )
     next_wake_at: datetime | None = Field(
         default=None, sa_column=sa.Column(sa.DateTime(timezone=True), nullable=True)
-    )
-    addressing_mode: str = Field(
-        default="strict_addressed",
-        sa_column=sa.Column(
-            sa.Text, nullable=False, server_default=sa.text("'strict_addressed'")
-        ),
     )
     last_config_hash: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
     harness_config: dict[str, Any] | None = Field(
@@ -517,12 +489,32 @@ class ThreadMachine(SQLModel, table=True):
 
 
 class ChannelMember(SQLModel, table=True):
-    """Explicit Channel subscription and routing permission roles."""
+    """Unified polymorphic M:N Channel participation, write gate, and wake edge."""
 
     __tablename__ = "kaly_channel_members"  # type: ignore[assignment]
     __table_args__ = (
         _in_check("role", ChannelMemberRole, "ck_kaly_cm_role"),
-        sa.Index("ix_kaly_cm_actor", "actor_kind", "actor_id"),
+        # Explicit `thread_id IS NOT NULL` guards against SQL three-valued logic
+        # (a NULL `thread_id` would otherwise evaluate `thread_id = actor_id` to UNKNOWN
+        # and satisfy CHECK when `actor_kind = 'thread'`).
+        sa.CheckConstraint(
+            "(actor_kind = 'thread' AND thread_id IS NOT NULL AND thread_id = actor_id) "
+            "OR (actor_kind <> 'thread' AND thread_id IS NULL)",
+            name="ck_kaly_cm_thread_fk",
+        ),
+        sa.CheckConstraint(
+            "NOT auto_wake OR (actor_kind = 'thread' AND role IN ('member', 'moderator'))",
+            name="ck_kaly_cm_auto_wake",
+        ),
+        sa.CheckConstraint(
+            "last_consumed_seq >= 0",
+            name="ck_kaly_cm_last_consumed_nonneg",
+        ),
+        sa.Index(
+            "ix_kaly_cm_thread",
+            "thread_id",
+            postgresql_where=sa.text("thread_id IS NOT NULL"),
+        ),
     )
 
     channel_id: str = Field(
@@ -535,7 +527,26 @@ class ChannelMember(SQLModel, table=True):
     )
     actor_kind: str = Field(sa_column=sa.Column(sa.Text, primary_key=True, nullable=False))
     actor_id: str = Field(sa_column=sa.Column(sa.Text, primary_key=True, nullable=False))
-    role: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
+    thread_id: str | None = Field(
+        default=None,
+        sa_column=sa.Column(
+            sa.Text,
+            sa.ForeignKey("kaly_threads.thread_id", ondelete="CASCADE"),
+            nullable=True,
+        ),
+    )
+    role: str = Field(
+        default="member",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'member'")),
+    )
+    auto_wake: bool = Field(
+        default=False,
+        sa_column=sa.Column(sa.Boolean, nullable=False, server_default=sa.text("false")),
+    )
+    last_consumed_seq: int = Field(
+        default=0,
+        sa_column=sa.Column(sa.BigInteger, nullable=False, server_default=sa.text("0")),
+    )
     created_at: datetime = Field(
         default_factory=_utcnow,
         sa_column=sa.Column(
@@ -556,17 +567,16 @@ class ChannelMember(SQLModel, table=True):
 
 
 class ChannelMessage(SQLModel, table=True):
-    """Immutable structured Channel record stream with PostgreSQL FTS vector."""
+    """Immutable homogeneous Channel message stream with mentions and FTS GIN indexes."""
 
     __tablename__ = "kaly_channel_messages"  # type: ignore[assignment]
     __table_args__ = (
         sa.CheckConstraint("seq > 0", name="ck_kaly_cmsg_seq_pos"),
-        _in_check("message_kind", MessageKind, "ck_kaly_cmsg_kind"),
         _in_check("origin", MessageOrigin, "ck_kaly_cmsg_origin"),
         sa.UniqueConstraint("channel_id", "seq", name="uq_kaly_cmsg_channel_seq"),
         sa.UniqueConstraint("idempotency_key", name="uq_kaly_cmsg_idempotency_key"),
         sa.Index("ix_kaly_cmsg_search_vector", "search_vector", postgresql_using="gin"),
-        sa.Index("ix_kaly_cmsg_channel_kind_seq", "channel_id", "message_kind", "seq"),
+        sa.Index("ix_kaly_cmsg_mentions", "mentions", postgresql_using="gin"),
     )
 
     message_id: str = Field(sa_column=sa.Column(sa.Text, primary_key=True, nullable=False))
@@ -579,22 +589,24 @@ class ChannelMessage(SQLModel, table=True):
     )
     seq: int = Field(sa_column=sa.Column(sa.BigInteger, nullable=False))
     idempotency_key: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
-    message_kind: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
     from_kind: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
     from_id: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
     from_display_name: str | None = Field(
         default=None, sa_column=sa.Column(sa.Text, nullable=True)
     )
-    to_kind: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
-    to_id: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
     origin: str = Field(
         default="user",
         sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'user'")),
     )
     causation_id: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
     correlation_id: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
-    target_message_id: str | None = Field(
-        default=None, sa_column=sa.Column(sa.Text, nullable=True)
+    mentions: list[str] = Field(
+        default_factory=list,
+        sa_column=sa.Column(
+            ARRAY(sa.Text),
+            nullable=False,
+            server_default=sa.text("'{}'::text[]"),
+        ),
     )
     body_text: str = Field(
         default="",
@@ -630,18 +642,16 @@ class ChannelMessage(SQLModel, table=True):
 
 
 class InboxDelivery(SQLModel, table=True):
-    """Lightweight durable delivery queue pointing to ChannelMessages or PendingActions."""
+    """Lightweight durable delivery queue pointing strictly to ChannelMessages."""
 
     __tablename__ = "kaly_inbox_deliveries"  # type: ignore[assignment]
     __table_args__ = (
-        _in_check("delivery_kind", DeliveryKind, "ck_kaly_inbox_delivery_kind"),
         _in_check('"when"', DeliveryWhen, "ck_kaly_inbox_when"),
         _in_check("status", DeliveryStatus, "ck_kaly_inbox_status"),
         sa.Index(
-            "ix_kaly_inbox_thread_status_prio_created",
+            "ix_kaly_inbox_thread_status_created",
             "target_thread_id",
             "status",
-            "priority",
             "created_at",
         ),
         sa.Index("ix_kaly_inbox_thread_input", "target_thread_id", "input_id"),
@@ -655,27 +665,17 @@ class InboxDelivery(SQLModel, table=True):
             nullable=False,
         )
     )
-    channel_message_id: str | None = Field(
-        default=None,
+    channel_message_id: str = Field(
         sa_column=sa.Column(
             sa.Text,
             sa.ForeignKey("kaly_channel_messages.message_id", ondelete="CASCADE"),
-            nullable=True,
-        ),
-    )
-    action_id: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
-    delivery_kind: str = Field(
-        default="message",
-        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'message'")),
+            nullable=False,
+        )
     )
     input_id: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
     when: str = Field(
         default="now",
         sa_column=sa.Column("when", sa.Text, nullable=False, server_default=sa.text("'now'")),
-    )
-    priority: int = Field(
-        default=0,
-        sa_column=sa.Column(sa.Integer, nullable=False, server_default=sa.text("0")),
     )
     status: str = Field(
         default="pending",
@@ -742,13 +742,19 @@ class ControlSignal(SQLModel, table=True):
 
 
 class ThreadEvent(SQLModel, table=True):
-    """Monotonic per-Thread execution observation and control fact stream."""
+    """Monotonic per-Thread execution observation, control fact, and transcript stream."""
 
     __tablename__ = "kaly_thread_events"  # type: ignore[assignment]
     __table_args__ = (
         sa.CheckConstraint("seq > 0", name="ck_kaly_tev_seq_pos"),
         sa.UniqueConstraint("thread_id", "seq", name="uq_kaly_tev_thread_seq"),
         sa.Index("ix_kaly_tev_thread_turn", "thread_id", "turn_id"),
+        sa.Index(
+            "ix_kaly_tev_thread_transcript_seq",
+            "thread_id",
+            "seq",
+            postgresql_where=sa.text("event_type IN ('transcript_input', 'transcript_output')"),
+        ),
     )
 
     event_id: str = Field(sa_column=sa.Column(sa.Text, primary_key=True, nullable=False))
@@ -792,8 +798,8 @@ class ThreadCheckpoint(SQLModel, table=True):
         _in_check("harness_type", HarnessType, "ck_kaly_chk_harness_type"),
         _in_check("state", CheckpointState, "ck_kaly_chk_state"),
         sa.CheckConstraint(
-            "last_consumed_channel_seq >= 0",
-            name="ck_kaly_chk_last_consumed_nonneg",
+            "last_transcript_event_seq >= 0",
+            name="ck_kaly_chk_last_transcript_nonneg",
         ),
         sa.CheckConstraint(
             "(locality = 'control_plane' AND host_machine_id IS NULL) "
@@ -826,7 +832,7 @@ class ThreadCheckpoint(SQLModel, table=True):
         sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'complete'")),
     )
     config_hash: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
-    last_consumed_channel_seq: int = Field(
+    last_transcript_event_seq: int = Field(
         default=0,
         sa_column=sa.Column(sa.BigInteger, nullable=False, server_default=sa.text("0")),
     )
@@ -921,79 +927,7 @@ class ToolEffect(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# 13. kaly_pending_actions
-# ---------------------------------------------------------------------------
-
-
-class PendingAction(SQLModel, table=True):
-    """Non-blocking high-risk tool approval ledger with active deduplication (LD-2)."""
-
-    __tablename__ = "kaly_pending_actions"  # type: ignore[assignment]
-    __table_args__ = (
-        _in_check("status", PendingActionStatus, "ck_kaly_pa_status"),
-        sa.Index(
-            "ix_kaly_pa_thread_tool_hash_status",
-            "thread_id",
-            "tool_name",
-            "args_hash",
-            "status",
-        ),
-        sa.Index(
-            "uq_kaly_pending_actions_active_dedup",
-            "thread_id",
-            "tool_name",
-            "args_hash",
-            unique=True,
-            postgresql_where=sa.text("status = 'pending'"),
-        ),
-    )
-
-    action_id: str = Field(sa_column=sa.Column(sa.Text, primary_key=True, nullable=False))
-    thread_id: str = Field(
-        sa_column=sa.Column(
-            sa.Text,
-            sa.ForeignKey("kaly_threads.thread_id", ondelete="CASCADE"),
-            nullable=False,
-        )
-    )
-    turn_id: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
-    tool_call_id: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
-    tool_name: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
-    args_hash: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
-    validated_args: dict[str, Any] = Field(
-        default_factory=dict,
-        sa_column=sa.Column(JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
-    )
-    override_args: dict[str, Any] | None = Field(
-        default=None, sa_column=sa.Column(JSONB, nullable=True)
-    )
-    answered_by: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
-    status: str = Field(
-        default="pending",
-        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'pending'")),
-    )
-    channel_message_id: str | None = Field(
-        default=None, sa_column=sa.Column(sa.Text, nullable=True)
-    )
-    created_at: datetime = Field(
-        default_factory=_utcnow,
-        sa_column=sa.Column(
-            sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
-        ),
-    )
-    updated_at: datetime = Field(
-        default_factory=_utcnow,
-        sa_column=sa.Column(
-            sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
-        ),
-    )
-    resolved_at: datetime | None = Field(
-        default=None, sa_column=sa.Column(sa.DateTime(timezone=True), nullable=True)
-    )
-
-
-# ---------------------------------------------------------------------------
-# 14. kaly_tombstones
+# 13. kaly_tombstones
 # ---------------------------------------------------------------------------
 
 
@@ -1020,7 +954,7 @@ class Tombstone(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# 15. kaly_snapshots
+# 14. kaly_snapshots
 # ---------------------------------------------------------------------------
 
 
@@ -1071,19 +1005,14 @@ __all__ = [
     "VALID_CHECKPOINT_LOCALITIES",
     "VALID_CHECKPOINT_STATES",
     "VALID_CONTROL_SIGNAL_KINDS",
-    "VALID_DELIVERY_KINDS",
     "VALID_DELIVERY_WHEN",
     "VALID_HARNESS_TYPES",
     "VALID_MACHINE_ACCESS_MODES",
     "VALID_MACHINE_OWNERSHIP_MODES",
     "VALID_MACHINE_STATUSES",
-    "VALID_MESSAGE_KINDS",
     "VALID_MESSAGE_ORIGINS",
     "VALID_MOUNT_PERMISSIONS",
-    "VALID_PENDING_ACTION_STATUSES",
     "VALID_SNAPSHOT_FIDELITIES",
-    "VALID_THREAD_ADDRESSING_MODES",
-    "VALID_THREAD_CHANNEL_ROLES",
     "VALID_TOMBSTONE_SCOPE_TYPES",
     "VALID_TOOL_EFFECT_STATUSES",
     "VALID_TOOL_IDEMPOTENCY_CLASSES",
@@ -1098,7 +1027,6 @@ __all__ = [
     "ControlSignal",
     "ControlSignalKind",
     "ControlSignalStatus",
-    "DeliveryKind",
     "DeliveryStatus",
     "DeliveryWhen",
     "HarnessType",
@@ -1108,17 +1036,12 @@ __all__ = [
     "MachineOwnershipMode",
     "MachineSnapshot",
     "MachineStatus",
-    "MessageKind",
     "MessageOrigin",
     "MountPermissions",
-    "PendingAction",
-    "PendingActionStatus",
     "ResourceGroup",
     "ResourceGroupStatus",
     "SnapshotFidelity",
     "Thread",
-    "ThreadAddressingMode",
-    "ThreadChannelRole",
     "ThreadCheckpoint",
     "ThreadEvent",
     "ThreadMachine",

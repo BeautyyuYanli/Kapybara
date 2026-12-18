@@ -1373,20 +1373,25 @@ async def test_worker_mode_zero_listening_tcp_ports_health_file_rpc_and_turn(
             ch = await repositories.create_channel(
                 session,
                 resource_group_id=rg.resource_group_id,
-                initial_members=[("user", "user_wk", "chat_user")],
+                initial_members=[
+                    repositories.MemberSpec(
+                        actor_kind="external_actor", actor_id="user_wk", role="member"
+                    )
+                ],
             )
             th = await repositories.create_thread(
                 session,
                 resource_group_id=rg.resource_group_id,
-                channel_id=ch.channel_id,
-                addressing_mode="implicit_default_recipient",
+                channel_memberships=[
+                    repositories.ChannelMembershipSpec(channel_id=ch.channel_id)
+                ],
             )
             dlv = await router.deliver(
                 session,
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="external_actor", id="user_wk"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    mentions=[f"thread:{th.thread_id}"],
                     content=MessageContent(text="Run inside portless worker!"),
                 ),
             )
@@ -1468,7 +1473,11 @@ async def test_all_mode_end_to_end_http_deliver_in_process_worker_and_shutdown(
                     json={
                         "resource_group_id": rg_id,
                         "members": [
-                            {"actor_kind": "user", "actor_id": "user_e2e", "role": "chat_user"}
+                            {
+                                "actor_kind": "external_actor",
+                                "actor_id": "user_e2e",
+                                "role": "member",
+                            }
                         ],
                     },
                 )
@@ -1478,8 +1487,7 @@ async def test_all_mode_end_to_end_http_deliver_in_process_worker_and_shutdown(
                     "/v3/threads",
                     json={
                         "resource_group_id": rg_id,
-                        "channel_id": ch_id,
-                        "addressing_mode": "implicit_default_recipient",
+                        "channel_memberships": [{"channel_id": ch_id}],
                     },
                 )
             ).json()["thread_id"]
@@ -1488,7 +1496,7 @@ async def test_all_mode_end_to_end_http_deliver_in_process_worker_and_shutdown(
                 f"/v3/channels/{ch_id}/deliver",
                 json={
                     "from": "external_actor:user_e2e",
-                    "to": f"thread:{th_id}",
+                    "mentions": [f"thread:{th_id}"],
                     "content": "Say hello from mode=all!",
                 },
             )

@@ -7,10 +7,10 @@ Covers Required Test Coverage #5 and Rework P1 #2/#3/#7:
 - Hot session resumption (``harness_session_id``), ``machine_local`` checkpoint columns,
   coarse ``ToolEffect`` events, and ``finally`` teardown on both success and failure.
 - Two-phase ``ToolEffect`` persistence + ``tool_call`` / ``tool_result`` events on
-  OAR ``/mcp/runtime`` ``tools/call``, ``request_approval`` via MCP, and 2-mount
+  OAR ``/mcp/runtime`` ``tools/call``, policy ``deny`` enforcement via MCP, and 2-mount
   ``remote_machine_exec`` policy exposure.
 - Concurrent mid-turn ``steer`` (consuming ``InboxDelivery`` & advancing
-  ``last_consumed_channel_seq``), ``supports_mid_turn_steer=False``, pre-turn & mid-turn
+  ``ChannelMember.last_consumed_seq``), ``supports_mid_turn_steer=False``, pre-turn & mid-turn
   ``compact``, ``cancel(force)`` + ``input_dropped`` + ``egress_gate.abort_turn``,
   ``drain_event`` (``worker_draining``), ``interrupt`` (no partial commit + pending work
   preserved), runner crash (``exit_code=1`` on ``session_closed``), ``revocation_check ->
@@ -42,8 +42,8 @@ import pytest
 from kaly.egress.gate import EgressGate
 from kaly.egress.router import ActorRef, DeliverInput, MessageContent, MessageRouter
 from kaly.gateway.machine_dispatch import UnconfiguredMachineCommandDispatcher
+from kaly.loop.checkpoint import ingest_inbox_deliveries
 from kaly.loop.oar_driver import OarTurnDriver
-from kaly.loop.pending_actions import PendingActionGate
 from kaly.loop.runner import ThreadLoopRunner
 from kaly.loop.tools import KalyRuntimeToolExecutor
 from kaly.machine.backend import (
@@ -441,7 +441,13 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_oar")
-        ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
+        ch = await repositories.create_channel(
+            session,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="user_1", role="member")
+            ],
+        )
         handle = await fake_backend.create(
             MachineCreateSpec(
                 machine_id="mc_shared_oar",
@@ -460,15 +466,13 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
         th_a = await repositories.create_thread(
             session,
             resource_group_id=rg.resource_group_id,
-            channel_id=ch.channel_id,
-            addressing_mode="implicit_default_recipient",
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
             harness_config={"type": "oar", "oar_runtime": "claude-code"},
         )
         th_b = await repositories.create_thread(
             session,
             resource_group_id=rg.resource_group_id,
-            channel_id=ch.channel_id,
-            addressing_mode="implicit_default_recipient",
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
             harness_config={"type": "oar", "oar_runtime": "claude-code"},
         )
         for tid in (th_a.thread_id, th_b.thread_id):
@@ -486,11 +490,9 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
     h2_log: list[tuple[str, str]] = []
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=artifact_store,
     )
@@ -569,7 +571,6 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
         model_gateway=_DummyModelGateway(),
         egress_gate=egress,
         tool_executor=tool_executor,
-        pending_action_gate=pending_gate,
         oar_driver=oar_driver,
     )
 
@@ -580,8 +581,8 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
                     session,
                     DeliverInput(
                         channel_id=ch.channel_id,
-                        from_actor=ActorRef(kind="external_actor", id="user_1"),
-                        to_actor=ActorRef(kind="thread", id=tid),
+                        from_actor=ActorRef(kind="user", id="user_1"),
+                        mentions=(f"thread:{tid}",),
                         content=MessageContent(text=msg),
                     ),
                 )
@@ -644,8 +645,8 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
                 session,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="Follow-up on warm OAR session"),
                 ),
             )
@@ -681,7 +682,6 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
             model_gateway=_DummyModelGateway(),
             egress_gate=egress,
             tool_executor=tool_executor,
-            pending_action_gate=pending_gate,
             oar_driver=oar_driver_err,
         )
         async with pg_database.session() as session:
@@ -689,8 +689,8 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
                 session,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th_b.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th_b.thread_id}",),
                     content=MessageContent(text="Trigger stream error"),
                 ),
             )
@@ -730,7 +730,9 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         ch = await repositories.create_channel(
             session,
             resource_group_id=rg.resource_group_id,
-            initial_members=[("user", "user_1", "chat_user")],
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="user_1", role="member")
+            ],
         )
         handle = await fake_backend.create(
             MachineCreateSpec(
@@ -750,8 +752,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         th = await repositories.create_thread(
             session,
             resource_group_id=rg.resource_group_id,
-            channel_id=ch.channel_id,
-            addressing_mode="strict_addressed",
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
             harness_config={"type": "oar", "oar_runtime": "claude-code"},
         )
         await repositories.mount_machine(
@@ -765,19 +766,16 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         th_no_host = await repositories.create_thread(
             session,
             resource_group_id=rg.resource_group_id,
-            channel_id=ch.channel_id,
-            addressing_mode="strict_addressed",
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
             harness_config={"type": "oar", "oar_runtime": "claude-code"},
         )
         await session.commit()
 
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=artifact_store,
     )
@@ -808,7 +806,6 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
             model_gateway=_DummyModelGateway(),
             egress_gate=egress,
             tool_executor=tool_executor,
-            pending_action_gate=pending_gate,
             oar_driver=drv,
         )
         return rnr, drv
@@ -819,8 +816,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=tid),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{tid}",),
                     content=MessageContent(text=text),
                 ),
             )
@@ -895,8 +892,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                     s,
                     DeliverInput(
                         channel_id=ch.channel_id,
-                        from_actor=ActorRef(kind="external_actor", id="user_1"),
-                        to_actor=ActorRef(kind="thread", id=th.thread_id),
+                        from_actor=ActorRef(kind="user", id="user_1"),
+                        mentions=(f"thread:{th.thread_id}",),
                         content=MessageContent(text="OAR_STEER_MESSAGE_BODY"),
                         when="now",
                     ),
@@ -918,8 +915,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                     s,
                     DeliverInput(
                         channel_id=ch.channel_id,
-                        from_actor=ActorRef(kind="external_actor", id="user_1"),
-                        to_actor=ActorRef(kind="thread", id=th.thread_id),
+                        from_actor=ActorRef(kind="user", id="user_1"),
+                        mentions=(f"thread:{th.thread_id}",),
                         content=MessageContent(text="Will be dropped on force cancel"),
                         when="after_turn",
                     ),
@@ -949,7 +946,9 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
             th_after = await repositories.get_thread(s, th.thread_id)
             assert th_after is not None
             assert th_after.status == "interrupted"
-            assert th_after.last_consumed_channel_seq >= steer_seq
+            cms = await repositories.list_thread_channels(s, th.thread_id)
+            cm_after = next((m for m in cms if m.channel_id == ch.channel_id), None)
+            assert cm_after is not None and cm_after.last_consumed_seq >= steer_seq
             msgs = await repositories.list_channel_messages(s, ch.channel_id, after_seq=0)
             assert not any("Partial uncommitted" in m.body_text for m in msgs)
             evs = await repositories.list_thread_events(s, th.thread_id, after_seq=0, limit=100)
@@ -981,8 +980,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="PRESERVED_AFTER_TURN_ON_COOP"),
                     when="after_turn",
                 ),
@@ -1072,8 +1071,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="URGENT_OAR_INTERRUPT"),
                     when="interrupt",
                 ),
@@ -1244,8 +1243,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="MUST_REMAIN_PENDING_NO_STEER"),
                     when="now",
                 ),
@@ -1277,7 +1276,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
             await s.commit()
         await drv_ns.aclose()
 
-        # H. VIOLATION_HOLD recovery (second prompt -> DONE) and exhaustion.
+        # H. VIOLATION_HOLD recovery (unauthorized @to target -> second prompt -> DONE) & exhaust.
         st_v1: dict[str, Any] = {}
         rnr_v1, drv_v1 = _make_oar_runner(
             lambda _ep: FakeControlClient(
@@ -1285,7 +1284,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                     OarEvent(
                         seq=1,
                         event_type="text_delta",
-                        data={"text": "Unaddressed text"},
+                        data={"text": "@to: channel:ch_unauthorized\nUnauthorized text"},
                         raw_data="{}",
                     ),
                     OarEvent(seq=2, event_type="turn_ended", data={}, raw_data="{}"),
@@ -1311,14 +1310,17 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                     OarEvent(
                         seq=1,
                         event_type="text_delta",
-                        data={"text": "Still unaddressed"},
+                        data={"text": "@to: channel:ch_unauthorized\nStill unauthorized"},
                         raw_data="{}",
                     ),
                     OarEvent(seq=2, event_type="turn_ended", data={}, raw_data="{}"),
                 ],
                 follow_up_events=[
                     OarEvent(
-                        seq=3, event_type="text_delta", data={"text": "Bad again"}, raw_data="{}"
+                        seq=3,
+                        event_type="text_delta",
+                        data={"text": "@to: channel:ch_unauthorized\nBad again"},
+                        raw_data="{}",
                     ),
                     OarEvent(seq=4, event_type="turn_ended", data={}, raw_data="{}"),
                 ],
@@ -1355,7 +1357,9 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
         ch = await repositories.create_channel(
             session,
             resource_group_id=rg.resource_group_id,
-            initial_members=[("user", "user_1", "chat_user")],
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="user_1", role="member")
+            ],
         )
         h1 = await fake_backend.create(
             MachineCreateSpec(
@@ -1390,8 +1394,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
         th = await repositories.create_thread(
             session,
             resource_group_id=rg.resource_group_id,
-            channel_id=ch.channel_id,
-            addressing_mode="implicit_default_recipient",
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
             harness_config={"type": "oar", "oar_runtime": "claude-code"},
         )
         await repositories.mount_machine(
@@ -1416,11 +1419,9 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
 
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=_RemoteExecDispatcher(),
         artifact_store=artifact_store,
     )
@@ -1468,7 +1469,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
     )
     admit_cfg: dict[str, Any] = {
         "harness_type": "oar",
-        "tool_policies": {"create_machine": "require_approval"},
+        "tool_policies": {"create_machine": "deny"},
     }
     admit_hash = "cfg_oar_rec_1"
 
@@ -1489,7 +1490,6 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
         model_gateway=dummy_gw,
         egress_gate=egress,
         tool_executor=tool_executor,
-        pending_action_gate=pending_gate,
         oar_driver=oar_driver,
     )
 
@@ -1500,8 +1500,8 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="Initial OAR context message"),
                 ),
             )
@@ -1521,8 +1521,8 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="Trigger machine_lost"),
                 ),
             )
@@ -1555,8 +1555,8 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="Continue on replacement host"),
                 ),
             )
@@ -1602,8 +1602,8 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="OAR_DEFERRED_IDLE_MSG"),
                     when="when_idle",
                 ),
@@ -1612,8 +1612,8 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="First turn after idle rebuild"),
                     when="now",
                 ),
@@ -1647,7 +1647,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
 
         # 5. Live /mcp/runtime verification inside an active FakeTunnelClient turn (no private
         #    _active_turns injection): verifies ToolEffect, tool_call/tool_result ThreadEvents
-        #    with source="runtime_mcp", PendingAction approval, and 2-mount remote_machine_exec.
+        #    with source="runtime_mcp", binary deny policy, and 2-mount remote_machine_exec.
         async with pg_database.session() as s:
             await repositories.mount_machine(
                 s,
@@ -1661,8 +1661,8 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="Exercise live /mcp/runtime tunnel"),
                 ),
             )
@@ -1721,8 +1721,8 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 assert r_rm.status_code == 200
                 assert "ran:uname" in r_rm.text
 
-                # Tool call #2: require_approval creates PendingAction + action_card.
-                r_ap = await client.post(
+                # Tool call #2: policy="deny" returns policy_denied cleanly.
+                r_deny = await client.post(
                     "/mcp/runtime",
                     json={
                         "jsonrpc": "2.0",
@@ -1735,8 +1735,10 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                     },
                     headers={"Accept": "application/json", "Mcp-Session-Id": sid},
                 )
-                assert r_ap.status_code == 200
-                assert "pending_approval" in r_ap.text
+                assert r_deny.status_code == 200
+                deny_res = r_deny.json()["result"]
+                assert deny_res["isError"] is True
+                assert json.loads(deny_res["content"][0]["text"])["error"] == "policy_denied"
         finally:
             use_paused_mcp_turn = False
             mcp_stream_release.set()
@@ -1765,8 +1767,6 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 and e.payload_json.get("status") == "completed"
                 for e in evs_mcp
             )
-            p_acts = await repositories.list_pending_actions(s, th.thread_id, status="pending")
-            assert any(a.tool_name == "create_machine" for a in p_acts)
 
         # 6. End-to-end Harness Switch: oar -> pydantic_ai AND pydantic_ai -> oar!
         admit_cfg.clear()
@@ -1785,8 +1785,8 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="SWITCH_TO_BUILTIN_TRIGGER"),
                 ),
             )
@@ -1826,8 +1826,8 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="user_1"),
-                    to_actor=ActorRef(kind="thread", id=th.thread_id),
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="SWITCH_BACK_TO_OAR_TRIGGER"),
                 ),
             )
@@ -1949,10 +1949,20 @@ for raw_line in sys.stdin:
             {"protocolVersion": "2025-03-26", "clientInfo": {"name": "e2e-oar", "version": "1"}},
             1,
         )
+        joined_res, _ = call_runtime_mcp(
+            "tools/call",
+            {"name": "list_joined_channels", "arguments": {}},
+            2,
+            session_id=mcp_sid,
+        )
+        joined_data = json.loads(
+            joined_res.get("result", {}).get("content", [{}])[0].get("text", "{}")
+        )
+        first_cid = joined_data["channels"][0]["channel_id"]
         tool_res, _ = call_runtime_mcp(
             "tools/call",
-            {"name": "list_channel_members", "arguments": {}},
-            2,
+            {"name": "list_channel_members", "arguments": {"channel_id": first_cid}},
+            3,
             session_id=mcp_sid,
         )
         member_payload = tool_res.get("result", {}).get("content", [{}])[0].get("text", "")
@@ -2000,7 +2010,11 @@ for raw_line in sys.stdin:
                 ch = await repositories.create_channel(
                     session,
                     resource_group_id=rg.resource_group_id,
-                    initial_members=[("user", "user_go", "chat_user")],
+                    initial_members=[
+                        repositories.MemberSpec(
+                            actor_kind="user", actor_id="user_go", role="member"
+                        )
+                    ],
                 )
                 handle = await backend.create(
                     MachineCreateSpec(
@@ -2020,8 +2034,9 @@ for raw_line in sys.stdin:
                 th = await repositories.create_thread(
                     session,
                     resource_group_id=rg.resource_group_id,
-                    channel_id=ch.channel_id,
-                    addressing_mode="implicit_default_recipient",
+                    channel_memberships=[
+                        repositories.ChannelMembershipSpec(channel_id=ch.channel_id)
+                    ],
                     harness_config={"type": "oar", "oar_runtime": "e2e-py"},
                 )
                 await repositories.mount_machine(
@@ -2036,11 +2051,9 @@ for raw_line in sys.stdin:
 
             router = MessageRouter(redis_client)
             egress = EgressGate(router=router, redis=redis_client)
-            pending_gate = PendingActionGate(database=pg_database, router=router)
             tool_executor = KalyRuntimeToolExecutor(
                 database=pg_database,
                 egress_gate=egress,
-                pending_action_gate=pending_gate,
                 machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
                 artifact_store=artifact_store,
             )
@@ -2058,7 +2071,6 @@ for raw_line in sys.stdin:
                 model_gateway=_DummyModelGateway(),
                 egress_gate=egress,
                 tool_executor=tool_executor,
-                pending_action_gate=pending_gate,
                 oar_driver=oar_driver,
             )
 
@@ -2067,8 +2079,8 @@ for raw_line in sys.stdin:
                     session,
                     DeliverInput(
                         channel_id=ch.channel_id,
-                        from_actor=ActorRef(kind="external_actor", id="user_go"),
-                        to_actor=ActorRef(kind="thread", id=th.thread_id),
+                        from_actor=ActorRef(kind="user", id="user_go"),
+                        mentions=(f"thread:{th.thread_id}",),
                         content=MessageContent(text="Inspect channel members over Reverse-H2!"),
                     ),
                 )
@@ -2158,11 +2170,9 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
 
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=artifact_store,
     )
@@ -2282,14 +2292,19 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
         model_gateway=_DummyModelGateway(),
         egress_gate=egress,
         tool_executor=tool_executor,
-        pending_action_gate=pending_gate,
         oar_driver=oar_driver,
     )
 
     try:
         async with pg_database.session() as s:
             rg = await repositories.create_resource_group(s, namespace="ns_oar_edge")
-            ch = await repositories.create_channel(s, resource_group_id=rg.resource_group_id)
+            ch = await repositories.create_channel(
+                s,
+                resource_group_id=rg.resource_group_id,
+                initial_members=[
+                    repositories.MemberSpec(actor_kind="user", actor_id="u1", role="member")
+                ],
+            )
             h1 = await fake_backend.create(
                 MachineCreateSpec(
                     machine_id="mc_oar_h1",
@@ -2325,8 +2340,7 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
             th_a = await repositories.create_thread(
                 s,
                 resource_group_id=rg.resource_group_id,
-                channel_id=ch.channel_id,
-                addressing_mode="implicit_default_recipient",
+                channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
                 harness_config={"type": "oar", "oar_runtime": "fake"},
             )
             await repositories.mount_machine(
@@ -2352,8 +2366,8 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="u1"),
-                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    from_actor=ActorRef(kind="user", id="u1"),
+                    mentions=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="try with disabled oar"),
                 ),
             )
@@ -2380,8 +2394,8 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="u1"),
-                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    from_actor=ActorRef(kind="user", id="u1"),
+                    mentions=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="run with enabled oar"),
                 ),
             )
@@ -2423,8 +2437,8 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="u1"),
-                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    from_actor=ActorRef(kind="user", id="u1"),
+                    mentions=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="post-compact turn"),
                 ),
             )
@@ -2455,8 +2469,8 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="u1"),
-                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    from_actor=ActorRef(kind="user", id="u1"),
+                    mentions=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="switched execution host"),
                 ),
             )
@@ -2496,8 +2510,7 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
             th_b = await repositories.create_thread(
                 s,
                 resource_group_id=rg.resource_group_id,
-                channel_id=ch.channel_id,
-                addressing_mode="implicit_default_recipient",
+                channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
                 harness_config={"type": "oar", "oar_runtime": "fake"},
             )
             await repositories.mount_machine(
@@ -2512,8 +2525,8 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="u1"),
-                    to_actor=ActorRef(kind="thread", id=th_b.thread_id),
+                    from_actor=ActorRef(kind="user", id="u1"),
+                    mentions=(f"thread:{th_b.thread_id}",),
                     content=MessageContent(text="hello forked child"),
                 ),
             )
@@ -2619,7 +2632,7 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
     turn_failed_seen_before_abort: list[tuple[str, str, bool]] = []
 
     async def _spy_abort_turn(
-        channel_id: str, thread_id: str, turn_id: str, *, reason: str = "aborted"
+        thread_id: str, turn_id: str, reason: str = "aborted"
     ) -> Any:
         # P2-7: Verify turn_failed ThreadEvent is ALREADY committed in PG BEFORE abort_turn runs!
         async with pg_database.session() as spy_s:
@@ -2632,15 +2645,13 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
         )
         turn_failed_seen_before_abort.append((turn_id, reason, has_committed_failed))
         aborted_turns.append((turn_id, reason))
-        return await orig_abort_turn(channel_id, thread_id, turn_id, reason=reason)
+        return await orig_abort_turn(thread_id, turn_id, reason=reason)
 
     egress.abort_turn = _spy_abort_turn  # type: ignore[method-assign]
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     art_store = LocalFsArtifactStore(data_dir=tmp_path / "art_p19")
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=art_store,
     )
@@ -2759,7 +2770,6 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
         model_gateway=None,  # type: ignore[arg-type]
         egress_gate=egress,
         tool_executor=tool_executor,
-        pending_action_gate=pending_gate,
         oar_driver=oar_driver,
     )
 
@@ -2780,13 +2790,14 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
             ch = await repositories.create_channel(
                 s,
                 resource_group_id=rg.resource_group_id,
-                initial_members=[("user", "u1", "chat_user")],
+                initial_members=[
+                    repositories.MemberSpec(actor_kind="user", actor_id="u1", role="member")
+                ],
             )
             th = await repositories.create_thread(
                 s,
                 resource_group_id=rg.resource_group_id,
-                channel_id=ch.channel_id,
-                addressing_mode="implicit_default_recipient",
+                channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
                 harness_config={"type": "oar", "oar_runtime": "fake"},
             )
             await repositories.create_machine(
@@ -2812,8 +2823,8 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
                     s,
                     DeliverInput(
                         channel_id=ch.channel_id,
-                        from_actor=ActorRef(kind="external_actor", id="u1"),
-                        to_actor=ActorRef(kind="thread", id=th.thread_id),
+                        from_actor=ActorRef(kind="user", id="u1"),
+                        mentions=(f"thread:{th.thread_id}",),
                         content=MessageContent(text=text),
                     ),
                 )
@@ -2849,13 +2860,14 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
         client_mode["oar_enabled"] = True
 
         # 4. Transient httpx/Timeout/WS/MachineDaemonError/SSL errors -> failed, abort_turn,
-        #    turn_failed committed BEFORE abort_turn, and last_consumed_channel_seq preserved!
+        #    turn_failed committed BEFORE abort_turn, and membership last_consumed_seq preserved!
         from kaly.machine.backend import MachineDaemonError
 
         async with pg_database.session() as s:
-            th_before_errs = await repositories.get_thread(s, th.thread_id)
-            assert th_before_errs is not None
-            seq_before_errs = th_before_errs.last_consumed_channel_seq
+            cms_before = await repositories.list_thread_channels(s, th.thread_id)
+            cm_before_errs = next((m for m in cms_before if m.channel_id == ch.channel_id), None)
+            assert cm_before_errs is not None
+            seq_before_errs = cm_before_errs.last_consumed_seq
 
         for err_kind, exc_obj, expected_reason in (
             ("stream_error", httpx.ConnectError("conn refused"), "oar_transport_error"),
@@ -2890,12 +2902,13 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
         client_mode["stream_error"] = None
         client_mode["h2_error"] = None
 
-        # Verify persisted turn_failed ThreadEvents & preserved last_consumed_channel_seq!
+        # Verify persisted turn_failed ThreadEvents & preserved member.last_consumed_seq!
         async with pg_database.session() as s:
             events = await repositories.list_thread_events(s, th.thread_id, limit=200)
-            th_after_errs = await repositories.get_thread(s, th.thread_id)
-            assert th_after_errs is not None
-            assert th_after_errs.last_consumed_channel_seq >= seq_before_errs + 5
+            cms_after = await repositories.list_thread_channels(s, th.thread_id)
+            cm_after_errs = next((m for m in cms_after if m.channel_id == ch.channel_id), None)
+            assert cm_after_errs is not None
+            assert cm_after_errs.last_consumed_seq >= seq_before_errs + 5
         failed_reasons = [
             e.payload_json.get("reason") for e in events if e.event_type == "turn_failed"
         ]
@@ -2941,11 +2954,9 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
                 checkpoint=None,
                 rebuilt_context_text=None,
                 egress_gate=egress,
-                authorized_targets=[],
-                default_target=None,
-                implicit_default_eligible=False,
+                authorized_channel_ids=(),
+                default_channel_id=None,
                 control_queue=asyncio.Queue(),
-                last_channel_seq=7,
             )
         assert runtime.has_active_lease(host_handle.machine_id) is False
         client_mode["stream_error"] = None
@@ -2971,9 +2982,8 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
                         checkpoint=None,
                         rebuilt_context_text=None,
                         egress_gate=egress,
-                        authorized_targets=[],
-                        default_target=None,
-                        implicit_default_eligible=False,
+                        authorized_channel_ids=(),
+                        default_channel_id=None,
                         control_queue=asyncio.Queue(),
                     )
             else:
@@ -2987,9 +2997,8 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
                     checkpoint=None,
                     rebuilt_context_text=None,
                     egress_gate=egress,
-                    authorized_targets=[],
-                    default_target=None,
-                    implicit_default_eligible=False,
+                    authorized_channel_ids=(),
+                    default_channel_id=None,
                     control_queue=asyncio.Queue(),
                 )
                 assert res_ep.status == "failed"
@@ -3104,3 +3113,270 @@ async def test_reverse_h2_tunnel_client_real_self_signed_wss_tls_ca(tmp_path: Pa
             await asyncio.wait_for(connected_ev.wait(), timeout=3.0)
         finally:
             await good_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_catchup(
+    pg_database: Database,
+    redis_client: RedisClient,
+    tmp_path: Path,
+) -> None:
+    """Verify OAR missing_checkpoint crash recovery (non-noop) & unfolded transcript folding."""
+    artifact_store = LocalFsArtifactStore(data_dir=tmp_path / "artifacts")
+    fake_backend = FakeOarBackend()
+    registry = MachineBackendRegistry()
+    registry.register(fake_backend)
+
+    async with pg_database.session() as session:
+        rg = await repositories.create_resource_group(session, namespace="ns_oar_unfold")
+        ch = await repositories.create_channel(
+            session,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="user_1", role="member")
+            ],
+        )
+        handle = await fake_backend.create(
+            MachineCreateSpec(
+                machine_id="mc_oar_unfold",
+                namespace="ns_oar_unfold",
+                resource_group_id=rg.resource_group_id,
+                backend_type="fake_oar",
+            )
+        )
+        mc = await repositories.create_machine(
+            session,
+            resource_group_id=rg.resource_group_id,
+            backend_type="fake_oar",
+            machine_ref=handle.to_machine_ref(),
+            machine_id=handle.machine_id,
+        )
+        th = await repositories.create_thread(
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
+            harness_config={"type": "oar", "oar_runtime": "claude-code"},
+        )
+        await repositories.mount_machine(
+            session,
+            thread_id=th.thread_id,
+            machine_id=mc.machine_id,
+            alias="host",
+            permissions="rw",
+            is_execution_host=True,
+        )
+        await session.commit()
+
+    router = MessageRouter(redis_client)
+    egress = EgressGate(router=router, redis=redis_client)
+    tool_executor = KalyRuntimeToolExecutor(
+        database=pg_database,
+        egress_gate=egress,
+        machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
+        artifact_store=artifact_store,
+    )
+    shared_state: dict[str, Any] = {}
+    h2_log: list[tuple[str, str]] = []
+    oar_driver = OarTurnDriver(
+        database=pg_database,
+        registry=registry,
+        tool_executor=tool_executor,
+        artifact_store=artifact_store,
+        redis=redis_client,
+        control_client_factory=lambda _ep: FakeControlClient(
+            default_events=[
+                OarEvent(
+                    seq=1,
+                    event_type="text_delta",
+                    data={"text": f"@to: channel:{ch.channel_id}\nOAR acknowledged!"},
+                    raw_data="{}",
+                ),
+                OarEvent(
+                    seq=2,
+                    event_type="turn_completed",
+                    data={"usage": {"input_tokens": 5, "output_tokens": 3}},
+                    raw_data="{}",
+                ),
+            ],
+            shared_state=shared_state,
+        ),
+        tunnel_client_factory=lambda cfg, app, ctx: FakeTunnelClient(  # type: ignore[arg-type,return-value]
+            cfg, app, ctx, h2_log
+        ),
+    )
+    runner = ThreadLoopRunner(
+        database=pg_database,
+        redis=redis_client,
+        admission_guard=AdmissionGuard(_SimpleAdmission({"harness_type": "oar"})),
+        model_gateway=_DummyModelGateway(),
+        egress_gate=egress,
+        tool_executor=tool_executor,
+        oar_driver=oar_driver,
+    )
+
+    try:
+        # 1. Simulate OAR first-turn crash right after ingest_inbox_deliveries (pre-checkpoint):
+        #    thread.last_seq > 0, checkpoint is None, zero pending deliveries remain.
+        async with pg_database.session() as session:
+            await router.deliver(
+                session,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
+                    content=MessageContent(text="OAR_FIRST_TURN_CRASH_INPUT"),
+                ),
+            )
+            await session.commit()
+        async with pg_database.session() as session:
+            claimed1 = await repositories.claim_pending_threads(
+                session, worker_id="wk_oar_dead", batch_size=5, lease_ttl_seconds=30
+            )
+            tok1 = next(t.fencing_token for t in claimed1 if t.thread_id == th.thread_id)
+            th_row = await repositories.get_thread(session, th.thread_id)
+            assert th_row is not None
+            await ingest_inbox_deliveries(
+                session,
+                thread=th_row,
+                expected_token=tok1,
+                turn_id="turn_oar_crashed",
+                mode="turn_start",
+            )
+            await repositories.append_thread_event(
+                session,
+                thread_id=th.thread_id,
+                expected_token=tok1,
+                event_type="worker_lease_expired",
+                payload_json={"previous_owner": "wk_oar_dead"},
+            )
+            await repositories.release_lease(
+                session,
+                thread_id=th.thread_id,
+                expected_token=tok1,
+                status="interrupted",
+                has_pending_work=True,
+            )
+            await session.commit()
+
+        async with pg_database.session() as session:
+            claimed2 = await repositories.claim_pending_threads(
+                session, worker_id="wk_oar_rec", batch_size=5, lease_ttl_seconds=30
+            )
+            await session.commit()
+            tok2 = next(t.fencing_token for t in claimed2 if t.thread_id == th.thread_id)
+
+        out1 = await runner.run_turn(th.thread_id, tok2)
+        assert out1.status == "completed"
+        assert len(shared_state["prompts"]) == 1
+        assert "OAR_FIRST_TURN_CRASH_INPUT" in shared_state["prompts"][0][1]["text"]
+
+        async with pg_database.session() as session:
+            evs1 = await repositories.list_thread_events(session, th.thread_id, after_seq=0)
+            assert any(
+                e.event_type == "context_rebuilt"
+                and e.payload_json.get("reason") == "missing_checkpoint"
+                for e in evs1
+            )
+            ckpt1 = await repositories.get_latest_checkpoint(session, th.thread_id)
+            assert ckpt1 is not None
+            assert ckpt1.locality == "machine_local"
+            assert ckpt1.state == "complete"
+            assert ckpt1.harness_session_id
+
+            # 2. Append post-checkpoint higher-seq transcript_input & transcript_output!
+            th_after1 = await repositories.get_thread(session, th.thread_id)
+            assert th_after1 is not None
+            await repositories.append_thread_event(
+                session,
+                thread_id=th.thread_id,
+                expected_token=th_after1.fencing_token,
+                event_type="transcript_input",
+                payload_json={
+                    "channel_id": ch.channel_id,
+                    "channel_message_id": "msg_oar_unf_in",
+                    "channel_seq": 50,
+                    "from": {"kind": "user", "id": "user_1", "display_name": "User"},
+                    "origin": "user",
+                    "mentions": [],
+                    "text": "OAR_UNFOLDED_INPUT_MARKER",
+                    "attachments": [],
+                },
+            )
+            ev_unf_out = await repositories.append_thread_event(
+                session,
+                thread_id=th.thread_id,
+                expected_token=th_after1.fencing_token,
+                event_type="transcript_output",
+                payload_json={
+                    "channel_id": ch.channel_id,
+                    "channel_message_id": "msg_oar_unf_out",
+                    "channel_seq": 51,
+                    "mentions": [],
+                    "text": "OAR_UNFOLDED_OUTPUT_MARKER",
+                    "attachments": [],
+                },
+            )
+            assert ev_unf_out.seq > ckpt1.last_transcript_event_seq
+            await session.commit()
+
+        # Turn 2 folds post-checkpoint transcript events ONCE into OAR prompt & advances watermark.
+        async with pg_database.session() as session:
+            await router.deliver(
+                session,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
+                    content=MessageContent(text="OAR_TURN_2_FOLLOWUP"),
+                ),
+            )
+            await session.commit()
+        async with pg_database.session() as session:
+            claimed3 = await repositories.claim_pending_threads(
+                session, worker_id="wk_oar_t2", batch_size=5, lease_ttl_seconds=30
+            )
+            await session.commit()
+            tok3 = next(t.fencing_token for t in claimed3 if t.thread_id == th.thread_id)
+
+        out2 = await runner.run_turn(th.thread_id, tok3)
+        assert out2.status == "completed"
+        assert len(shared_state["prompts"]) == 2
+        prompt2 = shared_state["prompts"][1][1]["text"]
+        assert "OAR_UNFOLDED_INPUT_MARKER" in prompt2
+        assert "OAR_UNFOLDED_OUTPUT_MARKER" in prompt2
+        assert "OAR_TURN_2_FOLLOWUP" in prompt2
+
+        async with pg_database.session() as session:
+            ckpt2 = await repositories.get_latest_checkpoint(session, th.thread_id)
+            assert ckpt2 is not None
+            assert ckpt2.last_transcript_event_seq >= ev_unf_out.seq
+
+        # Turn 3 MUST NOT re-inject the already-folded events!
+        async with pg_database.session() as session:
+            await router.deliver(
+                session,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    mentions=(f"thread:{th.thread_id}",),
+                    content=MessageContent(text="OAR_TURN_3_CLEAN"),
+                ),
+            )
+            await session.commit()
+        async with pg_database.session() as session:
+            claimed4 = await repositories.claim_pending_threads(
+                session, worker_id="wk_oar_t3", batch_size=5, lease_ttl_seconds=30
+            )
+            await session.commit()
+            tok4 = next(t.fencing_token for t in claimed4 if t.thread_id == th.thread_id)
+
+        out3 = await runner.run_turn(th.thread_id, tok4)
+        assert out3.status == "completed"
+        assert len(shared_state["prompts"]) == 3
+        prompt3 = shared_state["prompts"][2][1]["text"]
+        assert "OAR_UNFOLDED_INPUT_MARKER" not in prompt3
+        assert "OAR_UNFOLDED_OUTPUT_MARKER" not in prompt3
+        assert "OAR_TURN_3_CLEAN" in prompt3
+    finally:
+        await oar_driver.aclose()
+        await tool_executor.aclose()

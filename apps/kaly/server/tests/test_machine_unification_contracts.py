@@ -6,17 +6,16 @@ Verifies:
   (zero injection when unchanged; ``Removed since last turn:`` on detach/retire/same-alias rebind;
   ``(unmounted)`` label for active unmounted machines)
 - Real PG-backed fail-closed ``capabilities ∩ mount.permissions ∩ tool_policies`` enforcement
-  in ``KalyRuntimeToolExecutor`` & ``RuntimeMcpApp`` (including ``deny`` / ``require_approval``
-  gates and ``CallToolResult(isError=True)`` passthrough)
+  in ``KalyRuntimeToolExecutor`` & ``RuntimeMcpApp`` (including ``deny`` gates and
+  ``CallToolResult(isError=True)`` passthrough)
 - Happy-path ``KalyRuntimeToolExecutor`` flows for ``create_machine`` (``machine``/``snapshot``),
   ``machine_fork`` (child alias, ``keep_awake_seconds``, ``409 machine_busy``, DB rollback),
   and Layer-3 ``machine_process_*``/``machine_terminal_*`` against compiled ``opensol`` (``tmux``)
 - Real ``LocalFsArtifactStore`` + ``LocalMachineCommandDispatcher`` snapshot deletion idempotency
-- Cross-ResourceGroup authorization fail-closed across ``machine_fork``, ``machine_snapshot``,
-  ``attach_machine``, ``create_machine`` (``source.kind="machine"`` & ``"snapshot"``), and
-  ``machine_keep_awake`` (cross-RG & ``ro`` mount)
+- Namespace-boundary authorization fail-closed (rejecting cross-namespace ``attach_machine`` /
+  ``create_machine(source=machine|snapshot)`` while allowing same-namespace cross-RG usage)
 - End-to-end error propagation from real ``KalyRuntimeToolExecutor`` through ``RuntimeMcpApp``
-  (``isError=True``) and ``execute_approved_action`` (``succeeded=False``, failed ``ToolEffect``)
+  (``isError=True``)
 """
 
 from __future__ import annotations
@@ -41,7 +40,6 @@ from kaly.loop.checkpoint import (
     compute_machine_state_digest,
     format_machine_state_update,
 )
-from kaly.loop.pending_actions import PendingActionGate, execute_approved_action
 from kaly.loop.tools import (
     CAPABILITY_TOOL_FAMILIES,
     PROCESS_RUNTIME_TOOLS,
@@ -247,11 +245,11 @@ def test_machine_state_digest_and_xml_delta_rendering() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pg_cross_rg_isolation_fail_closed_capabilities_mcp_and_pending_action(
+async def test_pg_namespace_isolation_fail_closed_capabilities_and_mcp(
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
-    """PG-backed tests for P0-1 cross-RG isolation, P1-8 MCP/PendingAction errors, and gating."""
+    """PG-backed tests for namespace isolation, same-namespace cross-RG ops, MCP deny & gating."""
     dispatched: list[str] = []
 
     class _StubDispatcher:
@@ -312,7 +310,9 @@ async def test_pg_cross_rg_isolation_fail_closed_capabilities_mcp_and_pending_ac
         rg_other_ns = await repositories.create_resource_group(s, namespace="ns_other")
         ch_a = await repositories.create_channel(s, resource_group_id=rg_a.resource_group_id)
         th_a = await repositories.create_thread(
-            s, resource_group_id=rg_a.resource_group_id, channel_id=ch_a.channel_id
+            s,
+            resource_group_id=rg_a.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch_a.channel_id)],
         )
 
         # Own machine (mounted ro) + own attached machine
@@ -365,51 +365,25 @@ async def test_pg_cross_rg_isolation_fail_closed_capabilities_mcp_and_pending_ac
             permissions="rw",
         )
 
-        # Foreign-RG shared machine (mounted on th_a with allow_cross_group_mount=True) to verify
-        # fork/snapshot/keep_awake still enforce owner RG even when mounted!
-        h_foreign_shared = MachineHandle(
-            machine_id="mc_foreign_shared",
+        # Same-namespace cross-RG machine (freely mountable without any cross-RG flag)
+        h_same_ns_b = MachineHandle(
+            machine_id="mc_same_ns_b",
             backend_type="docker",
             namespace="ns_sec",
             resource_group_id=rg_b.resource_group_id,
             ownership_mode="managed",
             capabilities=daemonless_caps,
         )
-        mc_foreign_shared = await repositories.create_machine(
+        mc_same_ns_b = await repositories.create_machine(
             s,
             resource_group_id=rg_b.resource_group_id,
             backend_type="docker",
             ownership_mode="managed",
-            machine_ref=h_foreign_shared.to_machine_ref(),
-            machine_id=h_foreign_shared.machine_id,
-            allow_cross_group_mount=True,
-        )
-        await repositories.mount_machine(
-            s,
-            thread_id=th_a.thread_id,
-            machine_id=mc_foreign_shared.machine_id,
-            alias="foreign_shared",
-            permissions="rw",
+            machine_ref=h_same_ns_b.to_machine_ref(),
+            machine_id=h_same_ns_b.machine_id,
         )
 
-        # Foreign-RG private machine (allow_cross_group_mount=False) + foreign-NS snapshot
-        h_foreign = MachineHandle(
-            machine_id="mc_foreign_b",
-            backend_type="docker",
-            namespace="ns_sec",
-            resource_group_id=rg_b.resource_group_id,
-            ownership_mode="managed",
-            capabilities=daemonless_caps,
-        )
-        mc_foreign = await repositories.create_machine(
-            s,
-            resource_group_id=rg_b.resource_group_id,
-            backend_type="docker",
-            ownership_mode="managed",
-            machine_ref=h_foreign.to_machine_ref(),
-            machine_id=h_foreign.machine_id,
-            allow_cross_group_mount=False,
-        )
+        # Foreign-namespace machine + snapshot (must be strictly isolated!)
         h_foreign_ns = MachineHandle(
             machine_id="mc_foreign_ns",
             backend_type="docker",
@@ -439,11 +413,9 @@ async def test_pg_cross_rg_isolation_fail_closed_capabilities_mcp_and_pending_ac
 
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=_StubDispatcher(),  # type: ignore[arg-type]
     )
 
@@ -453,8 +425,9 @@ async def test_pg_cross_rg_isolation_fail_closed_capabilities_mcp_and_pending_ac
             "tool_policies": {
                 "machine_files_write": "allow",
                 "machine_exec": "deny",
-                "machine_fork": "require_approval",
+                "machine_fork": "deny",
                 "create_machine": "allow",
+                "attach_machine": "allow",
             },
         }
     )
@@ -470,29 +443,31 @@ async def test_pg_cross_rg_isolation_fail_closed_capabilities_mcp_and_pending_ac
     )
 
     # ------------------------------------------------------------------
-    # 1. P0-1: Cross-RG authorization fail-closed on every Machine tool!
+    # 1. Namespace boundary enforcement & same-namespace cross-RG mount
     # ------------------------------------------------------------------
-    for bad_target in ({"machine": "foreign_shared"}, {"machine_id": mc_foreign.machine_id}):
-        res_fork_xrg = await executor.call_tool(ctx, "machine_fork", bad_target)
-        assert res_fork_xrg["error"] == "permission_denied"
-        assert res_fork_xrg["reason"] == "cross_group_fork_forbidden"
+    # Same-namespace cross-RG attach succeeds cleanly without any opt-in flag.
+    att_ok = await executor.call_tool(
+        ctx, "attach_machine", {"machine_id": mc_same_ns_b.machine_id, "alias": "same_ns_rg_b"}
+    )
+    assert att_ok["attached"] is True
 
-        res_snap_xrg = await executor.call_tool(ctx, "machine_snapshot", bad_target)
-        assert res_snap_xrg["error"] == "permission_denied"
-
-        res_ka_xrg = await executor.call_tool(
-            ctx,
-            "machine_keep_awake",
-            {**bad_target, "duration_seconds": 300},
-        )
-        assert res_ka_xrg["error"] == "permission_denied"
-
-    with pytest.raises(ForbiddenError):
+    # Cross-namespace attach fails closed with cross_namespace_forbidden!
+    with pytest.raises(ForbiddenError) as xns_att_exc:
         await executor.call_tool(
-            ctx, "attach_machine", {"machine_id": mc_foreign.machine_id, "alias": "stolen"}
+            ctx, "attach_machine", {"machine_id": mc_foreign_ns.machine_id, "alias": "stolen"}
         )
+    assert xns_att_exc.value.code == "cross_namespace_forbidden"
 
-    # Even with machine_fork="allow", create_machine(source.kind="machine") rejects foreign RG!
+    # Unmounted cross-namespace machine rejected on fork / snapshot / keep_awake!
+    for tool_name, extra_args in (
+        ("machine_fork", {"machine_id": mc_foreign_ns.machine_id}),
+        ("machine_snapshot", {"machine_id": mc_foreign_ns.machine_id}),
+        ("machine_keep_awake", {"machine_id": mc_foreign_ns.machine_id, "duration_seconds": 300}),
+    ):
+        with pytest.raises(NotFoundError):
+            await executor.call_tool(ctx, tool_name, extra_args)
+
+    # Even with machine_fork="allow", create_machine rejects foreign-namespace machine & snapshot!
     ctx_fork_allowed = TunnelContext(
         tunnel_id=ctx.tunnel_id,
         thread_id=th_a.thread_id,
@@ -503,16 +478,15 @@ async def test_pg_cross_rg_isolation_fail_closed_capabilities_mcp_and_pending_ac
         turn_id="turn_sec",
         tool_policies={**effective_policies, "machine_fork": "allow"},
     )
-    with pytest.raises(ForbiddenError) as xrg_create_exc:
+    with pytest.raises(NotFoundError):
         await executor.call_tool(
             ctx_fork_allowed,
             "create_machine",
             {
                 "backend_type": "docker",
-                "source": {"kind": "machine", "machine_id": mc_foreign.machine_id},
+                "source": {"kind": "machine", "machine_id": mc_foreign_ns.machine_id},
             },
         )
-    assert xrg_create_exc.value.code == "cross_group_fork_forbidden"
 
     with pytest.raises(NotFoundError):
         await executor.call_tool(
@@ -565,7 +539,7 @@ async def test_pg_cross_rg_isolation_fail_closed_capabilities_mcp_and_pending_ac
     assert res_ka_att["supported"] is False
 
     # ------------------------------------------------------------------
-    # 3. P1-8 & P2-4: RuntimeMcpApp enforces deny / require_approval / isError passthrough!
+    # 3. RuntimeMcpApp enforces deny & isError passthrough cleanly!
     # ------------------------------------------------------------------
     async def _raw_mcp_error_tool(_c: TunnelContext, _a: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -576,7 +550,6 @@ async def test_pg_cross_rg_isolation_fail_closed_capabilities_mcp_and_pending_ac
     executor_with_custom = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=_StubDispatcher(),  # type: ignore[arg-type]
         custom_handlers={"custom_preformatted_err": _raw_mcp_error_tool},
     )
@@ -658,111 +631,242 @@ async def test_pg_cross_rg_isolation_fail_closed_capabilities_mcp_and_pending_ac
             "isError": True,
         }
 
-        # "require_approval" policy creates a PendingAction instead of calling the tool directly.
-        async with pg_database.session() as s:
-            th_row_pre = await repositories.get_thread(s, th_a.thread_id)
-            assert th_row_pre is not None
-            th_row_pre.has_pending_work = True
-            await s.commit()
-        async with pg_database.session() as s:
-            cl_pre = await repositories.claim_pending_threads(
-                s, worker_id="wk_mcp_pa", batch_size=1, lease_ttl_seconds=30
-            )
-            mcp_tok = cl_pre[0].fencing_token
-            await s.commit()
-        mcp_ctx = TunnelContext(
-            tunnel_id=ctx.tunnel_id,
-            thread_id=th_a.thread_id,
-            resource_group_id=rg_a.resource_group_id,
-            namespace="ns_sec",
-            machine_id="",
-            fencing_token=mcp_tok,
-            turn_id="turn_sec",
-            tool_policies={**effective_policies, "custom_preformatted_err": "allow"},
-        )
-        appr_r = await client.post(
-            "/",
-            headers={"Mcp-Session-Id": sid},
-            json={
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": {"name": "machine_fork", "arguments": {"machine": "box"}},
-            },
-        )
-        assert appr_r.status_code == 200
-        appr_res = appr_r.json()["result"]
-        assert appr_res["isError"] is False
-        appr_body = json.loads(appr_res["content"][0]["text"])
-        assert appr_body["status"] == "pending_approval"
-        assert appr_body["tool_name"] == "machine_fork"
-
-        # Release lease before Step 4 claims again.
-        async with pg_database.session() as s:
-            await repositories.release_lease(
-                s, thread_id=th_a.thread_id, expected_token=mcp_tok
-            )
-            await s.commit()
-
-    # ------------------------------------------------------------------
-    # 4. P1-8: execute_approved_action marks structured fail-closed errors as failed!
-    # ------------------------------------------------------------------
-    async with pg_database.session() as s:
-        th_row = await repositories.get_thread(s, th_a.thread_id)
-        assert th_row is not None
-        th_row.has_pending_work = True
-        await s.commit()
-
-    async with pg_database.session() as s:
-        claimed = await repositories.claim_pending_threads(
-            s, worker_id="wk_pa_sec", batch_size=1, lease_ttl_seconds=30
-        )
-        tok = claimed[0].fencing_token
-        action, _ = await repositories.create_or_get_pending_action(
-            s,
-            thread_id=th_a.thread_id,
-            expected_token=tok,
-            tool_name="machine_fork",
-            args_hash="hash_xrg_fork",
-            validated_args={"machine_id": mc_foreign.machine_id},
-            turn_id="turn_sec",
-            tool_call_id="tc_xrg_fork",
-        )
-        await repositories.resolve_pending_action(
-            s,
-            action_id=action.action_id,
-            status="approved",
-            answered_by="user_1",
-        )
-        await s.commit()
-
-    ctx_claimed = TunnelContext(
-        tunnel_id=ctx.tunnel_id,
-        thread_id=th_a.thread_id,
-        resource_group_id=rg_a.resource_group_id,
-        namespace="ns_sec",
-        machine_id="",
-        fencing_token=tok,
-        turn_id="turn_sec",
-        tool_policies=ctx.tool_policies,
-    )
-    outcome = await execute_approved_action(
-        database=pg_database,
-        egress_gate=egress,
-        tool_executor=executor,
-        tunnel_ctx=ctx_claimed,
-        action_id=action.action_id,
-        channel_id=ch_a.channel_id,
-        turn_id="turn_sec",
-    )
-    assert outcome.status == "failed"
-    assert outcome.result["error"] == "permission_denied"
-    async with pg_database.session() as s:
-        effects = await repositories.list_tool_effects(s, th_a.thread_id)
-        assert any(e.tool_name == "machine_fork" and e.status == "failed" for e in effects)
-
     # Zero dispatcher calls were ever issued!
     assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_pg_same_namespace_cross_rg_machine_tools_and_derived_ownership(
+    pg_database: Database,
+    redis_client: RedisClient,
+) -> None:
+    """Positive coverage for all 5 cross-RG same-namespace Machine tools and ctx.rg ownership."""
+    call_log: list[tuple[str, str]] = []
+
+    caps = MachineCapabilities(
+        ownership_mode="managed",
+        sleep_behavior="ephemeral",
+        supports_keep_awake=True,
+        fork_fidelity="filesystem_only",
+        snapshot_fidelity="filesystem_only",
+        files=FilesCapabilitiesProjection(
+            enabled=True, mode="rw", supports_list=False, via="opensol_transfer"
+        ),
+        processes={"enabled": False},
+    )
+
+    class _PositiveDispatcher:
+        async def keep_awake(self, *, machine_id: str, **_kw: Any) -> dict[str, Any]:
+            call_log.append(("keep_awake", machine_id))
+            return {"supported": True}
+
+        async def fork_machine(
+            self,
+            *,
+            source_machine_id: str,
+            target_machine_id: str,
+            target_resource_group_id: str,
+            target_namespace: str,
+            source_backend_type: str,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            call_log.append(("fork_machine", source_machine_id))
+            h = MachineHandle(
+                machine_id=target_machine_id,
+                backend_type=source_backend_type,
+                namespace=target_namespace,
+                resource_group_id=target_resource_group_id,
+                ownership_mode="managed",
+                capabilities=caps,
+            )
+            return {"machine_ref": h.to_machine_ref(), "actual_fidelity": "filesystem_only"}
+
+        async def create_snapshot(
+            self, *, machine_id: str, **_kw: Any
+        ) -> dict[str, Any]:
+            call_log.append(("create_snapshot", machine_id))
+            return {
+                "snapshot_ref": f"artifact://ns_xrg/{machine_id}.tar.zst",
+                "actual_fidelity": "filesystem_only",
+            }
+
+        async def create_machine(
+            self,
+            *,
+            namespace: str,
+            resource_group_id: str,
+            backend_type: str,
+            options: dict[str, Any] | None = None,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            mid = str((options or {}).get("machine_id") or "m_created")
+            call_log.append(("create_machine", mid))
+            h = MachineHandle(
+                machine_id=mid,
+                backend_type=backend_type,
+                namespace=namespace,
+                resource_group_id=resource_group_id,
+                ownership_mode="managed",
+                capabilities=caps,
+            )
+            return {"machine_ref": h.to_machine_ref()}
+
+        async def retire_machine(self, *, machine_id: str, **_kw: Any) -> dict[str, Any]:
+            call_log.append(("retire_machine", machine_id))
+            return {"retired": True}
+
+    async with pg_database.session() as s:
+        rg_a = await repositories.create_resource_group(s, namespace="ns_xrg")
+        rg_b = await repositories.create_resource_group(s, namespace="ns_xrg")
+        ch_a = await repositories.create_channel(s, resource_group_id=rg_a.resource_group_id)
+        th_a = await repositories.create_thread(
+            s,
+            resource_group_id=rg_a.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch_a.channel_id)],
+        )
+        h_b = MachineHandle(
+            machine_id="mc_xrg_b",
+            backend_type="docker",
+            namespace="ns_xrg",
+            resource_group_id=rg_b.resource_group_id,
+            ownership_mode="managed",
+            capabilities=caps,
+        )
+        mc_b = await repositories.create_machine(
+            s,
+            resource_group_id=rg_b.resource_group_id,
+            backend_type="docker",
+            ownership_mode="managed",
+            machine_ref=h_b.to_machine_ref(),
+            machine_id=h_b.machine_id,
+        )
+        snap_b = await repositories.create_snapshot_record(
+            s,
+            resource_group_id=rg_b.resource_group_id,
+            namespace="ns_xrg",
+            backend_type="docker",
+            snapshot_ref="artifact://ns_xrg/rg_b_base.tar.zst",
+            source_machine_id=mc_b.machine_id,
+            actual_fidelity="filesystem_only",
+        )
+        await s.commit()
+
+    router = MessageRouter(redis_client)
+    egress = EgressGate(router=router, redis=redis_client)
+    executor = KalyRuntimeToolExecutor(
+        database=pg_database,
+        egress_gate=egress,
+        machine_dispatcher=_PositiveDispatcher(),  # type: ignore[arg-type]
+    )
+    policies = build_effective_tool_policies(
+        {
+            "tool_policies": {
+                "attach_machine": "allow",
+                "create_machine": "allow",
+                "machine_fork": "allow",
+                "machine_snapshot": "allow",
+                "retire_machine": "allow",
+            }
+        }
+    )
+    ctx = TunnelContext(
+        tunnel_id="tun_xrg",
+        thread_id=th_a.thread_id,
+        resource_group_id=rg_a.resource_group_id,
+        namespace="ns_xrg",
+        machine_id="",
+        fencing_token=1,
+        turn_id="turn_xrg",
+        tool_policies=policies,
+    )
+
+    # 1. Attach cross-RG machine rw & invoke machine_keep_awake positively.
+    att = await executor.call_tool(
+        ctx, "attach_machine", {"machine_id": mc_b.machine_id, "alias": "peer_b"}
+    )
+    assert att["attached"] is True
+    ka = await executor.call_tool(
+        ctx, "machine_keep_awake", {"machine": "peer_b", "duration_seconds": 300}
+    )
+    assert ka["supported"] is True
+    assert ka["machine_id"] == mc_b.machine_id
+    assert ka["awake_until"] is not None
+    async with pg_database.session() as verify_ka:
+        m_b_ka = await repositories.get_machine(verify_ka, mc_b.machine_id)
+        assert m_b_ka is not None and m_b_ka.awake_until is not None
+
+    # 2. machine_fork on cross-RG mounted machine -> derived Machine owned by ctx.resource_group_id!
+    forked = await executor.call_tool(
+        ctx, "machine_fork", {"machine": "peer_b", "alias": "fork_from_b"}
+    )
+    forked_mid = forked["machine_id"]
+    assert forked["actual_fidelity"] == "filesystem_only"
+
+    # 3. machine_snapshot on cross-RG mounted machine -> Snapshot owned by ctx.resource_group_id!
+    snapped = await executor.call_tool(
+        ctx, "machine_snapshot", {"machine": "peer_b", "label": "snap_from_b"}
+    )
+    snapped_id = snapped["snapshot_id"]
+    assert snapped["machine_id"] == mc_b.machine_id
+
+    # 4. create_machine(source=machine) and create_machine(source=snapshot) across same-ns RGs ->
+    #    both new Machines owned by ctx.resource_group_id!
+    cm_from_mc = await executor.call_tool(
+        ctx,
+        "create_machine",
+        {
+            "backend_type": "docker",
+            "alias": "cm_mc_b",
+            "source": {"kind": "machine", "machine_id": mc_b.machine_id},
+        },
+    )
+    cm_from_snap = await executor.call_tool(
+        ctx,
+        "create_machine",
+        {
+            "backend_type": "docker",
+            "alias": "cm_snap_b",
+            "source": {"kind": "snapshot", "snapshot_id": snap_b.snapshot_id},
+        },
+    )
+
+    # 5. retire_machine on cross-RG same-namespace machine succeeds cleanly!
+    ret = await executor.call_tool(ctx, "retire_machine", {"machine_id": mc_b.machine_id})
+    assert ret["retired"] is True
+    assert ret["status"] == "retired"
+
+    # Verify DB ownership & state invariants across all created/modified records.
+    async with pg_database.session() as verify:
+        m_forked = await repositories.get_machine(verify, forked_mid)
+        m_cm_mc = await repositories.get_machine(verify, cm_from_mc["machine_id"])
+        m_cm_snap = await repositories.get_machine(verify, cm_from_snap["machine_id"])
+        s_new = await repositories.get_snapshot_record(verify, snapped_id)
+        m_b_after = await repositories.get_machine(verify, mc_b.machine_id)
+
+        assert m_forked is not None
+        assert m_forked.resource_group_id == rg_a.resource_group_id
+        assert m_forked.parent_machine_id == mc_b.machine_id
+
+        assert s_new is not None
+        assert s_new.resource_group_id == rg_a.resource_group_id
+        assert s_new.source_machine_id == mc_b.machine_id
+
+        assert m_cm_mc is not None
+        assert m_cm_mc.resource_group_id == rg_a.resource_group_id
+        assert m_cm_mc.parent_machine_id == mc_b.machine_id
+
+        assert m_cm_snap is not None
+        assert m_cm_snap.resource_group_id == rg_a.resource_group_id
+        assert m_cm_snap.base_snapshot_id == snap_b.snapshot_id
+
+        assert m_b_after is not None
+        assert m_b_after.status == "retired"
+        assert m_b_after.awake_until is None
+
+    assert ("keep_awake", mc_b.machine_id) in call_log
+    assert ("fork_machine", mc_b.machine_id) in call_log
+    assert ("create_snapshot", mc_b.machine_id) in call_log
+    assert ("retire_machine", mc_b.machine_id) in call_log
 
 
 def _assert_args_match_schema(
@@ -825,11 +929,9 @@ async def test_pg_agent_machine_fork_create_from_source_and_real_tmux_layer3(
     )
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=dispatcher,
         artifact_store=art_store,
         redis=redis_client,
@@ -857,40 +959,43 @@ async def test_pg_agent_machine_fork_create_from_source_and_real_tmux_layer3(
 
         async with pg_database.session() as s:
             rg_a = await repositories.create_resource_group(s, namespace="ns_p03")
-            rg_b = await repositories.create_resource_group(s, namespace="ns_p03")
+            rg_other_ns = await repositories.create_resource_group(s, namespace="ns_p03_other")
             ch_a = await repositories.create_channel(
                 s,
                 resource_group_id=rg_a.resource_group_id,
-                initial_members=[("user", "u1", "chat_user")],
+                initial_members=[
+                    repositories.MemberSpec(actor_kind="user", actor_id="u1", role="member")
+                ],
             )
             th_a = await repositories.create_thread(
                 s,
                 resource_group_id=rg_a.resource_group_id,
-                channel_id=ch_a.channel_id,
-                addressing_mode="implicit_default_recipient",
+                channel_memberships=[
+                    repositories.ChannelMembershipSpec(channel_id=ch_a.channel_id)
+                ],
             )
-            # Same-namespace foreign-RG snapshot for cross-RG ForbiddenError check
+            # Cross-namespace snapshot for namespace-boundary NotFoundError check
             h_other = MachineHandle(
-                machine_id="mc_other_rg_p03",
+                machine_id="mc_other_ns_p03",
                 backend_type="local",
-                namespace="ns_p03",
-                resource_group_id=rg_b.resource_group_id,
+                namespace="ns_p03_other",
+                resource_group_id=rg_other_ns.resource_group_id,
                 ownership_mode="managed",
             )
             await repositories.create_machine(
                 s,
-                resource_group_id=rg_b.resource_group_id,
+                resource_group_id=rg_other_ns.resource_group_id,
                 backend_type="local",
                 machine_ref=h_other.to_machine_ref(),
                 machine_id=h_other.machine_id,
             )
-            snap_other_rg = await repositories.create_snapshot_record(
+            snap_other_ns = await repositories.create_snapshot_record(
                 s,
-                namespace="ns_p03",
-                resource_group_id=rg_b.resource_group_id,
+                namespace="ns_p03_other",
+                resource_group_id=rg_other_ns.resource_group_id,
                 source_machine_id=h_other.machine_id,
                 backend_type="local",
-                snapshot_ref="artifact://ns_p03/other.tar.zst",
+                snapshot_ref="artifact://ns_p03_other/other.tar.zst",
                 actual_fidelity="filesystem_only",
             )
             await s.commit()
@@ -1034,14 +1139,14 @@ async def test_pg_agent_machine_fork_create_from_source_and_real_tmux_layer3(
         )
         assert restored_read["content"] == "from-parent\n"
 
-        # Same-namespace cross-RG snapshot rejected with ForbiddenError!
-        with pytest.raises(ForbiddenError):
+        # Cross-namespace snapshot rejected fail-closed with NotFoundError!
+        with pytest.raises(NotFoundError):
             await executor.call_tool(
                 ctx,
                 "create_machine",
                 {
                     "backend_type": "local",
-                    "source": {"kind": "snapshot", "snapshot_id": snap_other_rg.snapshot_id},
+                    "source": {"kind": "snapshot", "snapshot_id": snap_other_ns.snapshot_id},
                 },
             )
 
@@ -1073,7 +1178,6 @@ async def test_pg_agent_machine_fork_create_from_source_and_real_tmux_layer3(
         busy_exec = KalyRuntimeToolExecutor(
             database=pg_database,
             egress_gate=egress,
-            pending_action_gate=pending_gate,
             machine_dispatcher=_BusyAndRollbackDispatcher("busy"),  # type: ignore[arg-type]
         )
         busy_out = await busy_exec.call_tool(ctx, "machine_fork", {"machine": "dev"})
@@ -1083,7 +1187,6 @@ async def test_pg_agent_machine_fork_create_from_source_and_real_tmux_layer3(
         rb_exec = KalyRuntimeToolExecutor(
             database=pg_database,
             egress_gate=egress,
-            pending_action_gate=pending_gate,
             machine_dispatcher=_BusyAndRollbackDispatcher("ok"),  # type: ignore[arg-type]
         )
         with pytest.raises(ConflictError):
@@ -1345,13 +1448,12 @@ async def test_pg_snapshot_delete_real_artifact_store_idempotency_and_errors(
 
 
 @pytest.mark.asyncio
-async def test_pg_create_machine_fork_policy_approval_lost_and_layer3_wait_signal_output(
+async def test_pg_create_machine_fork_policy_lost_and_layer3_wait_signal_output(
     pg_database: Database,
     redis_client: RedisClient,
     tmp_path: Path,
 ) -> None:
-    """P1-3 & P1-11: stricter-of-two fork policy, PendingAction approval, MachineLost & Layer-3."""
-    from kaly.loop.pending_actions import execute_approved_action
+    """Stricter-of-two fork policy (allow vs deny), MachineLost & Layer-3 tools."""
     from kaly.machine.backend import MachineLostError
     from kaly.transport.runtime_mcp import resolve_effective_tool_policy
 
@@ -1383,11 +1485,9 @@ async def test_pg_create_machine_fork_policy_approval_lost_and_layer3_wait_signa
     )
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=dispatcher,
         artifact_store=art_store,
         redis=redis_client,
@@ -1398,18 +1498,20 @@ async def test_pg_create_machine_fork_policy_approval_lost_and_layer3_wait_signa
             rg = await repositories.create_resource_group(s, namespace="ns_p13")
             ch = await repositories.create_channel(s, resource_group_id=rg.resource_group_id)
             th = await repositories.create_thread(
-                s, resource_group_id=rg.resource_group_id, channel_id=ch.channel_id
+                s,
+                resource_group_id=rg.resource_group_id,
+                channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
             )
             await s.commit()
 
-        # 1. Policy strictness matrix on resolve_effective_tool_policy:
+        # 1. Policy matrix on resolve_effective_tool_policy (strictly allow | deny):
         fork_args_probe = {
             "backend_type": "local",
             "source": {"kind": "machine", "machine_id": "mc_any"},
         }
         assert (
             resolve_effective_tool_policy(
-                {"create_machine": "require_approval", "machine_fork": "deny"},
+                {"create_machine": "allow", "machine_fork": "deny"},
                 "create_machine",
                 fork_args_probe,
             )
@@ -1417,19 +1519,19 @@ async def test_pg_create_machine_fork_policy_approval_lost_and_layer3_wait_signa
         )
         assert (
             resolve_effective_tool_policy(
-                {"create_machine": "allow", "machine_fork": "require_approval"},
+                {"create_machine": "deny", "machine_fork": "allow"},
                 "create_machine",
                 fork_args_probe,
             )
-            == "require_approval"
+            == "deny"
         )
         assert (
             resolve_effective_tool_policy(
-                {"create_machine": "require_approval", "machine_fork": "require_approval"},
+                {"create_machine": "allow", "machine_fork": "allow"},
                 "create_machine",
                 fork_args_probe,
             )
-            == "require_approval"
+            == "allow"
         )
         assert resolve_effective_tool_policy({}, "create_machine", fork_args_probe) == "deny"
 
@@ -1480,8 +1582,7 @@ async def test_pg_create_machine_fork_policy_approval_lost_and_layer3_wait_signa
             )
         assert empty_exc.value.code == "policy_denied"
 
-        # 3. RuntimeMcpApp rejects create_machine="require_approval" + machine_fork="deny"
-        #    immediately with policy_denied (NO PendingAction created)!
+        # 3. RuntimeMcpApp rejects create_machine="allow" + machine_fork="deny" with policy_denied!
         mcp_app = RuntimeMcpApp(executor)
         deny_fork_ctx = TunnelContext(
             tunnel_id="tun_p13_df",
@@ -1491,8 +1592,9 @@ async def test_pg_create_machine_fork_policy_approval_lost_and_layer3_wait_signa
             machine_id="",
             fencing_token=1,
             turn_id="turn_p13_3",
-            tool_policies={"create_machine": "require_approval", "machine_fork": "deny"},
+            tool_policies={"create_machine": "allow", "machine_fork": "deny"},
         )
+
         async def _call_mcp_tool(
             app: RuntimeMcpApp,
             ctx_val: TunnelContext,
@@ -1535,117 +1637,7 @@ async def test_pg_create_machine_fork_policy_approval_lost_and_layer3_wait_signa
         assert df_res["isError"] is True
         assert json.loads(df_res["content"][0]["text"])["error"] == "policy_denied"
 
-        # 4. Human-approved PendingAction with BOTH create_machine="require_approval" and
-        #    machine_fork="require_approval" EXECUTES AND SUCCEEDS cleanly!
-        #    (Plus config flip to machine_fork="deny" produces rejected_by_config_change!)
-        async with pg_database.session() as s:
-            th_row = await repositories.get_thread(s, th.thread_id)
-            assert th_row is not None
-            th_row.has_pending_work = True
-            await s.commit()
-        async with pg_database.session() as s:
-            claimed = await repositories.claim_pending_threads(
-                s, worker_id="wk_p13", batch_size=1, lease_ttl_seconds=30
-            )
-            await s.commit()
-        assert claimed
-        ftok = claimed[0].fencing_token
-
-        req_args = {
-            "backend_type": "local",
-            "source": {"kind": "machine", "machine_id": parent_id, "fidelity": "auto"},
-            "alias": "approved_fork",
-            "keep_awake_seconds": 0,
-        }
-        approval = await pending_gate.request_approval(
-            thread_id=th.thread_id,
-            channel_id=ch.channel_id,
-            expected_token=ftok,
-            tool_name="create_machine",
-            validated_args=req_args,
-            turn_id="turn_p13_ap",
-            tool_call_id="tc_p13_ap",
-            yield_turn=True,
-        )
-        async with pg_database.session() as s:
-            await repositories.resolve_pending_action(
-                s,
-                action_id=approval.action_id,
-                status="approved",
-                answered_by="human_1",
-            )
-            await s.commit()
-
-        # First: if config flipped machine_fork="deny" before exec -> rejected_by_config_change!
-        approval_denied = await pending_gate.request_approval(
-            thread_id=th.thread_id,
-            channel_id=ch.channel_id,
-            expected_token=ftok,
-            tool_name="create_machine",
-            validated_args={**req_args, "alias": "flipped_deny"},
-            turn_id="turn_p13_flip",
-            tool_call_id="tc_p13_flip",
-            yield_turn=True,
-        )
-        async with pg_database.session() as s:
-            await repositories.resolve_pending_action(
-                s,
-                action_id=approval_denied.action_id,
-                status="approved",
-                answered_by="human_1",
-            )
-            await s.commit()
-        flip_ctx = TunnelContext(
-            tunnel_id="tun_p13_flip",
-            thread_id=th.thread_id,
-            resource_group_id=rg.resource_group_id,
-            namespace="ns_p13",
-            machine_id="",
-            fencing_token=ftok,
-            turn_id="turn_p13_flip",
-            tool_policies={"create_machine": "require_approval", "machine_fork": "deny"},
-        )
-        flip_res = await execute_approved_action(
-            database=pg_database,
-            egress_gate=egress,
-            tool_executor=executor,
-            tunnel_ctx=flip_ctx,
-            channel_id=ch.channel_id,
-            turn_id="turn_p13_flip",
-            action_id=approval_denied.action_id,
-        )
-        assert flip_res.status == "rejected_by_config_change"
-
-        # Second: both require_approval -> human-approved action EXECUTES and forks cleanly!
-        both_req_ctx = TunnelContext(
-            tunnel_id="tun_p13_both",
-            thread_id=th.thread_id,
-            resource_group_id=rg.resource_group_id,
-            namespace="ns_p13",
-            machine_id="",
-            fencing_token=ftok,
-            turn_id="turn_p13_ap",
-            tool_policies={
-                "create_machine": "require_approval",
-                "machine_fork": "require_approval",
-            },
-        )
-        ok_res = await execute_approved_action(
-            database=pg_database,
-            egress_gate=egress,
-            tool_executor=executor,
-            tunnel_ctx=both_req_ctx,
-            channel_id=ch.channel_id,
-            turn_id="turn_p13_ap",
-            action_id=approval.action_id,
-        )
-        assert ok_res.status == "executed"
-        assert isinstance(ok_res.result, dict)
-        assert ok_res.result["parent_machine_id"] == parent_id
-        assert ok_res.result["alias"] == "approved_fork"
-        approved_child_id = ok_res.result["machine_id"]
-
-        # 5. MachineLostError during create_machine(source.kind="machine") maps to machine_lost!
+        # 4. MachineLostError during create_machine(source.kind="machine") maps to machine_lost!
         class _LostForkDispatcher:
             async def fork_machine(self, **_kw: Any) -> dict[str, Any]:
                 raise MachineLostError("physical VM vanished")
@@ -1653,7 +1645,6 @@ async def test_pg_create_machine_fork_policy_approval_lost_and_layer3_wait_signa
         lost_exec = KalyRuntimeToolExecutor(
             database=pg_database,
             egress_gate=egress,
-            pending_action_gate=pending_gate,
             machine_dispatcher=_LostForkDispatcher(),  # type: ignore[arg-type]
         )
         lost_out = await lost_exec.call_tool(
@@ -1738,7 +1729,6 @@ async def test_pg_create_machine_fork_policy_approval_lost_and_layer3_wait_signa
         l3_exec = KalyRuntimeToolExecutor(
             database=pg_database,
             egress_gate=egress,
-            pending_action_gate=pending_gate,
             machine_dispatcher=_Layer3Dispatcher(),  # type: ignore[arg-type]
         )
         wait_args = {
@@ -1769,22 +1759,21 @@ async def test_pg_create_machine_fork_policy_approval_lost_and_layer3_wait_signa
         assert o_out["data"] == "chunk-out"
         assert [op for op, _ in proc_calls] == ["wait", "signal", "output_read"]
 
-        # Clean up created local machines
-        for mid in (parent_id, approved_child_id):
-            await executor.call_tool(
-                TunnelContext(
-                    tunnel_id="tun_p13_clean",
-                    thread_id=th.thread_id,
-                    resource_group_id=rg.resource_group_id,
-                    namespace="ns_p13",
-                    machine_id="",
-                    fencing_token=ftok,
-                    turn_id="turn_clean",
-                    tool_policies={"retire_machine": "allow"},
-                ),
-                "retire_machine",
-                {"machine_id": mid},
-            )
+        # Clean up created local machine
+        await executor.call_tool(
+            TunnelContext(
+                tunnel_id="tun_p13_clean",
+                thread_id=th.thread_id,
+                resource_group_id=rg.resource_group_id,
+                namespace="ns_p13",
+                machine_id="",
+                fencing_token=1,
+                turn_id="turn_clean",
+                tool_policies={"retire_machine": "allow"},
+            ),
+            "retire_machine",
+            {"machine_id": parent_id},
+        )
     finally:
         await keep_awake.aclose()
         await registry.aclose()
@@ -1820,12 +1809,10 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
     registry = MachineBackendRegistry(opensol_runtime=runtime)
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     art_store = LocalFsArtifactStore(data_dir=tmp_path / "p23_art")
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=art_store,
     )
@@ -1845,18 +1832,23 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
             ch_a = await repositories.create_channel(
                 s,
                 resource_group_id=rg_a.resource_group_id,
-                initial_members=[("user", "u1", "chat_user")],
+                initial_members=[
+                    repositories.MemberSpec(actor_kind="user", actor_id="u1", role="member")
+                ],
             )
             th_a = await repositories.create_thread(
                 s,
                 resource_group_id=rg_a.resource_group_id,
-                channel_id=ch_a.channel_id,
-                addressing_mode="implicit_default_recipient",
+                channel_memberships=[
+                    repositories.ChannelMembershipSpec(channel_id=ch_a.channel_id)
+                ],
             )
             th_oar = await repositories.create_thread(
                 s,
                 resource_group_id=rg_a.resource_group_id,
-                channel_id=ch_a.channel_id,
+                channel_memberships=[
+                    repositories.ChannelMembershipSpec(channel_id=ch_a.channel_id)
+                ],
                 harness_config={"type": "oar", "oar_runtime": "fake"},
             )
             await s.commit()
@@ -1919,7 +1911,6 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
                 backend_type="e2b",
                 machine_ref=h_cross.to_machine_ref(),
                 machine_id=h_cross.machine_id,
-                allow_cross_group_mount=True,
             )
             await repositories.mount_machine(
                 s,
@@ -1968,7 +1959,6 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
             admission_guard=AdmissionGuard(_RevokingAdmission()),  # type: ignore[arg-type]
             model_gateway=_DummyGateway(),  # type: ignore[arg-type]
             egress_gate=egress,
-            pending_action_gate=pending_gate,
             tool_executor=tool_executor,
             oar_driver=None,
             machine_registry=registry,
@@ -1978,8 +1968,8 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
                 s,
                 DeliverInput(
                     channel_id=ch_a.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="u1"),
-                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    from_actor=ActorRef(kind="user", id="u1"),
+                    mentions=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="hello before built-in revoke"),
                 ),
             )
@@ -2016,7 +2006,7 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
                 status="failed",
                 reason="revoked_during_oar",
                 host_machine_id=h_cross.machine_id,
-                last_consumed_channel_seq=int(kwargs.get("last_channel_seq") or 0),
+                last_transcript_event_seq=int(kwargs.get("last_transcript_event_seq") or 0),
             )
 
         oar_driver.execute_turn = _fake_oar_execute_turn  # type: ignore[method-assign]
@@ -2026,7 +2016,6 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
             admission_guard=AdmissionGuard(_RevokingAdmission()),  # type: ignore[arg-type]
             model_gateway=_DummyGateway(),  # type: ignore[arg-type]
             egress_gate=egress,
-            pending_action_gate=pending_gate,
             tool_executor=tool_executor,
             oar_driver=oar_driver,
             machine_registry=registry,
@@ -2036,8 +2025,8 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
                 s,
                 DeliverInput(
                     channel_id=ch_a.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="u1"),
-                    to_actor=ActorRef(kind="thread", id=th_oar.thread_id),
+                    from_actor=ActorRef(kind="user", id="u1"),
+                    mentions=(f"thread:{th_oar.thread_id}",),
                     content=MessageContent(text="hello before OAR renew revoke"),
                 ),
             )
@@ -2082,7 +2071,6 @@ async def test_pg_create_machine_keep_awake_and_source_machine_errors_rollback(
 
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     art_store = LocalFsArtifactStore(data_dir=tmp_path / "p16_art")
 
     create_calls: list[dict[str, Any]] = []
@@ -2125,7 +2113,6 @@ async def test_pg_create_machine_keep_awake_and_source_machine_errors_rollback(
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=_RecordingDispatcher(),  # type: ignore[arg-type]
         artifact_store=art_store,
         max_keep_awake_seconds=1800,
@@ -2136,7 +2123,9 @@ async def test_pg_create_machine_keep_awake_and_source_machine_errors_rollback(
             rg = await repositories.create_resource_group(s, namespace="ns_p16")
             ch = await repositories.create_channel(s, resource_group_id=rg.resource_group_id)
             th = await repositories.create_thread(
-                s, resource_group_id=rg.resource_group_id, channel_id=ch.channel_id
+                s,
+                resource_group_id=rg.resource_group_id,
+                channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
             )
             src_m = await repositories.create_machine(
                 s,
@@ -2310,7 +2299,6 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
     registry = MachineBackendRegistry(opensol_runtime=runtime)
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     art_store = LocalFsArtifactStore(data_dir=tmp_path / "p14_art")
 
     executed_tools: list[str] = []
@@ -2354,7 +2342,6 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=art_store,
         custom_handlers={"batch_tool_1": _tool_one, "batch_tool_2": _tool_two},
@@ -2369,13 +2356,16 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
             ch_a = await repositories.create_channel(
                 s,
                 resource_group_id=rg_a.resource_group_id,
-                initial_members=[("user", "u1", "chat_user")],
+                initial_members=[
+                    repositories.MemberSpec(actor_kind="user", actor_id="u1", role="member")
+                ],
             )
             th_a = await repositories.create_thread(
                 s,
                 resource_group_id=rg_a.resource_group_id,
-                channel_id=ch_a.channel_id,
-                addressing_mode="implicit_default_recipient",
+                channel_memberships=[
+                    repositories.ChannelMembershipSpec(channel_id=ch_a.channel_id)
+                ],
             )
             await s.commit()
         admit_state["target_thread_id"] = th_a.thread_id
@@ -2437,7 +2427,6 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
                 backend_type="e2b",
                 machine_ref=h_cross.to_machine_ref(),
                 machine_id=h_cross.machine_id,
-                allow_cross_group_mount=True,
             )
             await repositories.mount_machine(
                 s,
@@ -2528,7 +2517,6 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
             admission_guard=AdmissionGuard(_ScriptedAdmission()),  # type: ignore[arg-type]
             model_gateway=_ScriptedGateway(),  # type: ignore[arg-type]
             egress_gate=egress,
-            pending_action_gate=pending_gate,
             tool_executor=tool_executor,
             oar_driver=None,
             machine_registry=registry,
@@ -2547,8 +2535,8 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
                 s,
                 DeliverInput(
                     channel_id=ch_a.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="u1"),
-                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    from_actor=ActorRef(kind="user", id="u1"),
+                    mentions=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="hello after idle revocation_check"),
                 ),
             )
@@ -2578,8 +2566,8 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
                 s,
                 DeliverInput(
                     channel_id=ch_a.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="u1"),
-                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    from_actor=ActorRef(kind="user", id="u1"),
+                    mentions=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="hello before pre-turn deny"),
                 ),
             )
@@ -2613,8 +2601,8 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
                 s,
                 DeliverInput(
                     channel_id=ch_a.channel_id,
-                    from_actor=ActorRef(kind="external_actor", id="u1"),
-                    to_actor=ActorRef(kind="thread", id=th_a.thread_id),
+                    from_actor=ActorRef(kind="user", id="u1"),
+                    mentions=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="run two tools"),
                 ),
             )
@@ -2696,7 +2684,6 @@ async def test_pg_attached_machine_forces_null_keep_awake_tool_and_gateway(
 
     router = MessageRouter(redis_client)
     egress = EgressGate(router=router, redis=redis_client)
-    pending_gate = PendingActionGate(database=pg_database, router=router)
     art_store = LocalFsArtifactStore(data_dir=tmp_path / "p34_art")
 
     create_calls: list[dict[str, Any]] = []
@@ -2744,7 +2731,6 @@ async def test_pg_attached_machine_forces_null_keep_awake_tool_and_gateway(
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
         egress_gate=egress,
-        pending_action_gate=pending_gate,
         machine_dispatcher=dispatcher,  # type: ignore[arg-type]
         artifact_store=art_store,
         max_keep_awake_seconds=1800,
@@ -2764,7 +2750,9 @@ async def test_pg_attached_machine_forces_null_keep_awake_tool_and_gateway(
             rg = await repositories.create_resource_group(s, namespace="ns_p34")
             ch = await repositories.create_channel(s, resource_group_id=rg.resource_group_id)
             th = await repositories.create_thread(
-                s, resource_group_id=rg.resource_group_id, channel_id=ch.channel_id
+                s,
+                resource_group_id=rg.resource_group_id,
+                channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
             )
             await s.commit()
 

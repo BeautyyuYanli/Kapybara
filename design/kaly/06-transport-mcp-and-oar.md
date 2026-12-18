@@ -29,7 +29,7 @@ flowchart LR
         H2Srv["Worker Reverse-H2 Server<br/>(h2 server over outbound binary WS)"]
         Router["Pluggable ASGI Transport Router<br/>(Injects trusted TunnelContext per stream)"]
         LLM["/llm/* Proxy<br/>-> ModelGateway SPI"]
-        MCP["/mcp/* Server & Proxy<br/>-> EgressGate / PendingAction / Upstream MCP"]
+        MCP["/mcp/* Server & Proxy<br/>-> EgressGate / Policy Gate / Upstream MCP"]
         ART["/artifacts/* Proxy<br/>-> ArtifactStore SPI"]
         HOST["/host/* Optional Mount<br/>-> Host Adapter SPI"]
 
@@ -108,16 +108,16 @@ Worker's in-process MCP ASGI Router mounts logical MCP servers onto the active `
 
 | Mount Path | Logical Server | Capabilities Exposed to the `Machine` |
 | --- | --- | --- |
-| **`/mcp/runtime`** | **Built-in Kaly Runtime MCP Server** | Canonical tool catalog declaratively mapped from OpenSOL capability facets (frozen `tools` JSON Schema per active session; mount/capability changes communicated via `<machine_state_update>` Prompt deltas, [04-machine-and-stub.md](./04-machine-and-stub.md) §3.1):<br/>1) **Messaging & Egress**: `reply_to(to, content, attachments?)`, `deliver_draft(draft_id, to)`, `discard_draft(draft_id)` -> directly calls Worker's standalone `EgressGate` (**LD-3**);<br/>2) **`ExecutionActor` Orchestration**: `spawn_subagent(...)`, `deliver_actor(...)` -> returns immediate non-blocking handles (**LD-2**);<br/>3) **Multi-Machine Peer Access & Optional Layer-3 Processes**: `remote_machine_exec(machine="<alias>", ...)`, `machine_files_{list,read,write}`, and (when Layer-3 capability is enabled) `machine_process_*` / `machine_terminal_*` -> Worker enforces `capabilities ∩ mount.permissions ∩ tool_policies` fail-closed;<br/>4) **Artifact Bus**: `upload_artifact`, `download_artifact` -> backed by `ArtifactStore` SPI;<br/>5) **Bounded Layer-1 Keep-Awake**: `machine_keep_awake(duration_seconds, machine?)` (**LD-7**);<br/>6) **Optional Policy-Gated Self-Service Tools** (disabled by default; opt-in via `runtime_config`, optionally gated by `PendingAction`; see [05-interfaces.md](./05-interfaces.md) §4.3): `read_channel_messages` / `search_channel_messages`, `cancel_subagent`, `compact_context`, and same-group `create_machine` / `retire_machine` / `machine_fork` / `machine_snapshot`. Host-only `/v3/*` control endpoints and `KALY_API_TOKEN` are **never** exposed over `TransportTunnel` ([05-interfaces.md](./05-interfaces.md) §4.1) |
+| **`/mcp/runtime`** | **Built-in Kaly Runtime MCP Server** | Canonical tool catalog declaratively mapped from OpenSOL capability facets (frozen `tools` JSON Schema per active session; mount/capability changes communicated via `<machine_state_update>` Prompt deltas, [04-machine-and-stub.md](./04-machine-and-stub.md) §3.1):<br/>1) **Messaging, Egress & Channel Discovery** (standard default-enabled): `reply_to(to, content, mentions?, attachments?)`, `deliver_draft(draft_id, to, mentions?)`, `discard_draft(draft_id)`, `list_joined_channels()`, `list_channel_members(channel_id)`, `read_channel_messages(channel_id, after_seq=0, limit=50, only_mentioned_me=False, unread_only=False)`, `search_channel_messages(query, channel_id=None, limit=20, only_mentioned_me=False)` (`to` strictly `channel:<id>`) -> directly calls Worker's standalone `EgressGate` and membership-gated channel queries (**LD-3 / LD-11**);<br/>2) **`ExecutionActor` Orchestration**: `spawn_subagent(...)`, `deliver_actor(...)` -> returns immediate non-blocking handles (**LD-2**);<br/>3) **Multi-Machine Peer Access & Optional Layer-3 Processes**: `list_attached_machines()`, `remote_machine_exec(machine="<alias>", ...)`, `machine_files_{list,read,write}`, and (when Layer-3 capability is enabled) `machine_process_*` / `machine_terminal_*` -> Worker enforces `capabilities ∩ mount.permissions ∩ tool_policies` fail-closed;<br/>4) **Artifact Bus**: `upload_artifact`, `download_artifact` -> backed by `ArtifactStore` SPI;<br/>5) **Bounded Layer-1 Keep-Awake**: `machine_keep_awake(duration_seconds, machine?)` (**LD-7**);<br/>6) **Optional Policy-Gated Self-Service Tools** (disabled by default via `ToolPolicy`; opt-in via `runtime_config`, governed by binary `allow \| deny` `tool_policies`; see [05-interfaces.md](./05-interfaces.md) §4.3): `cancel_subagent`, `compact_context`, and `POLICY_GATED_RUNTIME_TOOLS` (`create_machine`, `attach_machine`, `detach_machine`, `retire_machine`, `machine_fork`, `machine_snapshot` — enforcing `ctx.namespace` as the sole isolation boundary while assigning all newly created/derived resources to `ctx.resource_group_id`). Host-only `/v3/*` control endpoints and `KALY_API_TOKEN` are **never** exposed over `TransportTunnel` ([05-interfaces.md](./05-interfaces.md) §4.1) |
 | **`/mcp/ext/{server_id}`** | **Zero-Secrets Upstream MCP Proxy** | Proxies remote SaaS, enterprise, or host-provided MCP servers configured for the `Agent`. The `Machine` **never receives upstream MCP OAuth/PAT/API credentials and needs no direct network egress to upstream MCP servers**: Worker resolves short-lived credentials in memory via `AdmissionProvider` SPI, injects upstream auth headers on the Worker side, and streams responses back over H2 |
 | **`/mcp`** *(optional)* | **Aggregated Virtual MCP Gateway** | Optional single-endpoint facade combining `/mcp/runtime` and `/mcp/ext/*` with server-prefixed tool names for harnesses or deployments that prefer a single MCP URL |
 
-### 2.3 Security, `ToolEffect` Tracking, and Non-Blocking `PendingAction` on MCP Calls
+### 2.3 Security, `ToolEffect` Tracking, and Binary Tool Policy Gating on MCP Calls
 
 Because every `/mcp/*` invocation passes synchronously through `kaly-worker`, all core Kaly runtime guarantees apply natively — even when the Agent Loop itself executes inside a `Machine`:
 
 1. **Two-phase `kaly_tool_effects` ledger**: Before executing or forwarding any MCP `tools/call`, Worker atomically records `ToolEffect(tool_call_id, tool_name, idempotency_class, status="started")` guarded by `fencing_token`, and updates it to `"completed" | "failed"` upon completion.
-2. **Native non-blocking high-risk tool gate (`PendingAction`, LD-2)**: When a call to `/mcp/ext/*` or a gated `/mcp/runtime` tool requires human approval, Worker's MCP interceptor halts before forwarding upstream, freezes validated arguments into `kaly_pending_actions` (with `(thread_id, tool_name, args_hash)` deduplication), writes an `action_card` to the owning `Channel`, and immediately returns a closed MCP `CallToolResult` (`{"status": "pending_approval", "action_id": "..."}`). The harness closes the tool step cleanly, finishes the turn back to `idle`, releases the `TransportTunnel`, and allows the `Machine` to sleep via backend TTL while waiting for human approval.
+2. **Fail-closed binary tool policy (`allow | deny`, LD-2)**: When a call to `/mcp/ext/*` or `/mcp/runtime` is configured as `"deny"` in `runtime_config.tool_policies`, Worker's MCP interceptor refuses before forwarding upstream and immediately returns a structured MCP error (`isError: true`, `{"error": "policy_denied", "tool_name": ...}`). No blocking approval ledger is maintained in Kaly.
 3. **Fencing and instant cancellation cutoff**: When a `Thread` loses its lease or receives a `force` cancel, Worker immediately closes the `TransportTunnel` (cancelling all in-flight MCP ASGI handlers and invalidating `tunnel_token` on the `Machine`). Any lingering process inside the `Machine` immediately receives `401`/`502` on subsequent MCP, LLM, or Artifact calls.
 4. **Disconnect semantics**: `Mcp-Session-Id` state is scoped to the `TransportTunnel` lifetime in Worker memory. If the WebSocket disconnects mid-`tools/call`, the transport fails fast with `502 tunnel_disconnected` (no silent proxy replay) while `kaly_tool_effects` preserves the honest `started` fact.
 
@@ -160,32 +160,32 @@ sequenceDiagram
 
     OAR->>TD: POST http://127.0.0.1:{port}/mcp/runtime (reply_to / tools/call)
     TD->>WK: Reverse-H2 stream
-    WK->>WK: EgressGate / ToolEffect / PendingAction -> Channel DB write
+    WK->>WK: EgressGate / ToolEffect / Policy Gate -> Channel DB write
     WK-->>OAR: Closed MCP CallToolResult
 
     OAR-->>WK: OAR Record Stream (tool events, text deltas, turn_ended)
-    WK->>WK: EgressGate 4-state filter -> kaly_channel_messages + kaly_thread_events
-    WK->>PG: Persist machine_local Checkpoint metadata + last_consumed_channel_seq
+    WK->>WK: EgressGate 4-state filter -> kaly_channel_messages + kaly_thread_events (transcript_output)
+    WK->>PG: Persist machine_local Checkpoint metadata + kaly_channel_members.last_consumed_seq
     WK->>TD: Close OAR turn + DELETE /v1/tunnels/{id} + release(MachineLease)
 ```
 
 ### 3.3 `Checkpoint` <-> `Machine` Relationship: Ownership Unchanged, Explicit Storage Locality
 
-Running OAR inside a `Machine` **does not transfer `Checkpoint` ownership to `Machine`**. `Thread` remains the sole owner of `Checkpoint / Harness Session`, and `Channel` remains the sole lossless source of truth. Instead, `kaly_thread_checkpoints` introduces an explicit **storage locality discriminator** (`locality`):
+Running OAR inside a `Machine` **does not transfer `Checkpoint` ownership to `Machine`**. `Thread` remains the sole owner of `Checkpoint / Harness Session`, and `kaly_thread_events` (`transcript_input` / `transcript_output`) remains the authoritative multi-channel rebuild source. Instead, `kaly_thread_checkpoints` introduces an explicit **storage locality discriminator** (`locality`):
 
 | Checkpoint Locality | Backing Execution Mode | Where Session Payload Lives | Persisted in `kaly_thread_checkpoints` | Relationship to `Machine` |
 | --- | --- | --- | --- | --- |
 | **`control_plane`** (default) | Built-in `pydantic-ai` loop in `kaly-worker` | Kaly PostgreSQL (`snapshot_payload`) | Full serialized `ContinuableSnapshot`, `config_hash`, `state` | **None** (`host_machine_id = NULL`); retiring or losing any `Machine` never invalidates the Checkpoint |
-| **`machine_local`** | OAR runner inside a `Machine` | Local disk of `host_machine_id` inside an isolated `session_dir` | Pointer metadata only: `harness_type = "oar"`, `oar_runtime`, `harness_session_id`, `host_machine_id` (nullable soft ref), `session_dir`, `last_consumed_channel_seq` | **Soft execution & storage affinity**: `Machine` hosts the disposable hot cache, never owns `Thread` state |
+| **`machine_local`** | OAR runner inside a `Machine` | Local disk of `host_machine_id` inside an isolated `session_dir` | Pointer metadata only: `harness_type = "oar"`, `oar_runtime`, `harness_session_id`, `host_machine_id` (nullable soft ref), `session_dir` | **Soft execution & storage affinity**: `Machine` hosts the disposable hot cache, never owns `Thread` state |
 
 Because `Checkpoint / Harness Session` is already modeled as disposable physical state across turns ([02-agent-loop.md](./02-agent-loop.md) §1.1, §2.3), every lifecycle event stays deterministic without brittle cross-VM session tarball syncing:
 
 1. **Normal sleep and wake**: When the turn ends, `Thread` returns to `idle`, Worker tears down the `TransportTunnel` and stops keepalive, and `host_machine_id` sleeps via backend TTL with its filesystem intact. On the next wake, Worker calls `acquire(host_machine_id)` and opens OAR with `resume(harness_session_id)` for instant hot resumption and Prompt Cache continuity.
 2. **Host `Machine` retired, replaced, detached, or lost (`MachineLostError`)**:
    - The `machine_local` Checkpoint pointer is immediately invalidated (`invalidated_reason = "host_machine_detached | retired | lost"`, `host_machine_id = NULL`);
-   - **`Thread` (`thread_id`), `Channel` history, `kaly_thread_events`, and all other mounted `Machine`s remain intact**;
-   - On the next wake (once a replacement `rw` `execution_host` `Machine` is mounted, or if the `Thread` switches back to `pydantic-ai`), Worker automatically executes **`Channel Replay Projection`** ([02-agent-loop.md](./02-agent-loop.md) §2.3), seeds a fresh OAR `open` session up to `last_consumed_channel_seq`, and appends `harness_session_rebuilt` to `kaly_thread_events`.
-3. **Switching harnesses (`pydantic-ai` <-> OAR or between OAR runtimes)**: Reuses the exact same `Channel Replay Projection` path within the same `thread_id`, recording `harness_switched` in `kaly_thread_events`.
+   - **`Thread` (`thread_id`), `kaly_channel_members`, `kaly_thread_events`, and all other mounted `Machine`s remain intact**;
+   - On the next wake (once a replacement `rw` `execution_host` `Machine` is mounted, or if the `Thread` switches back to `pydantic-ai`), Worker automatically executes **`ThreadEvent` Transcript Rebuild** ([02-agent-loop.md](./02-agent-loop.md) §2.3), seeds a fresh OAR `open` session from `kaly_thread_events`, and appends `harness_session_rebuilt` to `kaly_thread_events`.
+3. **Switching harnesses (`pydantic-ai` <-> OAR or between OAR runtimes)**: Reuses the exact same `ThreadEvent` Transcript Rebuild path within the same `thread_id`, recording `harness_switched` in `kaly_thread_events`.
 
 ### 3.4 Four Mandatory Operational Guardrails for Machine-Hosted OAR
 
@@ -204,5 +204,5 @@ Because `Checkpoint / Harness Session` is already modeled as disposable physical
 4. **Explicit OAR capability matrix and deterministic degradation**:
    - Honoring OAR's strict capability checking, every OAR runtime declares its supported capabilities to the Worker Control Shell (`supports_mid_turn_steer`, `supports_compact`, `supports_pre_tool_effect_local`):
      - **Mid-turn `steer`**: Used natively when the underlying OAR runtime supports it; otherwise degrades deterministically to `after_turn` or `interrupt` (abort + re-prompt) per `Thread` delivery policy — never silently dropped.
-     - **Two-phase `ToolEffect` & `PendingAction` boundary**: Worker-proxied `/mcp/*` tools always receive exact pre-execution `ToolEffect(status="started")` tracking and non-blocking `PendingAction` gating (§2.3). Local shell/file tools executed directly inside the OAR harness are recorded in `kaly_thread_events` and coarse-grained `ToolEffect` entries from OAR's ordered record stream; local tool execution relies on the `Machine`'s underlying sandbox boundary rather than blocking the OAR process indefinitely on human approvals.
+     - **Two-phase `ToolEffect` & binary policy boundary**: Worker-proxied `/mcp/*` tools always receive exact pre-execution `ToolEffect(status="started")` tracking and binary `allow | deny` tool policy enforcement (§2.3). Local shell/file tools executed directly inside the OAR harness are recorded in `kaly_thread_events` and coarse-grained `ToolEffect` entries from OAR's ordered record stream; local tool execution relies on the `Machine`'s underlying sandbox boundary.
      - **Forced cancellation (`force`)**: Worker aborts the OAR runner session over the Forward Data Plane (terminating only this `Thread`'s OAR process group, never disturbing peer `Thread`s on a shared `Machine`) and immediately destroys the `TransportTunnel` (`DELETE /v1/tunnels/{tunnel_id}`).

@@ -1,8 +1,10 @@
 """Real PostgreSQL + Redis integration tests for ``MessageRouter`` and ``EgressGate``.
 
 Activated when ``KALY_TEST_DATABASE_URL`` and ``KALY_TEST_REDIS_URL``
-are configured. Exercises real PG transactions, write-ahead isolation/rollback,
-CHECK constraints, row locking, anti-loop credits, and live Redis Pub/Sub.
+are configured. Exercises real PG transactions, uniform write gating,
+all-member ``@mention`` persistence, ``auto_wake`` routing, write-ahead
+isolation/rollback, anti-loop credits (``blocked_threads`` + ``auto_wake_blocked``
+ThreadEvent), ``transcript_output`` recording, and live Redis Pub/Sub.
 """
 
 from __future__ import annotations
@@ -117,7 +119,7 @@ async def _collect_pubsub_messages(
     return task
 
 
-async def test_router_policies_isolation_self_echo_and_targeted_delivery(
+async def test_router_uniform_write_gate_policies_auto_wake_and_mentions(
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
@@ -126,55 +128,83 @@ async def test_router_policies_isolation_self_echo_and_targeted_delivery(
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_route")
         ch = await repositories.create_channel(
-            session, resource_group_id=rg.resource_group_id, dispatch_policy="mention_only"
-        )
-        ch_other = await repositories.create_channel(
-            session, resource_group_id=rg.resource_group_id
+            session,
+            resource_group_id=rg.resource_group_id,
+            dispatch_policy="mention_only",
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_1", role="member"),
+                repositories.MemberSpec(actor_kind="user", actor_id="u_obs", role="observer"),
+            ],
         )
         t_member = await repositories.create_thread(
             session,
-            channel_id=ch.channel_id,
-            channel_role="member",
+            resource_group_id=rg.resource_group_id,
             profile_id="planner",
+            channel_memberships=[
+                repositories.ChannelMembershipSpec(
+                    channel_id=ch.channel_id, role="member", auto_wake=True
+                )
+            ],
         )
         t_mod = await repositories.create_thread(
             session,
-            channel_id=ch.channel_id,
-            channel_role="moderator",
+            resource_group_id=rg.resource_group_id,
             profile_id="lead",
+            channel_memberships=[
+                repositories.ChannelMembershipSpec(
+                    channel_id=ch.channel_id, role="moderator", auto_wake=True
+                )
+            ],
         )
-        t_direct = await repositories.create_thread(
+        t_muted = await repositories.create_thread(
             session,
-            channel_id=ch.channel_id,
-            channel_role="direct",
-            profile_id="subagent",
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[
+                repositories.ChannelMembershipSpec(
+                    channel_id=ch.channel_id, role="member", auto_wake=False
+                )
+            ],
         )
-        t_archived = await repositories.create_thread(
+        t_obs = await repositories.create_thread(
             session,
-            channel_id=ch.channel_id,
-            channel_role="member",
-            profile_id="old",
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[
+                repositories.ChannelMembershipSpec(channel_id=ch.channel_id, role="observer")
+            ],
         )
-        await repositories.archive_thread(session, t_archived.thread_id)
         await repositories.update_channel(
             session, ch.channel_id, default_responder=t_member.thread_id
         )
         await session.commit()
 
     async with pg_database.session() as session:
-        # 0. Mismatched channel-wide to.id != channel_id is rejected before allocating seq.
-        with pytest.raises(ConflictError) as exc_mismatch:
-            await router.deliver(
-                session,
-                DeliverInput(
-                    channel_id=ch.channel_id,
-                    from_actor=ActorRef("user", "u_1"),
-                    to_actor=ActorRef("channel", ch_other.channel_id),
-                    content=MessageContent(text="wrong target channel"),
-                    origin="user",
-                ),
+        # 0. Uniform write gate: unregistered user & observer actors rejected before seq bump!
+        seq_before = (
+            await session.execute(
+                select(col(Channel.last_seq)).where(col(Channel.channel_id) == ch.channel_id)
             )
-        assert exc_mismatch.value.code == "invalid_state"
+        ).scalar_one()
+        for bad_sender in (
+            ActorRef("user", "stranger"),
+            ActorRef("user", "u_obs"),
+            ActorRef("thread", t_obs.thread_id),
+        ):
+            with pytest.raises(ForbiddenError) as exc_forb:
+                await router.deliver(
+                    session,
+                    DeliverInput(
+                        channel_id=ch.channel_id,
+                        from_actor=bad_sender,
+                        content=MessageContent(text="unauthorized"),
+                        origin="user",
+                    ),
+                )
+            assert exc_forb.value.code == "channel_write_forbidden"
+        assert (
+            await session.execute(
+                select(col(Channel.last_seq)).where(col(Channel.channel_id) == ch.channel_id)
+            )
+        ).scalar_one() == seq_before
 
         # 1. mention_only: human without mentions wakes default_responder only.
         res_default = await router.deliver(
@@ -201,19 +231,45 @@ async def test_router_policies_isolation_self_echo_and_targeted_delivery(
         )
         assert res_non_human.woken_thread_ids == ()
 
-        # 3. mention_only: @profile_id wakes matching active eligible thread; skips self & direct.
+        # 3a. Standalone @planner (profile_id only, non-user origin so default_responder does not
+        #     fire): proves profile_id NEVER participates in @mention resolution or waking.
+        res_profile_only = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch.channel_id,
+                from_actor=ActorRef("thread", t_mod.thread_id),
+                content=MessageContent(text="hey @planner please check"),
+                origin="automation",
+            ),
+        )
+        assert res_profile_only.message.mentions == []
+        assert res_profile_only.woken_thread_ids == ()
+
+        # 3b. mention_only: mentions resolve compact + unique bare actor_id (NEVER profile_id!),
+        #     and persist all member kinds while waking only auto_wake=True non-self Threads.
         res_mention = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t_mod.thread_id),
-                content=MessageContent(text="ping @planner @lead @subagent @old"),
+                content=MessageContent(
+                    text=(
+                        f"ping @{t_member.thread_id} @planner @{t_mod.thread_id} "
+                        f"@{t_muted.thread_id} @u_1"
+                    )
+                ),
                 origin="automation",
             ),
         )
+        assert set(res_mention.message.mentions) == {
+            f"thread:{t_member.thread_id}",
+            f"thread:{t_mod.thread_id}",
+            f"thread:{t_muted.thread_id}",
+            "user:u_1",
+        }
         assert res_mention.woken_thread_ids == (t_member.thread_id,)
 
-        # 4. broadcast: wakes all active member|moderator except self; NEVER wakes direct/archived.
+        # 4. broadcast: wakes all active member|moderator with auto_wake=True except self.
         await repositories.update_channel(session, ch.channel_id, dispatch_policy="broadcast")
         res_bcast = await router.deliver(
             session,
@@ -226,97 +282,48 @@ async def test_router_policies_isolation_self_echo_and_targeted_delivery(
         )
         assert res_bcast.woken_thread_ids == (t_mod.thread_id,)
 
-        # 5. moderator policy: non-moderator wakes moderator; moderator mentioning wakes target.
+        # 5. moderator policy: wakes eligible moderators PLUS mentioned eligible members!
         await repositories.update_channel(session, ch.channel_id, dispatch_policy="moderator")
-        res_to_mod = await router.deliver(
+        res_mod_plus_member = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("user", "u_1"),
-                content=MessageContent(text="hey @planner"),
+                content=MessageContent(text=f"hey @{t_member.thread_id}"),
                 origin="user",
             ),
         )
-        assert res_to_mod.woken_thread_ids == (t_mod.thread_id,)
+        assert set(res_mod_plus_member.woken_thread_ids) == {t_mod.thread_id, t_member.thread_id}
 
         res_mod_dispatch = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t_mod.thread_id),
-                content=MessageContent(text="@planner take this"),
+                content=MessageContent(text=f"@{t_member.thread_id} take this"),
                 origin="automation",
+                idempotency_key="idem_mod_1",
             ),
         )
         assert res_mod_dispatch.woken_thread_ids == (t_member.thread_id,)
-
-        # 6. Targeted delivery reaches direct thread, blocks archived target with target_archived.
-        res_direct = await router.deliver(
-            session,
-            DeliverInput(
-                channel_id=ch.channel_id,
-                from_actor=ActorRef("thread", t_member.thread_id),
-                to_actor=ActorRef("thread", t_direct.thread_id),
-                content=MessageContent(text="run sub-task"),
-                message_kind="actor_signal",
-                origin="automation",
-                idempotency_key="idem_direct_1",
-            ),
-        )
-        assert res_direct.woken_thread_ids == (t_direct.thread_id,)
         await session.commit()
 
-    # Verify idempotency replay and archived rejection on a fresh session.
+    # Verify idempotency replay returns original message with zero side effects.
     async with pg_database.session() as session:
         res_replay = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
-                from_actor=ActorRef("thread", t_member.thread_id),
-                to_actor=ActorRef("thread", t_direct.thread_id),
-                content=MessageContent(text="run sub-task"),
-                message_kind="actor_signal",
+                from_actor=ActorRef("thread", t_mod.thread_id),
+                content=MessageContent(text=f"@{t_member.thread_id} take this"),
                 origin="automation",
-                idempotency_key="idem_direct_1",
+                idempotency_key="idem_mod_1",
             ),
         )
         assert res_replay.created is False
-        assert res_replay.message.message_id == res_direct.message.message_id
+        assert res_replay.message.message_id == res_mod_dispatch.message.message_id
         assert res_replay.woken_thread_ids == ()
         assert res_replay.post_commit_events == ()
-
-        seq_before = (
-            await session.execute(
-                select(col(Channel.last_seq)).where(col(Channel.channel_id) == ch.channel_id)
-            )
-        ).scalar_one()
-        with pytest.raises(ConflictError) as exc_info:
-            await router.deliver(
-                session,
-                DeliverInput(
-                    channel_id=ch.channel_id,
-                    from_actor=ActorRef("user", "u_1"),
-                    to_actor=ActorRef("thread", t_archived.thread_id),
-                    content=MessageContent(text="wake dead"),
-                    origin="user",
-                ),
-            )
-        assert exc_info.value.code == "target_archived"
-        seq_after_in_tx = (
-            await session.execute(
-                select(col(Channel.last_seq)).where(col(Channel.channel_id) == ch.channel_id)
-            )
-        ).scalar_one()
-        assert seq_after_in_tx == seq_before
-        await session.commit()
-
-    async with pg_database.session() as verify_session:
-        seq_after_fresh = (
-            await verify_session.execute(
-                select(col(Channel.last_seq)).where(col(Channel.channel_id) == ch.channel_id)
-            )
-        ).scalar_one()
-        assert seq_after_fresh == seq_before
 
 
 async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
@@ -330,13 +337,22 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
             session, namespace="ns_credits", auto_wake_credit_limit=3
         )
         ch = await repositories.create_channel(
-            session, resource_group_id=rg.resource_group_id, dispatch_policy="mention_only"
+            session,
+            resource_group_id=rg.resource_group_id,
+            dispatch_policy="mention_only",
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_human", role="member")
+            ],
         )
         t1 = await repositories.create_thread(
-            session, channel_id=ch.channel_id, channel_role="member"
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
         )
         t2 = await repositories.create_thread(
-            session, channel_id=ch.channel_id, channel_role="member"
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
         )
         await session.commit()
 
@@ -352,7 +368,7 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t1.thread_id),
-                to_actor=ActorRef("thread", t2.thread_id),
+                mentions=[f"thread:{t2.thread_id}"],
                 content=MessageContent(text="steer step"),
                 origin="automation",
                 when="now",
@@ -379,7 +395,7 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t1.thread_id),
-                to_actor=ActorRef("thread", t2.thread_id),
+                mentions=[f"thread:{t2.thread_id}"],
                 content=MessageContent(text="interrupting step"),
                 origin="automation",
                 when="interrupt",
@@ -395,7 +411,6 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
     assert (WAKE_CHANNEL, "wake") in int_topics
     assert (thread_control_key(t2.thread_id), "interrupt") in int_topics
 
-    # Fresh session verification: InboxDelivery(when="interrupt") present, ZERO ControlSignals.
     async with pg_database.session() as verify_session:
         deliveries = (
             (
@@ -427,7 +442,7 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t1.thread_id),
-                to_actor=ActorRef("thread", t2.thread_id),
+                mentions=[f"thread:{t2.thread_id}"],
                 content=MessageContent(text="last credit"),
                 origin="automation",
                 when="after_turn",
@@ -440,11 +455,11 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
         )
         await session.commit()
 
-    # 4. Exhausted credits -> message persisted, 0 wakes, durable system notice!
-    notice_listener = await _collect_pubsub_messages(
+    # 4. Exhausted credits -> message persisted, 0 wakes, blocked_threads set, ZERO system msg!
+    chan_listener = await _collect_pubsub_messages(
         redis_client,
         [channel_stream_key(ch.channel_id)],
-        expected_count=2,
+        expected_count=1,
     )
     async with pg_database.session() as session:
         res_exh = await router.deliver(
@@ -452,42 +467,69 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t1.thread_id),
-                to_actor=ActorRef("thread", t2.thread_id),
+                mentions=[f"thread:{t2.thread_id}"],
                 content=MessageContent(text="should not wake"),
                 origin="automation",
             ),
         )
         assert res_exh.woken_thread_ids == ()
-        assert len(res_exh.system_notices) == 1
-        assert res_exh.system_notices[0].message_kind == "system"
-        assert res_exh.system_notices[0].metadata_json["event"] == "auto_wake_exhausted"
-        assert res_exh.system_notices[0].metadata_json["target_thread_id"] == t2.thread_id
+        assert len(res_exh.blocked_threads) == 1
+        assert res_exh.blocked_threads[0].thread_id == t2.thread_id
+        assert res_exh.blocked_threads[0].reason == "auto_wake_exhausted"
+        assert res_exh.blocked_threads[0].remaining_credits == 0
         await session.commit()
     await router.publish_notifications(res_exh)
-    received_exhausted = await notice_listener
-    assert [p["message_kind"] for _, p in received_exhausted] == ["chat", "system"]
+    received = await chan_listener
+    assert len(received) == 1
+    assert "message_kind" not in received[0][1]
 
-    # 5. Human ingress resets credits back to limit (3) and wakes without deducting.
+    # 5. Cross-RG human ingress resets BOTH the Channel's RG pool AND cross-RG woken Thread's pool.
     async with pg_database.session() as session:
+        rg_ext = await repositories.create_resource_group(
+            session, namespace="ns_credits", auto_wake_credit_limit=2
+        )
+        t_ext = await repositories.create_thread(
+            session,
+            resource_group_id=rg_ext.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
+        )
+        res_ext_auto = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch.channel_id,
+                from_actor=ActorRef("thread", t1.thread_id),
+                mentions=[f"thread:{t_ext.thread_id}"],
+                content=MessageContent(text="decrement external RG pool"),
+                origin="automation",
+            ),
+        )
+        assert res_ext_auto.woken_thread_ids == (t_ext.thread_id,)
+        assert (
+            await repositories.get_resource_group(session, rg_ext.resource_group_id)
+        ).auto_wake_credits == 1  # type: ignore[union-attr]
+
         res_human = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("user", "u_human"),
-                to_actor=ActorRef("thread", t2.thread_id),
+                mentions=[f"thread:{t2.thread_id}", f"thread:{t_ext.thread_id}"],
                 content=MessageContent(text="continue please"),
                 origin="user",
             ),
         )
-        assert res_human.woken_thread_ids == (t2.thread_id,)
+        assert set(res_human.woken_thread_ids) == {t2.thread_id, t_ext.thread_id}
         await session.commit()
 
     async with pg_database.session() as verify_session:
         rg_reloaded = await repositories.get_resource_group(verify_session, rg.resource_group_id)
-        assert rg_reloaded is not None
-        assert rg_reloaded.auto_wake_credits == 3
+        rg_ext_reloaded = await repositories.get_resource_group(
+            verify_session, rg_ext.resource_group_id
+        )
+        assert rg_reloaded is not None and rg_reloaded.auto_wake_credits == 3
+        assert rg_ext_reloaded is not None and rg_ext_reloaded.auto_wake_credits == 2
 
-    # 6. auto_wake_paused circuit breaker blocks non-human wake with system notice.
+    # 6. auto_wake_paused circuit breaker blocks non-human wake via blocked_threads.
     async with pg_database.session() as session:
         await repositories.update_resource_group_credits(
             session, rg.resource_group_id, auto_wake_paused=True
@@ -497,14 +539,14 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t1.thread_id),
-                to_actor=ActorRef("thread", t2.thread_id),
+                mentions=[f"thread:{t2.thread_id}"],
                 content=MessageContent(text="blocked by pause switch"),
                 origin="automation",
             ),
         )
         assert res_paused.woken_thread_ids == ()
-        assert len(res_paused.system_notices) == 1
-        assert res_paused.system_notices[0].metadata_json["event"] == "auto_wake_paused"
+        assert len(res_paused.blocked_threads) == 1
+        assert res_paused.blocked_threads[0].reason == "auto_wake_paused"
         await session.commit()
 
 
@@ -519,17 +561,28 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_wal")
-        ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
-        t1 = await repositories.create_thread(
-            session, channel_id=ch.channel_id, channel_role="member"
+        ch = await repositories.create_channel(
+            session,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_wal", role="member")
+            ],
         )
-        await repositories.enqueue_inbox_delivery(session, target_thread_id=t1.thread_id)
+        t1 = await repositories.create_thread(
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
+        )
+        seed = await repositories.append_channel_message(
+            session, channel_id=ch.channel_id, from_kind="user", from_id="u_wal", body_text="seed"
+        )
+        await repositories.enqueue_inbox_delivery(
+            session, target_thread_id=t1.thread_id, channel_message_id=seed.message.message_id
+        )
         claimed = await repositories.claim_pending_threads(session, worker_id="wk_w", batch_size=5)
         token = claimed[0].fencing_token
         await session.commit()
 
-    # Subscribe to live channel & wake topics and drain both "subscribe" acks so
-    # pre-commit silence checks inspect only real message frames.
     pubsub = redis_client.raw.pubsub()
     await pubsub.subscribe(channel_stream_key(ch.channel_id), WAKE_CHANNEL)
     try:
@@ -542,7 +595,7 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef("user", "u_wal"),
-                    to_actor=ActorRef("thread", t1.thread_id),
+                    mentions=[f"thread:{t1.thread_id}"],
                     content=MessageContent(text="rolled back message"),
                     origin="user",
                 ),
@@ -561,26 +614,21 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
                     .scalars()
                     .all()
                 )
-                assert visible == []
+                assert [m.body_text for m in visible] == ["seed"]
 
             await _assert_no_pubsub_message(pubsub)
             await session.rollback()
-
-        async with pg_database.session() as observer:
-            assert (
-                await repositories.list_channel_messages(observer, ch.channel_id, after_seq=0) == []
-            )
 
         # 2. EgressGate(..., auto_commit=False): invisible & 0 Redis events until commit + publish.
         async with pg_database.session() as session:
             step = await gate.emit_execution_step(
                 session,
-                channel_id=ch.channel_id,
                 thread_id=t1.thread_id,
                 expected_token=token,
                 turn_id="turn_wal_1",
                 event_type="tool_call",
                 payload={"tool": "echo"},
+                origin_channel_id=ch.channel_id,
                 auto_commit=False,
             )
             await _assert_no_pubsub_message(pubsub)
@@ -611,7 +659,7 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
             with pytest.raises(RuntimeError, match="simulated PG commit failure"):
                 await gate.commit_chat_message(
                     session,
-                    channel_id=ch.channel_id,
+                    target_channel_id=ch.channel_id,
                     thread_id=t1.thread_id,
                     turn_id="turn_commit_fail",
                     content="must not leak",
@@ -623,7 +671,6 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
             assert await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.1) is None
             await session.rollback()
 
-            # Now succeed and assert commit happens strictly before publish.
             order.clear()
 
             async def _tracked_commit() -> None:
@@ -633,7 +680,7 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
             monkeypatch.setattr(session, "commit", _tracked_commit)
             await gate.commit_chat_message(
                 session,
-                channel_id=ch.channel_id,
+                target_channel_id=ch.channel_id,
                 thread_id=t1.thread_id,
                 turn_id="turn_commit_ok",
                 content="committed cleanly",
@@ -648,7 +695,7 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
         await pubsub.aclose()
 
 
-async def test_egress_gate_execution_step_drafts_reply_to_mirror_and_commit(
+async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
@@ -657,25 +704,30 @@ async def test_egress_gate_execution_step_drafts_reply_to_mirror_and_commit(
 
     async with pg_database.session() as session:
         rg1 = await repositories.create_resource_group(session, namespace="ns_gate")
-        rg2 = await repositories.create_resource_group(session, namespace="ns_gate")
-        rg_other_ns = await repositories.create_resource_group(session, namespace="ns_other")
+        rg2 = await repositories.create_resource_group(
+            session, namespace="ns_gate", auto_wake_credit_limit=0
+        )
 
         ch1 = await repositories.create_channel(session, resource_group_id=rg1.resource_group_id)
         ch2 = await repositories.create_channel(
             session, resource_group_id=rg2.resource_group_id, dispatch_policy="broadcast"
         )
-        ch_other = await repositories.create_channel(
-            session, resource_group_id=rg_other_ns.resource_group_id
-        )
 
         t1 = await repositories.create_thread(
-            session, channel_id=ch1.channel_id, channel_role="member"
+            session,
+            resource_group_id=rg1.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch1.channel_id)],
         )
         t2 = await repositories.create_thread(
-            session, channel_id=ch2.channel_id, channel_role="member"
+            session,
+            resource_group_id=rg2.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch2.channel_id)],
+        )
+        seed = await repositories.append_channel_message(
+            session, channel_id=ch1.channel_id, from_kind="user", from_id="u_seed", body_text="go"
         )
         await repositories.enqueue_inbox_delivery(
-            session, target_thread_id=t1.thread_id, delivery_kind="message"
+            session, target_thread_id=t1.thread_id, channel_message_id=seed.message.message_id
         )
         claimed = await repositories.claim_pending_threads(session, worker_id="wk_1", batch_size=5)
         assert [t.thread_id for t in claimed] == [t1.thread_id]
@@ -691,12 +743,12 @@ async def test_egress_gate_execution_step_drafts_reply_to_mirror_and_commit(
     async with pg_database.session() as session:
         step_res = await gate.emit_execution_step(
             session,
-            channel_id=ch1.channel_id,
             thread_id=t1.thread_id,
             expected_token=token,
             turn_id="turn_a",
             event_type="tool_call",
             payload={"tool": "bash"},
+            origin_channel_id=ch1.channel_id,
             auto_commit=True,
         )
         assert step_res.state == TurnEgressState.HOLDING_FOR_TOOL
@@ -707,97 +759,89 @@ async def test_egress_gate_execution_step_drafts_reply_to_mirror_and_commit(
     ]
     assert (thread_events_key(t1.thread_id), "live_event") in [(t, p["type"]) for t, p in step_msgs]
 
-    # Stale fencing_token rejected cleanly.
+    # Stale fencing_token rejected cleanly; unjoined ch2 rejected with channel_write_forbidden.
     async with pg_database.session() as session:
         with pytest.raises(FencingError) as exc_fence:
             await gate.emit_execution_step(
                 session,
-                channel_id=ch1.channel_id,
                 thread_id=t1.thread_id,
                 expected_token=token + 99,
                 turn_id="turn_a",
                 event_type="tool_result",
+                origin_channel_id=ch1.channel_id,
                 auto_commit=False,
             )
         assert exc_fence.value.code == "fencing_token_mismatch"
 
-        # 2. Cross-channel reply_to fails without external_sender and fails across namespaces.
-        with pytest.raises(ForbiddenError) as exc_no_edge:
+        with pytest.raises(ForbiddenError) as exc_unjoined:
             await gate.reply_to(
                 session,
-                source_channel_id=ch1.channel_id,
+                target_channel_id=ch2.channel_id,
                 thread_id=t1.thread_id,
                 turn_id="turn_a",
-                to_kind="channel",
-                to_id=ch2.channel_id,
+                expected_token=token,
                 content="unauthorized ping",
                 auto_commit=False,
             )
-        assert exc_no_edge.value.code == "cross_channel_forbidden"
+        assert exc_unjoined.value.code == "channel_write_forbidden"
 
-        with pytest.raises(ForbiddenError) as exc_cross_ns:
-            await gate.reply_to(
-                session,
-                source_channel_id=ch1.channel_id,
-                thread_id=t1.thread_id,
-                turn_id="turn_a",
-                to_kind="channel",
-                to_id=ch_other.channel_id,
-                content="cross ns",
-                auto_commit=False,
-            )
-        assert exc_cross_ns.value.code == "cross_namespace_forbidden"
-
-    # Grant external_sender on ch2 -> cross-channel reply_to (channel & thread) works.
+    # Join ch2 across RG boundary -> reply_to commits directly, records transcript_output AND
+    # auto_wake_blocked (since rg2 has credit limit 0), fanning out auto_wake_blocked to ch2 + t1.
     async with pg_database.session() as session:
         await repositories.upsert_channel_member(
             session,
             channel_id=ch2.channel_id,
             actor_kind="thread",
             actor_id=t1.thread_id,
-            role="external_sender",
+            role="member",
         )
         await session.commit()
 
-    mirror_listener = await _collect_pubsub_messages(
+    blocked_listener = await _collect_pubsub_messages(
         redis_client,
-        [channel_stream_key(ch1.channel_id), channel_stream_key(ch2.channel_id)],
-        expected_count=2,
+        [channel_stream_key(ch2.channel_id), thread_events_key(t1.thread_id)],
+        # ch2 live_event + ch2 execution_step + t1 transcript_output + t1 auto_wake_blocked
+        expected_count=4,
     )
     async with pg_database.session() as session:
         cross_res = await gate.reply_to(
             session,
-            source_channel_id=ch1.channel_id,
+            target_channel_id=ch2.channel_id,
             thread_id=t1.thread_id,
             turn_id="turn_a",
-            to_kind="thread",
-            to_id=t2.thread_id,
-            content="cross-channel thread ping",
             expected_token=token,
+            content="cross-RG channel ping",
             auto_commit=True,
         )
         assert cross_res.message.channel_id == ch2.channel_id
-        assert cross_res.mirror_message is not None
-        assert cross_res.mirror_message.channel_id == ch1.channel_id
-        assert cross_res.mirror_message.message_kind == "actor_signal"
-        assert cross_res.mirror_message.target_message_id == cross_res.message.message_id
-        assert cross_res.woken_thread_ids == (t2.thread_id,)
-    mirror_events = await mirror_listener
-    assert {topic for topic, _ in mirror_events} == {
-        channel_stream_key(ch1.channel_id),
-        channel_stream_key(ch2.channel_id),
-    }
+        assert cross_res.woken_thread_ids == ()
+        assert len(cross_res.blocked_threads) == 1
+        assert cross_res.blocked_threads[0].thread_id == t2.thread_id
+        assert cross_res.blocked_threads[0].reason == "auto_wake_exhausted"
+
+    blocked_frames = await blocked_listener
+    assert (channel_stream_key(ch2.channel_id), "execution_step") in [
+        (t, p["type"]) for t, p in blocked_frames
+    ]
+    async with pg_database.session() as verify:
+        events = await repositories.list_thread_events(verify, t1.thread_id, after_seq=0)
+        ev_types = [e.event_type for e in events]
+        assert "transcript_output" in ev_types
+        assert "auto_wake_blocked" in ev_types
+        awb = next(e for e in events if e.event_type == "auto_wake_blocked")
+        assert awb.payload_json["channel_id"] == ch2.channel_id
+        assert awb.payload_json["blocked_threads"][0]["thread_id"] == t2.thread_id
 
     # 3. deliver_draft: staged draft promotion + direct content + max_drafts_per_turn limit.
     staged = gate.stage_draft("turn_a", "recovered draft body")
     async with pg_database.session() as session:
         d1 = await gate.deliver_draft(
             session,
-            channel_id=ch1.channel_id,
+            target_channel_id=ch1.channel_id,
             thread_id=t1.thread_id,
             turn_id="turn_a",
-            draft_id=staged.draft_id,
             expected_token=token,
+            draft_id=staged.draft_id,
             auto_commit=True,
         )
         assert d1.message.body_text == "recovered draft body"
@@ -806,9 +850,10 @@ async def test_egress_gate_execution_step_drafts_reply_to_mirror_and_commit(
 
         d2 = await gate.deliver_draft(
             session,
-            channel_id=ch1.channel_id,
+            target_channel_id=ch1.channel_id,
             thread_id=t1.thread_id,
             turn_id="turn_a",
+            expected_token=token,
             content="direct bounded draft",
             auto_commit=False,
         )
@@ -820,9 +865,10 @@ async def test_egress_gate_execution_step_drafts_reply_to_mirror_and_commit(
         with pytest.raises(ConflictError) as exc_cap:
             await gate.deliver_draft(
                 session,
-                channel_id=ch1.channel_id,
+                target_channel_id=ch1.channel_id,
                 thread_id=t1.thread_id,
                 turn_id="turn_a",
+                expected_token=token,
                 content="over cap",
                 auto_commit=False,
             )
@@ -837,11 +883,11 @@ async def test_egress_gate_execution_step_drafts_reply_to_mirror_and_commit(
     async with pg_database.session() as session:
         commit_res = await gate.commit_chat_message(
             session,
-            channel_id=ch1.channel_id,
+            target_channel_id=ch1.channel_id,
             thread_id=t1.thread_id,
             turn_id="turn_a",
-            content="final answer",
             expected_token=token,
+            content="final answer",
             auto_commit=True,
         )
         assert commit_res.message.metadata_json["turn_id"] == "turn_a"
@@ -852,16 +898,120 @@ async def test_egress_gate_execution_step_drafts_reply_to_mirror_and_commit(
 
     # Already-flushed turn rejects abort and further commits.
     with pytest.raises(ConflictError) as exc_abort:
-        await gate.abort_turn(ch1.channel_id, t1.thread_id, "turn_a")
+        await gate.abort_turn(t1.thread_id, "turn_a")
     assert exc_abort.value.code == "invalid_state"
     async with pg_database.session() as session:
         with pytest.raises(ConflictError) as exc_dup:
             await gate.commit_chat_message(
                 session,
-                channel_id=ch1.channel_id,
+                target_channel_id=ch1.channel_id,
                 thread_id=t1.thread_id,
                 turn_id="turn_a",
+                expected_token=token,
                 content="duplicate commit",
                 auto_commit=False,
             )
         assert exc_dup.value.code == "invalid_state"
+
+
+async def test_router_and_gate_stale_fencing_rejects_zero_persist_and_archived_default_responder(
+    pg_database: Database,
+    redis_client: RedisClient,
+) -> None:
+    """Verify stale fencing rejects with 0 writes and archived default_responder routes cleanly."""
+    router = MessageRouter(redis_client)
+    gate = EgressGate(router=router, redis=redis_client)
+
+    async with pg_database.session() as session:
+        rg = await repositories.create_resource_group(session, namespace="ns_fence_dr")
+        ch = await repositories.create_channel(
+            session,
+            resource_group_id=rg.resource_group_id,
+            dispatch_policy="mention_only",
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_1", role="member")
+            ],
+        )
+        t_sender = await repositories.create_thread(
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
+        )
+        t_default = await repositories.create_thread(
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
+        )
+        await repositories.update_channel(
+            session, ch.channel_id, default_responder=t_default.thread_id
+        )
+        stale_token = t_sender.fencing_token
+        # Bump fencing_token via enqueue + claim so stale_token is outdated.
+        seed_msg = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch.channel_id,
+                from_actor=ActorRef("user", "u_1"),
+                mentions=[f"thread:{t_sender.thread_id}"],
+                content=MessageContent(text="seed"),
+                origin="user",
+            ),
+        )
+        await session.commit()
+
+    async with pg_database.session() as session:
+        claimed = await repositories.claim_pending_threads(
+            session, worker_id="w-fence", batch_size=5
+        )
+        assert any(t.thread_id == t_sender.thread_id for t in claimed)
+        await session.commit()
+
+    # 1. Stale token on MessageRouter.deliver raises FencingError and persists zero messages.
+    async with pg_database.session() as session:
+        with pytest.raises(FencingError):
+            await router.deliver(
+                session,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef("thread", t_sender.thread_id),
+                    content=MessageContent(text="should not persist via router"),
+                    origin="automation",
+                    expected_thread_fencing=(t_sender.thread_id, stale_token),
+                ),
+            )
+        await session.rollback()
+
+    # 2. Stale token on EgressGate.reply_to raises FencingError and persists zero messages.
+    async with pg_database.session() as session:
+        with pytest.raises(FencingError):
+            await gate.reply_to(
+                session,
+                target_channel_id=ch.channel_id,
+                thread_id=t_sender.thread_id,
+                turn_id="turn_stale",
+                expected_token=stale_token,
+                content="should not persist via gate",
+                auto_commit=False,
+            )
+        await session.rollback()
+
+    async with pg_database.session() as verify:
+        msgs = await repositories.list_channel_messages(verify, ch.channel_id)
+        assert [m.message_id for m in msgs] == [seed_msg.message.message_id]
+
+    # 3. Archiving default_responder preserves unmentioned human deliveries with 0 wakes.
+    async with pg_database.session() as session:
+        await repositories.archive_thread(session, t_default.thread_id)
+        res_after_arch = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch.channel_id,
+                from_actor=ActorRef("user", "u_1"),
+                content=MessageContent(text="anyone still around?"),
+                origin="user",
+            ),
+        )
+        assert res_after_arch.created is True
+        assert res_after_arch.message.body_text == "anyone still around?"
+        assert res_after_arch.woken_thread_ids == ()
+        await session.commit()

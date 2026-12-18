@@ -1,4 +1,4 @@
-"""Harness-agnostic standalone EgressGate and scoped Channel Message Router."""
+"""Harness-agnostic standalone EgressGate and homogeneous M:N Channel Message Router."""
 
 from __future__ import annotations
 
@@ -9,21 +9,23 @@ from .gate import (
     StagedDraft,
     TurnEgressState,
     TurnStreamFilter,
-    is_implicit_default_eligible,
 )
 from .router import (
     ActorRef,
+    BlockedThreadInfo,
     DeliverInput,
     DeliveryResult,
     MessageContent,
     MessageRouter,
     PostCommitNotification,
+    build_thread_event_notifications,
     serialize_channel_message,
     serialize_thread_event,
 )
 
 __all__ = [
     "ActorRef",
+    "BlockedThreadInfo",
     "DeliverInput",
     "DeliveryResult",
     "EgressGate",
@@ -35,7 +37,7 @@ __all__ = [
     "StagedDraft",
     "TurnEgressState",
     "TurnStreamFilter",
-    "is_implicit_default_eligible",
+    "build_thread_event_notifications",
     "serialize_channel_message",
     "serialize_thread_event",
 ]

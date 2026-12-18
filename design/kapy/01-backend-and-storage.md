@@ -28,9 +28,9 @@ apps/kapy/backend/
 
 `kapy-backend` 将 `apps/kaly/server` 视为完全黑盒的外部服务（调用其 **v3** HTTP/WS API）：
 - **HTTP 客户端**：基于 `httpx.AsyncClient(base_url=settings.kaly_base_url)`，每请求携带 `Authorization: Bearer <KAPY_KALY_API_TOKEN>`，封装 `/v3/*` 全部控制端点：
-  - `ResourceGroup`：`create` / `get` / `update_credits` / `retire`
-  - `Channel`：`create` / `get` / `patch` / `members` / `deliver` / `list_messages` / `search_messages` / `archive`
-  - `Thread`：`create` / `get` / `events` / `mount_machine` / `unmount_machine` / `cancel` / `withdraw` / `compact` / `rebuild_context` / `resolve_action` / `archive`
+  - `ResourceGroup`：`create` / `get` / `list_channels` / `list_threads` / `update_credits` / `retire`
+  - `Channel`：`create` / `get` / `patch` / `upsert_member` / `delete_member` / `deliver` / `list_messages`（支持 `mentioned_actor`）/ `search_messages`（支持 `mentioned_actor`）/ `archive`
+  - `Thread`：`create`（纯透传，不写书签）/ `get` / `events`（支持 `event_types`）/ `mount_machine` / `unmount_machine` / `cancel` / `withdraw` / `compact` / `rebuild_context` / `archive`
   - `Machine`：`create`（统一 `source`）/ `list` / `get`（含静态 `capabilities`）/ `fork` / `exec` / `keep_awake` / `files/{list,read,write,upload,download}` / `create_snapshot` / `delete_snapshot` / `retire`
   - `Governance`：`tombstones` / `revocations` / `healthz`
 - **WebSocket 转发（`/api/stream` -> 外部 `WS /v3/stream`）**：
@@ -60,7 +60,7 @@ apps/kapy/backend/
 ### 4.1 面向 Vue 前端的接口（`/api/*`）
 
 - **轻量配置 CRUD**：`/api/providers`、`/api/machine-profiles`、`/api/agents`（编辑 Agent 立即刷新 `active_snapshot_hash`，下一 Turn 生效）；
-- **Kaly v3 能力代理**：`/api/resource-groups/*`、`/api/channels/*`（创建时同步记录 `kapy_channel_bookmarks`）、`/api/threads/*`、`/api/machines/*`、`WS /api/stream`；
+- **Kaly v3 能力代理**：`/api/resource-groups/*`（含 `/channels` 与 `/threads` 列表）、`/api/channels/*`（仅 `POST /api/channels` 同步记录 `kapy_channel_bookmarks`）、`/api/threads/*`（纯透传）、`/api/machines/*`、`WS /api/stream`；
 - **简单单租户鉴权**：单枚可选 `KAPY_WEB_TOKEN`（通过 HTTP `Authorization: Bearer` 与 WS 首帧 `{"type": "auth", "token": "..."}` 校验；本机 `127.0.0.1` 开发可关闭）。
 
 ### 4.2 面向 `packages/kapy_integration` 的内部回调接口（`/internal/kaly/*`）
@@ -69,5 +69,5 @@ apps/kapy/backend/
 
 | 端点 | 职责 |
 | --- | --- |
-| `POST /internal/kaly/wake-admission` | 按传入的不透明 `profile_id`（即 `kapy_agents.id`）查询 `kapy_agents` + 关联 `kapy_providers` / `kapy_machine_profiles`；解析 `api_key_ref`（`env://` 或受保护存储）返回 `config_hash`、`runtime_config` 与 15–30 分钟内存短时凭据；若 Agent 已归档/删除返回 `404/403`（驱动 Kaly 触发 `admission_denied`） |
+| `POST /internal/kaly/wake-admission` | 按传入的不透明 `profile_id`（即 `kapy_agents.id`）与 `purpose: wake \| renew` 查询 `kapy_agents` + 关联 `kapy_providers` / `kapy_machine_profiles`；解析 `api_key_ref`（`env://` 或受保护存储）返回 `config_hash`、`runtime_config` 与 15–30 分钟内存短时凭据；若 Agent 已归档/删除返回 `404/403`（驱动 Kaly 触发 `admission_denied`） |
 | `POST /internal/kaly/actor-callbacks` *(可选)* | 接收 Kaly 异步 `ExecutionActor` 回调事件（仅在 Kapy 发起外部 Actor 编排时使用） |

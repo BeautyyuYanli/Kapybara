@@ -116,7 +116,6 @@ def serialize_machine(
         "parent_machine_id": machine.parent_machine_id,
         "base_snapshot_id": machine.base_snapshot_id,
         "access_mode": machine.access_mode,
-        "allow_cross_group_mount": machine.allow_cross_group_mount,
         "status": machine.status,
         "last_used_at": machine.last_used_at.isoformat(),
         "awake_until": machine.awake_until.isoformat() if machine.awake_until is not None else None,
@@ -273,7 +272,6 @@ async def _execute_fork_and_persist(
     keep_awake_seconds: int | None,
     target_machine_id: str | None,
     access_mode: str,
-    allow_cross_group_mount: bool,
 ) -> dict[str, Any]:
     """Shared live-fork dispatch, DB persistence, orphan rollback, and freshness touch."""
     if src_ref.ownership_mode == "attached":
@@ -318,7 +316,6 @@ async def _execute_fork_and_persist(
                 machine_id=resolved_mid,
                 parent_machine_id=src_ref.machine_id,
                 access_mode=access_mode,  # type: ignore[arg-type]
-                allow_cross_group_mount=allow_cross_group_mount,
                 awake_until=awake_until,
                 now=now,
             )
@@ -389,7 +386,6 @@ async def create_machine(
             keep_awake_seconds=clamped_keep_awake,
             target_machine_id=body.machine_id,
             access_mode=body.access_mode,
-            allow_cross_group_mount=body.allow_cross_group_mount,
         )
 
     # Branch 2: Unified source.kind == "snapshot" -> look up immutable logical Snapshot
@@ -475,7 +471,6 @@ async def create_machine(
                 machine_id=resolved_mid,
                 base_snapshot_id=base_snapshot_id or dispatched.get("base_snapshot_id"),
                 access_mode=body.access_mode,
-                allow_cross_group_mount=body.allow_cross_group_mount,
                 awake_until=awake_until,
                 now=now,
             )
@@ -536,7 +531,6 @@ async def fork_machine(
         keep_awake_seconds=clamped_keep_awake,
         target_machine_id=req.machine_id,
         access_mode=src_ref.access_mode,
-        allow_cross_group_mount=req.allow_cross_group_mount,
     )
 
 

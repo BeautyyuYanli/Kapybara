@@ -13,8 +13,6 @@
 
 import { getWebToken, requireAuth } from "./auth";
 import type {
-  ActionDecision,
-  ActionDecisionRequest,
   AgentCreate,
   AgentResponse,
   AgentStatus,
@@ -23,11 +21,11 @@ import type {
   BookmarkResponse,
   BookmarkUpdate,
   Channel,
-  ChannelArchiveRequest,
   ChannelCreateRequest,
   ChannelDeliverRequest,
   ChannelDeliverResponse,
-  ChannelMemberMutationRequest,
+  ChannelMember,
+  ChannelMemberInput,
   ChannelMessagesResponse,
   ChannelPatchRequest,
   DownloadedMachineFile,
@@ -49,7 +47,6 @@ import type {
   MachineProfileUpdate,
   MachineRetireResponse,
   MessageEnvelope,
-  MessageKind,
   MessageSearchRequest,
   MessageSearchResponse,
   OpenSolBackendDescriptor,
@@ -57,9 +54,11 @@ import type {
   ProviderResponse,
   ProviderUpdate,
   ResourceGroup,
+  ResourceGroupChannelsResponse,
   ResourceGroupCreateRequest,
   ResourceGroupCreditsRequest,
   ResourceGroupRetireRequest,
+  ResourceGroupThreadsResponse,
   RevocationRequest,
   SnapshotCreateRequest,
   SnapshotResponse,
@@ -546,6 +545,24 @@ export class KapyHttpClient {
     return this.requestJson<ResourceGroup>("GET", `/api/resource-groups/${seg(groupId)}`);
   }
 
+  /** List all Channels owned by a ResourceGroup, normalizing bare arrays or `{ channels }` envelopes. */
+  async listResourceGroupChannels(groupId: string): Promise<Channel[]> {
+    const resp = await this.requestJson<Channel[] | ResourceGroupChannelsResponse>(
+      "GET",
+      `/api/resource-groups/${seg(groupId)}/channels`,
+    );
+    return unwrapList<Channel>(resp, ["channels", "items"]);
+  }
+
+  /** List all Threads owned by a ResourceGroup, normalizing bare arrays or `{ threads }` envelopes. */
+  async listResourceGroupThreads(groupId: string): Promise<Thread[]> {
+    const resp = await this.requestJson<Thread[] | ResourceGroupThreadsResponse>(
+      "GET",
+      `/api/resource-groups/${seg(groupId)}/threads`,
+    );
+    return unwrapList<Thread>(resp, ["threads", "items"]);
+  }
+
   updateResourceGroupCredits(
     groupId: string,
     payload: ResourceGroupCreditsRequest,
@@ -590,30 +607,20 @@ export class KapyHttpClient {
     });
   }
 
-  addChannelMember(channelId: string, payload: ChannelMemberMutationRequest): Promise<unknown> {
-    return this.requestJson<unknown>("POST", `/api/channels/${seg(channelId)}/members`, {
+  /** Idempotently attach or update a channel member (`role` / `auto_wake`). */
+  upsertChannelMember(channelId: string, payload: ChannelMemberInput): Promise<ChannelMember> {
+    return this.requestJson<ChannelMember>("POST", `/api/channels/${seg(channelId)}/members`, {
       body: payload,
     });
   }
 
-  patchChannelMember(
-    channelId: string,
-    payload: ChannelMemberMutationRequest,
-  ): Promise<unknown> {
-    return this.requestJson<unknown>("PATCH", `/api/channels/${seg(channelId)}/members`, {
-      body: payload,
-    });
-  }
-
-  /** Remove a channel member via optional JSON body and/or query parameters forwarded to Kaly. */
-  deleteChannelMember(
-    channelId: string,
-    payload?: ChannelMemberMutationRequest,
-    query?: Array<[string, string]>,
-  ): Promise<unknown> {
+  /** Remove a channel member by `(actor_kind, actor_id)` query parameters. */
+  deleteChannelMember(channelId: string, actorKind: string, actorId: string): Promise<unknown> {
     return this.requestJson<unknown>("DELETE", `/api/channels/${seg(channelId)}/members`, {
-      body: payload,
-      query,
+      query: [
+        ["actor_kind", actorKind],
+        ["actor_id", actorId],
+      ],
     });
   }
 
@@ -629,15 +636,15 @@ export class KapyHttpClient {
   }
 
   /**
-   * Fetch committed channel messages by `seq`, encoding `messageKinds` as repeated
-   * query parameters and normalizing bare arrays or `{ messages | items }` envelopes.
+   * Fetch committed channel messages by `seq` with optional canonical `"kind:id"`
+   * `mentionedActor` filtering, normalizing bare arrays or `{ messages | items }` envelopes.
    */
   async listChannelMessages(
     channelId: string,
     options?: {
       afterSeq?: number;
       limit?: number;
-      messageKinds?: MessageKind[];
+      mentionedActor?: string;
     },
   ): Promise<MessageEnvelope[]> {
     const query: Array<[string, string]> = [];
@@ -647,10 +654,8 @@ export class KapyHttpClient {
     if (options?.limit !== undefined) {
       query.push(["limit", String(options.limit)]);
     }
-    if (options?.messageKinds && options.messageKinds.length > 0) {
-      for (const kind of options.messageKinds) {
-        query.push(["message_kinds", kind]);
-      }
+    if (options?.mentionedActor?.trim()) {
+      query.push(["mentioned_actor", options.mentionedActor.trim()]);
     }
     const resp = await this.requestJson<MessageEnvelope[] | ChannelMessagesResponse>(
       "GET",
@@ -660,21 +665,15 @@ export class KapyHttpClient {
     return unwrapList<MessageEnvelope>(resp, ["messages", "items"]);
   }
 
-  archiveChannel(channelId: string, payload?: ChannelArchiveRequest): Promise<Channel> {
-    return this.requestJson<Channel>("POST", `/api/channels/${seg(channelId)}/archive`, {
-      body: payload,
-    });
+  archiveChannel(channelId: string): Promise<Channel> {
+    return this.requestJson<Channel>("POST", `/api/channels/${seg(channelId)}/archive`);
   }
 
   // -------------------------------------------------------------------------
   // Kaly Proxy: Threads (`/api/threads`)
   // -------------------------------------------------------------------------
 
-  /**
-   * Create a Kaly Thread. When Kaly returns `channel_id` and
-   * `resource_group_id`, `kapy-backend` ensures a thin bookmark exists without
-   * overwriting any existing bookmark title.
-   */
+  /** Create a standalone orthogonal Kaly Thread (pure pass-through; does not mutate bookmarks). */
   createThread(payload: ThreadCreateRequest): Promise<Thread> {
     return this.requestJson<Thread>("POST", "/api/threads", { body: payload });
   }
@@ -683,10 +682,13 @@ export class KapyHttpClient {
     return this.requestJson<Thread>("GET", `/api/threads/${seg(threadId)}`);
   }
 
-  /** Fetch durable thread events by `seq`, normalizing bare arrays or `{ events | items }` envelopes. */
+  /**
+   * Fetch durable thread events by `seq` with optional repeated `event_types` filter,
+   * normalizing bare arrays or `{ events | items }` envelopes.
+   */
   async listThreadEvents(
     threadId: string,
-    options?: { afterSeq?: number; limit?: number },
+    options?: { afterSeq?: number; limit?: number; eventTypes?: string[] },
   ): Promise<ThreadEvent[]> {
     const query: Array<[string, string]> = [];
     if (options?.afterSeq !== undefined) {
@@ -694,6 +696,13 @@ export class KapyHttpClient {
     }
     if (options?.limit !== undefined) {
       query.push(["limit", String(options.limit)]);
+    }
+    if (options?.eventTypes && options.eventTypes.length > 0) {
+      for (const evType of options.eventTypes) {
+        if (evType.trim()) {
+          query.push(["event_types", evType.trim()]);
+        }
+      }
     }
     const resp = await this.requestJson<ThreadEvent[] | ThreadEventsResponse>(
       "GET",
@@ -738,19 +747,6 @@ export class KapyHttpClient {
     return this.requestJson<unknown>("POST", `/api/threads/${seg(threadId)}/rebuild-context`, {
       body: payload,
     });
-  }
-
-  resolveThreadAction(
-    threadId: string,
-    actionId: string,
-    decision: ActionDecision,
-    payload?: ActionDecisionRequest,
-  ): Promise<unknown> {
-    return this.requestJson<unknown>(
-      "POST",
-      `/api/threads/${seg(threadId)}/actions/${seg(actionId)}/${seg(decision)}`,
-      { body: payload },
-    );
   }
 
   archiveThread(threadId: string, payload?: ThreadArchiveRequest): Promise<unknown> {

@@ -1,14 +1,17 @@
 <script setup lang="ts">
 /**
- * "+ Add Agent Member" modal for `ChannelsView.vue`.
+ * "+ Add Member" modal for `ChannelsView.vue`.
  *
- * Mounted conditionally (`v-if`) so agent selection and error state reset cleanly
- * when closed. Creates an additional `member` `Thread` on the active Channel to
- * upgrade any 1:1 channel to multi-agent `@mention` collaboration (LD-11).
+ * Mounted conditionally (`v-if`) so form state resets cleanly when closed.
+ * Supports 2 modes aligned 1:1 with orthogonal Kaly v3 endpoints:
+ * 1. Create new Agent Thread (`POST /api/threads` with `channel_memberships`)
+ * 2. Attach existing actor (`POST /api/channels/{id}/members` for any
+ *    same-namespace `thread`, `user`, or `external_actor`, suggesting local
+ *    ResourceGroup threads via `GET /api/resource-groups/{id}/threads`).
  */
-import { ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { formatApiError, kapyApi } from "../api/http";
-import type { AgentResponse, Thread } from "../api/types";
+import type { AgentResponse, ChannelMemberRole, Thread } from "../api/types";
 import { normalizeHarness } from "../utils/helpers";
 import ModalDialog from "./ModalDialog.vue";
 
@@ -20,32 +23,114 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: [];
-  added: [thread: Thread];
+  added: [thread?: Thread];
 }>();
 
+type ModalMode = "create" | "attach";
+type AttachActorKind = "thread" | "user" | "external_actor";
+
+const mode = ref<ModalMode>("create");
 const selectedAgentId = ref(props.activeAgents[0]?.id ?? "");
+const actorKind = ref<AttachActorKind>("thread");
+const actorId = ref("");
+const role = ref<ChannelMemberRole>("member");
+const autoWake = ref(true);
+
+const rgThreads = ref<Thread[]>([]);
+const loadingRgThreads = ref(false);
 const adding = ref(false);
 const errorMessage = ref<string | null>(null);
 
-async function handleSubmit(): Promise<void> {
-  if (!selectedAgentId.value) {
-    errorMessage.value = "Select an active Agent to add as a channel member.";
+const canAutoWake = computed(
+  () =>
+    role.value !== "observer" && (mode.value === "create" || actorKind.value === "thread"),
+);
+
+watch([mode, actorKind, role], () => {
+  if (!canAutoWake.value) {
+    autoWake.value = false;
+  }
+});
+
+async function loadRgThreads(): Promise<void> {
+  if (!props.resourceGroupId) {
     return;
   }
-  adding.value = true;
-  errorMessage.value = null;
+  loadingRgThreads.value = true;
   try {
-    const agent = props.activeAgents.find((a) => a.id === selectedAgentId.value);
-    const created = await kapyApi.createThread({
-      resource_group_id: props.resourceGroupId,
-      channel_id: props.channelId,
-      channel_role: "member",
-      profile_id: selectedAgentId.value,
-      harness_config: { type: normalizeHarness(agent?.harness) },
+    rgThreads.value = await kapyApi.listResourceGroupThreads(props.resourceGroupId);
+  } catch {
+    rgThreads.value = [];
+  } finally {
+    loadingRgThreads.value = false;
+  }
+}
+
+onMounted(() => {
+  void loadRgThreads();
+});
+
+const submitDisabled = computed(() => {
+  if (adding.value) {
+    return true;
+  }
+  if (mode.value === "create") {
+    return !selectedAgentId.value;
+  }
+  return !actorId.value.trim();
+});
+
+async function handleSubmit(): Promise<void> {
+  errorMessage.value = null;
+
+  if (mode.value === "create") {
+    if (!selectedAgentId.value) {
+      errorMessage.value = "Select an active Agent to create a new member Thread.";
+      return;
+    }
+    adding.value = true;
+    try {
+      const agent = props.activeAgents.find((a) => a.id === selectedAgentId.value);
+      const created = await kapyApi.createThread({
+        resource_group_id: props.resourceGroupId,
+        profile_id: selectedAgentId.value,
+        harness_config: { type: normalizeHarness(agent?.harness) },
+        channel_memberships: [
+          {
+            channel_id: props.channelId,
+            role: role.value,
+            auto_wake: canAutoWake.value ? autoWake.value : false,
+          },
+        ],
+      });
+      emit("added", created);
+    } catch (err) {
+      errorMessage.value = formatApiError(err, "Failed to create member thread");
+    } finally {
+      adding.value = false;
+    }
+    return;
+  }
+
+  const trimmedActorId = actorId.value.trim();
+  if (!trimmedActorId) {
+    errorMessage.value = "Enter an actor_id to attach to this channel.";
+    return;
+  }
+
+  adding.value = true;
+  try {
+    await kapyApi.upsertChannelMember(props.channelId, {
+      actor_kind: actorKind.value,
+      actor_id: trimmedActorId,
+      role: role.value,
+      ...(actorKind.value === "thread"
+        ? { auto_wake: canAutoWake.value ? autoWake.value : false }
+        : {}),
     });
-    emit("added", created);
+    emit("added");
   } catch (err) {
-    errorMessage.value = formatApiError(err, "Failed to add agent member");
+    errorMessage.value = formatApiError(err, "Failed to attach channel member");
   } finally {
     adding.value = false;
   }
@@ -54,7 +139,7 @@ async function handleSubmit(): Promise<void> {
 
 <template>
   <ModalDialog
-    title="Add Agent Member Thread"
+    title="Add Channel Member"
     title-id="add-member-modal-title"
     heading-tag="h3"
     test-id="add-member-modal"
@@ -63,24 +148,134 @@ async function handleSubmit(): Promise<void> {
     @close="emit('close')"
     @submit="handleSubmit"
   >
-    <p class="muted" style="margin: 0">
-      Adds a new <code>member</code> Thread to this Channel, seamlessly enabling multi-agent
-      <code>@mention</code> collaboration (LD-11).
-    </p>
-    <div class="field">
-      <label for="add-member-agent-select">Kapy Agent</label>
-      <select
-        id="add-member-agent-select"
-        v-model="selectedAgentId"
-        class="select"
-        data-testid="add-member-agent-select"
-      >
-        <option value="" disabled>Select an agent...</option>
-        <option v-for="agent in activeAgents" :key="agent.id" :value="agent.id">
-          {{ agent.name }} ({{ agent.model }} · {{ agent.harness }})
-        </option>
-      </select>
+    <div class="row-wrap">
+      <label class="checkbox-row">
+        <input
+          v-model="mode"
+          type="radio"
+          value="create"
+          data-testid="add-member-mode-create"
+        />
+        Create new Agent Thread
+      </label>
+      <label class="checkbox-row">
+        <input
+          v-model="mode"
+          type="radio"
+          value="attach"
+          data-testid="add-member-mode-attach"
+        />
+        Attach existing actor
+      </label>
     </div>
+
+    <template v-if="mode === 'create'">
+      <p class="muted" style="margin: 0">
+        Creates a standalone Thread in this ResourceGroup and attaches it to this Channel for
+        multi-agent <code>@mention</code> collaboration (LD-11).
+      </p>
+      <div class="field">
+        <label for="add-member-agent-select">Kapy Agent</label>
+        <select
+          id="add-member-agent-select"
+          v-model="selectedAgentId"
+          class="select"
+          data-testid="add-member-agent-select"
+        >
+          <option value="" disabled>Select an agent...</option>
+          <option v-for="agent in activeAgents" :key="agent.id" :value="agent.id">
+            {{ agent.name }} ({{ agent.model }} · {{ agent.harness }})
+          </option>
+        </select>
+      </div>
+    </template>
+
+    <template v-else>
+      <p class="muted" style="margin: 0">
+        Attaches any same-namespace Thread (including threads from peer ResourceGroups),
+        <code>user</code>, or <code>external_actor</code> via
+        <code>POST /api/channels/{id}/members</code>.
+      </p>
+      <div class="form-grid">
+        <div class="field">
+          <label for="add-member-actor-kind">actor_kind</label>
+          <select
+            id="add-member-actor-kind"
+            v-model="actorKind"
+            class="select mono"
+            data-testid="add-member-actor-kind-select"
+          >
+            <option value="thread">thread</option>
+            <option value="user">user</option>
+            <option value="external_actor">external_actor</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="add-member-actor-id">actor_id</label>
+          <input
+            id="add-member-actor-id"
+            v-model="actorId"
+            type="text"
+            :list="actorKind === 'thread' ? 'add-member-rg-threads' : undefined"
+            class="input mono"
+            :placeholder="
+              actorKind === 'thread'
+                ? 'th_... (pick from RG or enter any same-namespace thread_id)'
+                : actorKind === 'user'
+                  ? 'e.g., alice'
+                  : 'e.g., webhook_bot'
+            "
+            data-testid="add-member-actor-id-input"
+          />
+          <datalist
+            v-if="actorKind === 'thread'"
+            id="add-member-rg-threads"
+            data-testid="add-member-rg-threads"
+          >
+            <option
+              v-for="th in rgThreads"
+              :key="th.thread_id"
+              :value="th.thread_id"
+            >
+              {{ th.thread_id }} ({{ th.status }})
+            </option>
+          </datalist>
+        </div>
+      </div>
+      <div v-if="actorKind === 'thread' && loadingRgThreads" class="muted">
+        Loading ResourceGroup threads...
+      </div>
+    </template>
+
+    <div class="form-grid">
+      <div class="field">
+        <label for="add-member-role">role</label>
+        <select
+          id="add-member-role"
+          v-model="role"
+          class="select mono"
+          data-testid="add-member-role-select"
+        >
+          <option value="member">member</option>
+          <option value="moderator">moderator</option>
+          <option value="observer">observer (read-only)</option>
+        </select>
+      </div>
+
+      <div class="field" style="justify-content: flex-end">
+        <label class="checkbox-row">
+          <input
+            v-model="autoWake"
+            type="checkbox"
+            :disabled="!canAutoWake"
+            data-testid="add-member-auto-wake-checkbox"
+          />
+          auto_wake
+        </label>
+      </div>
+    </div>
+
     <div v-if="errorMessage" class="error-text">{{ errorMessage }}</div>
 
     <template #footer>
@@ -88,10 +283,10 @@ async function handleSubmit(): Promise<void> {
       <button
         type="submit"
         class="btn btn-primary"
-        :disabled="adding || !selectedAgentId"
+        :disabled="submitDisabled"
         data-testid="add-member-submit-btn"
       >
-        {{ adding ? "Adding..." : "Add Member" }}
+        {{ adding ? "Saving..." : mode === "create" ? "Create & Attach" : "Attach Member" }}
       </button>
     </template>
   </ModalDialog>

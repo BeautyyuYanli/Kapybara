@@ -86,7 +86,7 @@ describe("KapyStreamClient state machine", () => {
     expect(h2.sockets[0].sent).toEqual([{ type: "auth", token: "" }]);
   });
 
-  it("sends subscribe immediately when already connected (including messageKinds) and replaces duplicate subId cleanly", () => {
+  it("sends subscribe immediately when already connected and replaces duplicate subId cleanly", () => {
     const { client, sockets } = createStreamHarness();
     client.connect();
     sockets[0].triggerOpen();
@@ -95,7 +95,6 @@ describe("KapyStreamClient state machine", () => {
     client.subscribe({
       subId: "s1",
       target: { kind: "channel", id: "ch_1" },
-      messageKinds: ["chat", "action_card"],
     });
     expect(sockets[0].sent[1]).toEqual({
       type: "subscribe",
@@ -104,7 +103,6 @@ describe("KapyStreamClient state machine", () => {
       after_seq: 0,
       include_ephemeral: true,
       include_execution_steps: true,
-      message_kinds: ["chat", "action_card"],
     });
 
     // Re-subscribing with same subId sends unsubscribe before new subscribe.

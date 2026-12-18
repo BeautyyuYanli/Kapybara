@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol, runtime_checkable
 
-AdmissionPurpose = Literal["wake", "approved_action", "renew"]
+AdmissionPurpose = Literal["wake", "renew"]
 TombstoneScopeType = Literal["namespace", "resource_group"]
 ModelStreamChunkKind = Literal[
     "text_delta", "thinking_delta", "tool_call_delta", "usage", "done"
@@ -76,7 +76,7 @@ class AdmissionTransientError(AdmissionError):
 
 @dataclass(frozen=True)
 class AdmissionRequest:
-    """Opaque runtime identifiers sent by kaly-worker on wake, action, or renewal.
+    """Opaque runtime identifiers sent by kaly-worker on wake or lease renewal.
 
     Host-side config version release or pinning policies are resolved strictly
     inside the host's ``AdmissionProvider`` implementation rather than in Kaly.
@@ -141,7 +141,7 @@ class ModelStreamChunk:
 
 @runtime_checkable
 class AdmissionProvider(Protocol):
-    """Outbound SPI authorizing wakes/actions/renewals and minting ephemeral credentials (LD-6)."""
+    """Outbound SPI authorizing wakes/renewals and minting ephemeral credentials (LD-6)."""
 
     async def admit(self, request: AdmissionRequest) -> AdmissionResult:
         """Validate authorization and return Turn ``runtime_config`` plus in-memory credentials.

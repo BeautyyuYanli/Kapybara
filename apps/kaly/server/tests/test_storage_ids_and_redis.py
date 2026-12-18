@@ -75,8 +75,8 @@ def test_storage_error_hierarchy_and_codes() -> None:
     assert nf.code == "not_found"
     assert nf.message == "Thread missing"
 
-    fb = ForbiddenError("Denied", code="cross_group_mount_forbidden")
-    assert fb.code == "cross_group_mount_forbidden"
+    fb = ForbiddenError("Denied", code="cross_namespace_forbidden")
+    assert fb.code == "cross_namespace_forbidden"
 
     cf = ConflictError("Archived", code="channel_retired")
     assert cf.code == "channel_retired"

@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-ToolPolicyDecision = Literal["allow", "deny", "require_approval"]
+ToolPolicyDecision = Literal["allow", "deny"]
 
 TUNNEL_SCOPE_KEY: str = "kaly.tunnel"
 

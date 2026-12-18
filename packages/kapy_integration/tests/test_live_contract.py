@@ -47,7 +47,7 @@ class _N3WakeAdmissionRequest(BaseModel):
     thread_id: str = Field(min_length=1)
     profile_id: str | None = None
     last_config_hash: str | None = None
-    purpose: Literal["wake", "approved_action", "renew"] = "wake"
+    purpose: Literal["wake", "renew"] = "wake"
 
 
 class _N3WakeAdmissionResponse(BaseModel):
@@ -311,7 +311,7 @@ async def test_live_loopback_http_server_end_to_end_contract(
                     resource_group_id="rg_live",
                     thread_id="th_live",
                     profile_id="agt_archived",
-                    purpose="approved_action",
+                    purpose="renew",
                 )
             )
         assert archived_err.value.status_code == 403

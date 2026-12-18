@@ -10,16 +10,20 @@ Key enforced invariants:
   in SQL and raise ``FencingError`` on mismatch. Archiving/retiring a running
   Thread immediately increments ``fencing_token`` and clears lease ownership so
   stale Workers can never resurrect ``archived`` Threads via ``release_lease``.
-- Lock ordering: operations touching both ``Channel`` and ``Thread`` consistently
-  acquire locks in ``Channel -> Thread`` order (and multi-channel writes lock
-  channels in ascending ``channel_id`` order) to avoid deadlocks.
-- Single-owner ResourceGroup boundaries: Threads bind immutably to a same-group
-  Channel; cross-group Machine mounting requires ``allow_cross_group_mount=True``
-  within the same ``namespace``; retiring a borrowing group only detaches
-  borrowed mounts without mutating external Machines.
+- Canonical lock ordering: multi-entity operations acquire row locks strictly
+  in ``ResourceGroup (asc) -> Channel (asc) -> Thread (asc) -> Machine (asc)``
+  order to eliminate AB-BA deadlocks.
+- Sole isolation boundary: ``namespace`` is Kaly's sole isolation boundary;
+  ``ResourceGroup`` is strictly a flat lifecycle (fate-sharing reclamation) and
+  anti-loop credit identifier (never a permission boundary). Any Thread may join
+  any same-namespace Channel (``kaly_channel_members``) and mount any
+  same-namespace Machine (``kaly_thread_machines``). Retiring a ResourceGroup
+  or archiving a Channel/Thread detaches cross-group edges without mutating
+  peer entities owned by other ResourceGroups.
 - Anti-loop credit deduction executes atomically against ``credit_pool_group_id``.
-- Full-text search requires a non-empty ``message_kinds`` allowlist and explicit
-  authorized ``resource_group_ids`` / ``channel_ids`` scope (fail-closed).
+- Full-text search requires an explicit authorized ``resource_group_ids`` /
+  ``channel_ids`` scope (fail-closed) and supports optional ``mentioned_actor``
+  GIN filtering.
 """
 
 from __future__ import annotations
@@ -48,18 +52,13 @@ from .models import (
     VALID_CHECKPOINT_LOCALITIES,
     VALID_CHECKPOINT_STATES,
     VALID_CONTROL_SIGNAL_KINDS,
-    VALID_DELIVERY_KINDS,
     VALID_DELIVERY_WHEN,
     VALID_HARNESS_TYPES,
     VALID_MACHINE_ACCESS_MODES,
     VALID_MACHINE_OWNERSHIP_MODES,
-    VALID_MESSAGE_KINDS,
     VALID_MESSAGE_ORIGINS,
     VALID_MOUNT_PERMISSIONS,
-    VALID_PENDING_ACTION_STATUSES,
     VALID_SNAPSHOT_FIDELITIES,
-    VALID_THREAD_ADDRESSING_MODES,
-    VALID_THREAD_CHANNEL_ROLES,
     VALID_TOMBSTONE_SCOPE_TYPES,
     VALID_TOOL_EFFECT_STATUSES,
     VALID_TOOL_IDEMPOTENCY_CLASSES,
@@ -72,7 +71,6 @@ from .models import (
     CheckpointState,
     ControlSignal,
     ControlSignalKind,
-    DeliveryKind,
     DeliveryWhen,
     HarnessType,
     InboxDelivery,
@@ -80,16 +78,11 @@ from .models import (
     MachineAccessMode,
     MachineOwnershipMode,
     MachineSnapshot,
-    MessageKind,
     MessageOrigin,
     MountPermissions,
-    PendingAction,
-    PendingActionStatus,
     ResourceGroup,
     SnapshotFidelity,
     Thread,
-    ThreadAddressingMode,
-    ThreadChannelRole,
     ThreadCheckpoint,
     ThreadEvent,
     ThreadMachine,
@@ -155,21 +148,58 @@ class RetireMachineResult:
 
 
 @dataclass(frozen=True)
+class MemberSpec:
+    """Initial or upserted Channel membership specification."""
+
+    actor_kind: str
+    actor_id: str
+    role: ChannelMemberRole = "member"
+    auto_wake: bool | None = None
+
+
+@dataclass(frozen=True)
+class ChannelMembershipSpec:
+    """Initial Channel membership applied transactionally during ``create_thread``."""
+
+    channel_id: str
+    role: ChannelMemberRole = "member"
+    auto_wake: bool | None = None
+
+
+@dataclass(frozen=True)
+class MachineMountSpec:
+    """Initial Machine mount applied transactionally during ``create_thread``."""
+
+    machine_id: str
+    alias: str
+    is_default: bool = False
+    is_execution_host: bool = False
+    permissions: MountPermissions = "rw"
+
+
+@dataclass(frozen=True)
 class ArchiveChannelResult:
-    """Summary of archiving a single Channel and cascading to its Threads."""
+    """Summary of archiving a Channel (detaching Thread memberships without archiving Threads)."""
 
     channel: Channel
-    archived_thread_ids: tuple[str, ...]
-    cancelled_thread_ids: tuple[str, ...]
+    detached_thread_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ArchiveThreadResult:
+    """Summary of archiving a single Thread and detaching its Channel and Machine edges."""
+
+    thread: Thread
+    detached_machine_ids: tuple[str, ...]
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
 class AppendChannelMessageResult:
-    """Result of appending a structured message (plus optional cross-channel mirror)."""
+    """Result of appending a homogeneous message to a Channel."""
 
     message: ChannelMessage
     created: bool
-    mirror_message: ChannelMessage | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -489,7 +519,6 @@ async def purge_tombstoned_scope(
         )
 
     counts: dict[str, int] = {
-        "pending_actions": 0,
         "tool_effects": 0,
         "thread_checkpoints": 0,
         "thread_events": 0,
@@ -550,12 +579,10 @@ async def purge_tombstoned_scope(
 
         if thread_ids:
             for key, model, col_ref in (
-                ("pending_actions", PendingAction, col(PendingAction.thread_id)),
                 ("tool_effects", ToolEffect, col(ToolEffect.thread_id)),
                 ("thread_checkpoints", ThreadCheckpoint, col(ThreadCheckpoint.thread_id)),
                 ("thread_events", ThreadEvent, col(ThreadEvent.thread_id)),
                 ("control_signals", ControlSignal, col(ControlSignal.thread_id)),
-                ("inbox_deliveries", InboxDelivery, col(InboxDelivery.target_thread_id)),
             ):
                 res = await session.execute(
                     sa.delete(model)
@@ -563,6 +590,23 @@ async def purge_tombstoned_scope(
                     .execution_options(synchronize_session="fetch")
                 )
                 counts[key] += _rowcount(res)
+
+        # Remove deliveries targeting purged Threads OR referencing messages in purged Channels.
+        delivery_predicates: list[Any] = []
+        if thread_ids:
+            delivery_predicates.append(col(InboxDelivery.target_thread_id).in_(thread_ids))
+        if channel_ids:
+            purged_msg_subq = select(col(ChannelMessage.message_id)).where(
+                col(ChannelMessage.channel_id).in_(channel_ids)
+            )
+            delivery_predicates.append(col(InboxDelivery.channel_message_id).in_(purged_msg_subq))
+        if delivery_predicates:
+            res_dlv = await session.execute(
+                sa.delete(InboxDelivery)
+                .where(sa.or_(*delivery_predicates))
+                .execution_options(synchronize_session="fetch")
+            )
+            counts["inbox_deliveries"] += _rowcount(res_dlv)
 
         mount_predicates: list[Any] = []
         if thread_ids:
@@ -585,17 +629,12 @@ async def purge_tombstoned_scope(
             )
             counts["channel_messages"] += _rowcount(res_msg)
 
-        # Remove both members of purged channels AND cross-channel edges pointing at purged Threads.
+        # Remove members of purged Channels AND cross-group edges pointing at purged Threads.
         member_predicates: list[Any] = []
         if channel_ids:
             member_predicates.append(col(ChannelMember.channel_id).in_(channel_ids))
         if thread_ids:
-            member_predicates.append(
-                sa.and_(
-                    col(ChannelMember.actor_kind) == "thread",
-                    col(ChannelMember.actor_id).in_(thread_ids),
-                )
-            )
+            member_predicates.append(col(ChannelMember.thread_id).in_(thread_ids))
         if member_predicates:
             res_mem = await session.execute(
                 sa.delete(ChannelMember)
@@ -906,11 +945,18 @@ async def retire_resource_group(
     """Idempotently execute Stage 2 synchronous retirement for a ResourceGroup.
 
     - Transitions the RG to ``retired``, owned Channels/Threads to ``archived``,
-      and owned active Machines to ``retired`` (queued for Worker GC destruction).
+      owned active ``ownership_mode="managed"`` Machines to ``retired`` (queued
+      for Worker GC destruction), and owned active ``ownership_mode="attached"``
+      Machines synchronously to ``detached``.
     - For currently ``running`` owned Threads, inserts
       ``cancel(mode="force", reason="retired")`` control signals, bumps
       ``fencing_token``, and clears lease fields so stale Workers cannot
       resurrect archived Threads.
+    - Detaches ``Thread`` memberships on owned Channels (preserving historical
+      non-``Thread`` member rows) and all memberships held by owned Threads
+      (preserving unrelated Threads/Channels in other ResourceGroups), without
+      scanning or mutating ``kaly_channels.default_responder`` on external
+      Channels (archived defaults are filtered at routing time).
     - Force-detaches all mounts on owned Machines (including cross-group borrowers)
       and invalidates any ``locality="machine_local"`` Checkpoints pointing at
       owned Machines.
@@ -944,6 +990,7 @@ async def retire_resource_group(
         .scalars()
         .all()
     )
+    owned_channel_ids = [ch.channel_id for ch in channels]
     archived_channel_ids: list[str] = []
     for ch in channels:
         if ch.status != "archived":
@@ -998,6 +1045,26 @@ async def retire_resource_group(
                 machine.retired_at = machine.retired_at or ts
                 machine.next_gc_at = machine.next_gc_at or ts
                 retired_machine_ids.append(machine.machine_id)
+
+    # Detach Thread memberships on owned Channels (preserving historical non-Thread
+    # member rows) and detach all memberships held by owned Threads without mutating
+    # external Channels or Threads in other ResourceGroups.
+    member_predicates: list[Any] = []
+    if owned_channel_ids:
+        member_predicates.append(
+            sa.and_(
+                col(ChannelMember.channel_id).in_(owned_channel_ids),
+                col(ChannelMember.thread_id).is_not(None),
+            )
+        )
+    if owned_thread_ids:
+        member_predicates.append(col(ChannelMember.thread_id).in_(owned_thread_ids))
+    if member_predicates:
+        await session.execute(
+            sa.delete(ChannelMember)
+            .where(sa.or_(*member_predicates))
+            .execution_options(synchronize_session="fetch")
+        )
 
     detached_mount_count = 0
     mount_predicates: list[Any] = []
@@ -1060,7 +1127,6 @@ async def create_machine(
     parent_machine_id: str | None = None,
     base_snapshot_id: str | None = None,
     access_mode: MachineAccessMode = "concurrent",
-    allow_cross_group_mount: bool = False,
     awake_until: datetime | None = None,
     now: datetime | None = None,
 ) -> Machine:
@@ -1079,7 +1145,6 @@ async def create_machine(
         parent_machine_id=parent_machine_id,
         base_snapshot_id=base_snapshot_id,
         access_mode=access_mode,
-        allow_cross_group_mount=allow_cross_group_mount,
         status="active",
         last_used_at=ts,
         awake_until=_utcnow(awake_until) if awake_until is not None else None,
@@ -1135,23 +1200,39 @@ async def retire_machine(
     session: AsyncSession,
     machine_id: str,
     *,
+    expected_namespace: str | None = None,
     now: datetime | None = None,
 ) -> RetireMachineResult:
     """Idempotently retire (``managed``) or detach (``attached``) a single Machine.
 
+    - When ``expected_namespace`` is supplied, validates ``machine.namespace ==
+      expected_namespace`` inside the ``FOR UPDATE`` lock (raising
+      ``ForbiddenError(code="cross_namespace_forbidden")`` on mismatch).
     - ``ownership_mode == "managed"``: transitions ``active -> retired`` and
       queues Worker GC physical destruction (``next_gc_at = now``), without
       regressing an already ``destroyed`` Machine.
     - ``ownership_mode == "attached"``: synchronously transitions
       ``active -> detached`` (``detached_at = now``, ``next_gc_at = None``),
       never queuing physical destruction of the external host.
-    - In both modes, force-detaches all mounts (including cross-group borrowers)
-      and invalidates any ``locality="machine_local"`` Checkpoints referencing
-      ``machine_id`` while preserving ``Thread`` and ``Channel`` liveness.
+    - In both modes, force-detaches all mounts (including same-namespace
+      cross-group mounts) and invalidates any ``locality="machine_local"``
+      Checkpoints referencing ``machine_id`` while preserving ``Thread`` and
+      ``Channel`` liveness.
     """
     machine = await _get_or_404(
         session, Machine, machine_id, label="Machine", id_field="machine_id", for_update=True
     )
+    if expected_namespace is not None and machine.namespace != expected_namespace:
+        raise ForbiddenError(
+            f"Machine '{machine_id}' belongs to namespace '{machine.namespace}', "
+            f"not '{expected_namespace}'",
+            code="cross_namespace_forbidden",
+            details={
+                "machine_id": machine_id,
+                "machine_namespace": machine.namespace,
+                "expected_namespace": expected_namespace,
+            },
+        )
 
     ts = _utcnow(now)
     is_attached = machine.ownership_mode == "attached"
@@ -1370,11 +1451,11 @@ async def mount_machine(
     permissions: MountPermissions = "rw",
     now: datetime | None = None,
 ) -> ThreadMachine:
-    """Mount a Machine onto a Thread enforcing isolation and execution-host invariants.
+    """Mount a Machine onto a Thread enforcing namespace isolation and execution-host invariants.
 
-    - Same-group isolation by default; cross-group mounting requires
-      ``machine.allow_cross_group_mount == True`` AND
-      ``thread.namespace == machine.namespace`` (otherwise ``ForbiddenError``).
+    - Locks ``Thread -> Machine`` and enforces strictly
+      ``thread.namespace == machine.namespace`` (raising
+      ``ForbiddenError(code="cross_namespace_forbidden")`` on mismatch).
     - ``is_execution_host=True`` requires ``permissions == "rw"`` and at most one
       execution host mount per Thread.
     - When ``is_default=True``, clears ``is_default`` on any prior default mount
@@ -1414,22 +1495,18 @@ async def mount_machine(
             details={"machine_id": machine_id, "status": machine.status},
         )
 
-    if thread.resource_group_id != machine.resource_group_id:
-        if not machine.allow_cross_group_mount or thread.namespace != machine.namespace:
-            raise ForbiddenError(
-                f"Machine '{machine_id}' cannot be mounted across ResourceGroups onto "
-                f"Thread '{thread_id}'",
-                code="cross_group_mount_forbidden",
-                details={
-                    "thread_id": thread_id,
-                    "thread_rg": thread.resource_group_id,
-                    "thread_namespace": thread.namespace,
-                    "machine_id": machine_id,
-                    "machine_rg": machine.resource_group_id,
-                    "machine_namespace": machine.namespace,
-                    "allow_cross_group_mount": machine.allow_cross_group_mount,
-                },
-            )
+    if thread.namespace != machine.namespace:
+        raise ForbiddenError(
+            f"Machine '{machine_id}' cannot be mounted across namespaces onto "
+            f"Thread '{thread_id}'",
+            code="cross_namespace_forbidden",
+            details={
+                "thread_id": thread_id,
+                "thread_namespace": thread.namespace,
+                "machine_id": machine_id,
+                "machine_namespace": machine.namespace,
+            },
+        )
 
     existing_mounts = list(
         (
@@ -1535,11 +1612,16 @@ async def create_channel(
     resource_group_id: str,
     channel_id: str | None = None,
     dispatch_policy: ChannelDispatchPolicy = "mention_only",
-    default_responder: str | None = None,
-    initial_members: Sequence[tuple[str, str, ChannelMemberRole]] = (),
+    initial_members: Sequence[MemberSpec] = (),
     now: datetime | None = None,
 ) -> Channel:
-    """Create a homogeneous scoped Channel inside an active ResourceGroup."""
+    """Create a pure homogeneous Channel inside an active ResourceGroup.
+
+    Seeds zero built-in members; ``default_responder`` is configured via
+    ``update_channel`` after Threads join. Initial members are applied via
+    ``upsert_channel_member`` under canonical lock ordering
+    (``ResourceGroup -> Channel -> referenced Threads asc``).
+    """
     _require_valid_choice(dispatch_policy, VALID_CHANNEL_DISPATCH_POLICIES, "dispatch_policy")
     rg = await _require_active_rg(session, resource_group_id, action="create Channel in")
 
@@ -1550,7 +1632,7 @@ async def create_channel(
         resource_group_id=rg.resource_group_id,
         status="active",
         dispatch_policy=dispatch_policy,
-        default_responder=default_responder,
+        default_responder=None,
         last_seq=0,
         created_at=ts,
         updated_at=ts,
@@ -1558,13 +1640,21 @@ async def create_channel(
     session.add(channel)
     await session.flush()
 
-    for actor_kind, actor_id, role in initial_members:
+    # Apply non-thread members first and thread members in ascending actor_id
+    # order so Thread row locks follow canonical lock ordering.
+    non_thread_specs = [m for m in initial_members if m.actor_kind != "thread"]
+    thread_specs = sorted(
+        (m for m in initial_members if m.actor_kind == "thread"),
+        key=lambda m: m.actor_id,
+    )
+    for spec in (*non_thread_specs, *thread_specs):
         await upsert_channel_member(
             session,
             channel_id=channel.channel_id,
-            actor_kind=actor_kind,
-            actor_id=actor_id,
-            role=role,
+            actor_kind=spec.actor_kind,
+            actor_id=spec.actor_id,
+            role=spec.role,
+            auto_wake=spec.auto_wake,
             now=ts,
         )
     return channel
@@ -1575,6 +1665,16 @@ async def get_channel(session: AsyncSession, channel_id: str) -> Channel | None:
     return await session.get(Channel, channel_id)
 
 
+async def list_channels(session: AsyncSession, resource_group_id: str) -> list[Channel]:
+    """List all Channels owned by ``resource_group_id`` ordered by creation time."""
+    stmt = (
+        select(Channel)
+        .where(col(Channel.resource_group_id) == resource_group_id)
+        .order_by(col(Channel.created_at).asc())
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
 async def update_channel(
     session: AsyncSession,
     channel_id: str,
@@ -1583,9 +1683,18 @@ async def update_channel(
     default_responder: str | None | _UnsetType = UNSET,
     now: datetime | None = None,
 ) -> Channel:
-    """Update dispatch policy or default responder on an active Channel."""
+    """Update dispatch policy or default responder on an active Channel.
+
+    When setting a non-null ``default_responder``, acquires locks in
+    ``Channel -> Thread`` order and verifies the Thread is active and holds a
+    ``member | moderator`` membership with ``auto_wake=True`` on ``channel_id``
+    (else raises ``ConflictError(code="invalid_state")``).
+    """
     channel = await _get_or_404(
         session, Channel, channel_id, label="Channel", id_field="channel_id", for_update=True
+    )
+    await assert_not_tombstoned(
+        session, namespace=channel.namespace, resource_group_id=channel.resource_group_id
     )
     if channel.status != "active":
         raise ConflictError(
@@ -1597,6 +1706,28 @@ async def update_channel(
         _require_valid_choice(dispatch_policy, VALID_CHANNEL_DISPATCH_POLICIES, "dispatch_policy")
         channel.dispatch_policy = dispatch_policy
     if not isinstance(default_responder, _UnsetType):
+        if default_responder is not None:
+            thread = await session.get(Thread, default_responder, with_for_update=True)
+            if thread is None or thread.status == "archived":
+                raise ConflictError(
+                    f"default_responder '{default_responder}' must be an active Thread",
+                    code="invalid_state",
+                    details={"channel_id": channel_id, "default_responder": default_responder},
+                )
+            membership = await session.get(
+                ChannelMember, (channel_id, "thread", default_responder)
+            )
+            if (
+                membership is None
+                or membership.role not in ("member", "moderator")
+                or not membership.auto_wake
+            ):
+                raise ConflictError(
+                    f"default_responder '{default_responder}' must hold a writable "
+                    f"(member|moderator) auto_wake=true membership on Channel '{channel_id}'",
+                    code="invalid_state",
+                    details={"channel_id": channel_id, "default_responder": default_responder},
+                )
         channel.default_responder = default_responder
     channel.updated_at = _utcnow(now)
     await session.flush()
@@ -1609,10 +1740,12 @@ async def archive_channel(
     *,
     now: datetime | None = None,
 ) -> ArchiveChannelResult:
-    """Idempotently archive a Channel and cascade-archive its attached Threads.
+    """Idempotently archive a Channel and detach its Thread memberships.
 
-    Acquires row locks in ``Channel -> Thread`` order, fences any running
-    attached Threads, and emits ``cancel(mode="force", reason="channel_archived")``.
+    Transitions only the ``Channel`` to ``archived`` (write-locked,
+    read-retained) and deletes ``kaly_channel_members`` rows with
+    ``thread_id IS NOT NULL`` (preserving historical non-Thread member roster).
+    Never archives attached ``Thread``s.
     """
     channel = await _get_or_404(
         session, Channel, channel_id, label="Channel", id_field="channel_id", for_update=True
@@ -1623,27 +1756,27 @@ async def archive_channel(
         channel.archived_at = channel.archived_at or ts
         channel.updated_at = ts
 
-    threads = list(
+    detached_rows = (
         (
             await session.execute(
-                select(Thread)
-                .where(col(Thread.channel_id) == channel_id)
-                .order_by(col(Thread.thread_id).asc())
-                .with_for_update()
+                sa.delete(ChannelMember)
+                .where(
+                    col(ChannelMember.channel_id) == channel_id,
+                    col(ChannelMember.thread_id).is_not(None),
+                )
+                .returning(col(ChannelMember.thread_id))
+                .execution_options(synchronize_session="fetch")
             )
         )
         .scalars()
         .all()
     )
-    archived_thread_ids, cancelled_thread_ids = _archive_threads(
-        session, threads, cancel_reason="channel_archived", ts=ts
-    )
+    detached_thread_ids = tuple(sorted(tid for tid in detached_rows if tid is not None))
 
     await session.flush()
     return ArchiveChannelResult(
         channel=channel,
-        archived_thread_ids=archived_thread_ids,
-        cancelled_thread_ids=cancelled_thread_ids,
+        detached_thread_ids=detached_thread_ids,
     )
 
 
@@ -1653,20 +1786,45 @@ async def upsert_channel_member(
     channel_id: str,
     actor_kind: str,
     actor_id: str,
-    role: ChannelMemberRole,
+    role: ChannelMemberRole = "member",
+    auto_wake: bool | None = None,
     now: datetime | None = None,
 ) -> ChannelMember:
-    """Register or update an explicit member role in ``kaly_channel_members``.
+    """Idempotently register or update an actor's membership in ``kaly_channel_members``.
 
-    Enforces channel liveness and Thread ownership boundaries:
-    - Thread roles ``member | moderator | direct`` require the Thread to belong
-      to ``channel_id``.
-    - Cross-channel Thread roles ``external_sender | observer`` require the
-      Thread to share ``channel.namespace``.
+    Contract details:
+    - Locks ``Channel`` (and ``Thread`` when ``actor_kind == "thread"``) in
+      canonical ``Channel -> Thread`` order.
+    - For ``actor_kind == "thread"``: enforces active non-tombstoned Thread and
+      strictly same ``namespace`` (``ForbiddenError(code="cross_namespace_forbidden")``).
+    - For ``actor_kind != "thread"``: trusts host-supplied opaque identifiers
+      without external auth (``thread_id = None``).
+    - Validates explicit ``auto_wake=True`` against ``ck_kaly_cm_auto_wake``
+      (only ``actor_kind == "thread"`` with ``role IN ('member', 'moderator')``),
+      raising ``ValueError`` (mapped to HTTP 422) otherwise.
+    - On insert: initializes ``last_consumed_seq = channel.last_seq`` (join-from-now)
+      and defaults ``auto_wake`` to ``True`` for ``member | moderator`` Threads and
+      ``False`` otherwise.
+    - On conflict: preserves ``last_consumed_seq``, updates ``role`` and
+      ``auto_wake`` (forcing ``False`` on downgrade to ``observer``, defaulting to
+      ``True`` on Thread upgrade from ``observer`` to ``member | moderator``, and
+      preserving existing ``auto_wake`` otherwise when omitted).
+    - Clears ``channel.default_responder = None`` if a matching Thread becomes
+      ``observer`` or ``auto_wake=False``.
     """
     _require_valid_choice(role, VALID_CHANNEL_MEMBER_ROLES, "role")
+    is_thread = actor_kind == "thread"
+    if auto_wake is True and not (is_thread and role in ("member", "moderator")):
+        raise ValueError(
+            "auto_wake=True is only permitted when actor_kind='thread' and "
+            "role is 'member' or 'moderator'"
+        )
+
     channel = await _get_or_404(
-        session, Channel, channel_id, label="Channel", id_field="channel_id"
+        session, Channel, channel_id, label="Channel", id_field="channel_id", for_update=True
+    )
+    await assert_not_tombstoned(
+        session, namespace=channel.namespace, resource_group_id=channel.resource_group_id
     )
     if channel.status != "active":
         raise ConflictError(
@@ -1674,46 +1832,78 @@ async def upsert_channel_member(
             code="channel_retired",
             details={"channel_id": channel_id},
         )
-    if actor_kind == "thread":
+
+    thread_id_col: str | None = None
+    if is_thread:
         thread = await _get_or_404(
-            session, Thread, actor_id, label="Thread", id_field="thread_id"
+            session, Thread, actor_id, label="Thread", id_field="thread_id", for_update=True
         )
-        if role in VALID_THREAD_CHANNEL_ROLES and thread.channel_id != channel_id:
-            raise ForbiddenError(
-                f"Thread '{actor_id}' belongs to Channel '{thread.channel_id}', not '{channel_id}'",
-                code="cross_channel_role_forbidden",
-                details={"thread_id": actor_id, "channel_id": channel_id, "role": role},
+        await assert_not_tombstoned(
+            session, namespace=thread.namespace, resource_group_id=thread.resource_group_id
+        )
+        if thread.status == "archived":
+            raise ConflictError(
+                f"Thread '{actor_id}' is archived",
+                code="target_archived",
+                details={"thread_id": actor_id},
             )
-        if role in ("external_sender", "observer") and thread.namespace != channel.namespace:
+        if thread.namespace != channel.namespace:
             raise ForbiddenError(
                 f"Thread '{actor_id}' cannot cross namespace boundaries into '{channel_id}'",
                 code="cross_namespace_forbidden",
-                details={"thread_id": actor_id, "channel_id": channel_id},
+                details={
+                    "thread_id": actor_id,
+                    "thread_namespace": thread.namespace,
+                    "channel_id": channel_id,
+                    "channel_namespace": channel.namespace,
+                },
             )
+        thread_id_col = actor_id
 
     ts = _utcnow(now)
-    insert_stmt = (
-        pg_insert(ChannelMember)
-        .values(
+    existing = await session.get(ChannelMember, (channel_id, actor_kind, actor_id))
+    if existing is None:
+        resolved_auto_wake = (
+            auto_wake
+            if auto_wake is not None
+            else (is_thread and role in ("member", "moderator"))
+        )
+        member = ChannelMember(
             channel_id=channel_id,
             actor_kind=actor_kind,
             actor_id=actor_id,
+            thread_id=thread_id_col,
             role=role,
+            auto_wake=resolved_auto_wake,
+            last_consumed_seq=channel.last_seq,
             created_at=ts,
             updated_at=ts,
         )
-        .on_conflict_do_update(
-            index_elements=["channel_id", "actor_kind", "actor_id"],
-            set_={"role": role, "updated_at": ts},
-        )
-        .returning(ChannelMember)
-    )
-    stmt = (
-        select(ChannelMember)
-        .from_statement(insert_stmt)
-        .execution_options(populate_existing=True)
-    )
-    return (await session.execute(stmt)).scalar_one()
+        session.add(member)
+    else:
+        if auto_wake is not None:
+            resolved_auto_wake = auto_wake
+        elif not is_thread or role == "observer":
+            resolved_auto_wake = False
+        elif existing.role == "observer" and role in ("member", "moderator"):
+            resolved_auto_wake = True
+        else:
+            resolved_auto_wake = existing.auto_wake
+        existing.role = role
+        existing.auto_wake = resolved_auto_wake
+        existing.updated_at = ts
+        member = existing
+
+    if (
+        is_thread
+        and channel.default_responder == actor_id
+        and (role == "observer" or not resolved_auto_wake)
+    ):
+        channel.default_responder = None
+        channel.updated_at = ts
+
+    await session.flush()
+    return member
 
 
 async def remove_channel_member(
@@ -1722,8 +1912,21 @@ async def remove_channel_member(
     channel_id: str,
     actor_kind: str,
     actor_id: str,
+    now: datetime | None = None,
 ) -> bool:
-    """Remove a membership row from ``kaly_channel_members``."""
+    """Lock ``Channel``, remove a membership row, and clear matching ``default_responder``."""
+    channel = await _get_or_404(
+        session, Channel, channel_id, label="Channel", id_field="channel_id", for_update=True
+    )
+    await assert_not_tombstoned(
+        session, namespace=channel.namespace, resource_group_id=channel.resource_group_id
+    )
+    if channel.status != "active":
+        raise ConflictError(
+            f"Channel '{channel_id}' is archived",
+            code="channel_retired",
+            details={"channel_id": channel_id},
+        )
     res = await session.execute(
         sa.delete(ChannelMember)
         .where(
@@ -1733,7 +1936,12 @@ async def remove_channel_member(
         )
         .execution_options(synchronize_session="fetch")
     )
-    return _rowcount(res) > 0
+    removed = _rowcount(res) > 0
+    if actor_kind == "thread" and channel.default_responder == actor_id:
+        channel.default_responder = None
+        channel.updated_at = _utcnow(now)
+    await session.flush()
+    return removed
 
 
 async def list_channel_members(session: AsyncSession, channel_id: str) -> list[ChannelMember]:
@@ -1746,6 +1954,62 @@ async def list_channel_members(session: AsyncSession, channel_id: str) -> list[C
     return list((await session.execute(stmt)).scalars().all())
 
 
+async def list_thread_channels(session: AsyncSession, thread_id: str) -> list[ChannelMember]:
+    """List all Channel memberships currently held by ``thread_id``."""
+    stmt = (
+        select(ChannelMember)
+        .where(col(ChannelMember.thread_id) == thread_id)
+        .order_by(col(ChannelMember.created_at).asc())
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def advance_member_watermark(
+    session: AsyncSession,
+    *,
+    channel_id: str,
+    thread_id: str,
+    expected_token: int,
+    last_consumed_seq: int,
+    now: datetime | None = None,
+) -> ChannelMember | None:
+    """Advance ``kaly_channel_members.last_consumed_seq`` monotonically under fencing.
+
+    Returns the updated ``ChannelMember`` row, or ``None`` if the membership was
+    concurrently detached.
+    """
+    if last_consumed_seq < 0:
+        raise ConflictError(
+            "last_consumed_seq must be >= 0",
+            code="invalid_state",
+            details={"last_consumed_seq": last_consumed_seq},
+        )
+    await _lock_and_verify_fencing(session, thread_id, expected_token)
+    ts = _utcnow(now)
+    update_stmt = (
+        sa.update(ChannelMember)
+        .where(
+            col(ChannelMember.channel_id) == channel_id,
+            col(ChannelMember.actor_kind) == "thread",
+            col(ChannelMember.actor_id) == thread_id,
+        )
+        .values(
+            last_consumed_seq=sa.func.greatest(
+                col(ChannelMember.last_consumed_seq), last_consumed_seq
+            ),
+            updated_at=ts,
+        )
+        .returning(ChannelMember)
+    )
+    return (
+        await session.execute(
+            select(ChannelMember)
+            .from_statement(update_stmt)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+
+
 # ---------------------------------------------------------------------------
 # Threads
 # ---------------------------------------------------------------------------
@@ -1754,106 +2018,53 @@ async def list_channel_members(session: AsyncSession, channel_id: str) -> list[C
 async def create_thread(
     session: AsyncSession,
     *,
-    resource_group_id: str | None = None,
-    channel_id: str | None = None,
-    channel_role: ThreadChannelRole | None = None,
+    resource_group_id: str,
     thread_id: str | None = None,
-    namespace: str | None = None,
     profile_id: str | None = None,
-    addressing_mode: ThreadAddressingMode = "strict_addressed",
     harness_config: Mapping[str, Any] | None = None,
     inline_runtime_config: Mapping[str, Any] | None = None,
-    auto_wake_credit_limit: int | None = None,
-    credit_pool_group_id: str | None = None,
+    channel_memberships: Sequence[ChannelMembershipSpec] = (),
+    machine_mounts: Sequence[MachineMountSpec] = (),
     now: datetime | None = None,
 ) -> Thread:
-    """Create a Thread bound N:1 to a same-group Channel with an explicit member role.
+    """Create a standalone Thread owned by ``resource_group_id`` with optional edges.
 
-    Defaults and implicit creation rules:
-    - When ``channel_id`` is supplied, ``resource_group_id`` (if also supplied)
-      must equal ``channel.resource_group_id``; omitted ``channel_role`` defaults
-      to ``"member"``.
-    - When ``channel_id`` is omitted, a primary ``Channel`` is created inside
-      the target ``ResourceGroup`` (creating a new ``ResourceGroup`` too when
-      ``resource_group_id`` is omitted), and omitted ``channel_role`` defaults
-      to ``"direct"`` (Design 03 §4.1).
-    - ``auto_wake_credit_limit`` and ``credit_pool_group_id`` are applied only
-      when implicitly creating a new ``ResourceGroup`` (both ``channel_id`` and
-      ``resource_group_id`` omitted).
-    - Synchronously inserts the Thread's explicit ``kaly_channel_members``
-      row in the same transaction.
+    Applies ``channel_memberships`` and ``machine_mounts`` atomically within the
+    same transaction under canonical lock ordering:
+    ``ResourceGroup -> Channels (asc) -> Thread -> Machines (asc)``.
     """
-    _require_valid_choice(addressing_mode, VALID_THREAD_ADDRESSING_MODES, "addressing_mode")
+    rg = await _require_active_rg(session, resource_group_id, action="create Thread in")
     ts = _utcnow(now)
 
-    resolved_rg: ResourceGroup
-    resolved_channel: Channel
-    default_role: ThreadChannelRole
-
-    if channel_id is not None:
-        ch = await _get_or_404(
-            session, Channel, channel_id, label="Channel", id_field="channel_id"
-        )
-        if ch.status != "active":
-            raise ConflictError(
-                f"Channel '{channel_id}' is archived",
-                code="channel_retired",
-                details={"channel_id": channel_id},
+    # Pre-lock referenced Channels in ascending channel_id order before creating
+    # the Thread row to maintain canonical lock ordering.
+    if channel_memberships:
+        unique_channel_ids = sorted({spec.channel_id for spec in channel_memberships})
+        locked_channels = {
+            ch.channel_id: ch
+            for ch in (
+                await session.execute(
+                    select(Channel)
+                    .where(col(Channel.channel_id).in_(unique_channel_ids))
+                    .order_by(col(Channel.channel_id).asc())
+                    .with_for_update()
+                )
             )
-        if resource_group_id is not None and resource_group_id != ch.resource_group_id:
-            raise ConflictError(
-                "thread.resource_group_id must equal channel.resource_group_id",
-                code="invalid_state",
-                details={
-                    "resource_group_id": resource_group_id,
-                    "channel_resource_group_id": ch.resource_group_id,
-                },
-            )
-        resolved_rg = await _require_active_rg(
-            session,
-            ch.resource_group_id,
-            expected_namespace=namespace,
-            action="create Thread in",
-        )
-        resolved_channel = ch
-        default_role = "member"
-    else:
-        if resource_group_id is None:
-            resolved_rg = await create_resource_group(
-                session,
-                namespace=namespace or "default",
-                auto_wake_credit_limit=auto_wake_credit_limit,
-                credit_pool_group_id=credit_pool_group_id,
-                now=ts,
-            )
-        else:
-            resolved_rg = await _require_active_rg(
-                session,
-                resource_group_id,
-                expected_namespace=namespace,
-                action="create Thread in",
-            )
-        resolved_channel = await create_channel(
-            session,
-            resource_group_id=resolved_rg.resource_group_id,
-            now=ts,
-        )
-        default_role = "direct"
-
-    effective_role: ThreadChannelRole = channel_role if channel_role is not None else default_role
-    _require_valid_choice(effective_role, VALID_THREAD_CHANNEL_ROLES, "channel_role")
+            .scalars()
+            .all()
+        }
+        for cid in unique_channel_ids:
+            if cid not in locked_channels:
+                raise NotFoundError(f"Channel '{cid}' not found", details={"channel_id": cid})
 
     tid = thread_id or new_id("th")
     thread = Thread(
         thread_id=tid,
-        namespace=resolved_rg.namespace,
+        namespace=rg.namespace,
         profile_id=profile_id,
-        resource_group_id=resolved_rg.resource_group_id,
-        channel_id=resolved_channel.channel_id,
-        last_consumed_channel_seq=0,
+        resource_group_id=rg.resource_group_id,
         status="idle",
         has_pending_work=False,
-        addressing_mode=addressing_mode,
         harness_config=dict(harness_config) if harness_config is not None else None,
         inline_runtime_config=(
             dict(inline_runtime_config) if inline_runtime_config is not None else None
@@ -1866,17 +2077,47 @@ async def create_thread(
     session.add(thread)
     await session.flush()
 
-    session.add(
-        ChannelMember(
-            channel_id=resolved_channel.channel_id,
+    for mem_spec in channel_memberships:
+        await upsert_channel_member(
+            session,
+            channel_id=mem_spec.channel_id,
             actor_kind="thread",
             actor_id=thread.thread_id,
-            role=effective_role,
-            created_at=ts,
-            updated_at=ts,
+            role=mem_spec.role,
+            auto_wake=mem_spec.auto_wake,
+            now=ts,
         )
-    )
-    await session.flush()
+
+    if machine_mounts:
+        unique_machine_ids = sorted({spec.machine_id for spec in machine_mounts})
+        locked_machines = {
+            m.machine_id: m
+            for m in (
+                await session.execute(
+                    select(Machine)
+                    .where(col(Machine.machine_id).in_(unique_machine_ids))
+                    .order_by(col(Machine.machine_id).asc())
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        }
+        for mid in unique_machine_ids:
+            if mid not in locked_machines:
+                raise NotFoundError(f"Machine '{mid}' not found", details={"machine_id": mid})
+        for mount_spec in machine_mounts:
+            await mount_machine(
+                session,
+                thread_id=thread.thread_id,
+                machine_id=mount_spec.machine_id,
+                alias=mount_spec.alias,
+                is_default=mount_spec.is_default,
+                is_execution_host=mount_spec.is_execution_host,
+                permissions=mount_spec.permissions,
+                now=ts,
+            )
+
     return thread
 
 
@@ -1885,40 +2126,35 @@ async def get_thread(session: AsyncSession, thread_id: str) -> Thread | None:
     return await session.get(Thread, thread_id)
 
 
+async def list_threads(session: AsyncSession, resource_group_id: str) -> list[Thread]:
+    """List all Threads owned by ``resource_group_id`` ordered by creation time."""
+    stmt = (
+        select(Thread)
+        .where(col(Thread.resource_group_id) == resource_group_id)
+        .order_by(col(Thread.created_at).asc())
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
 async def update_thread(
     session: AsyncSession,
     thread_id: str,
     *,
-    channel_id: str | _UnsetType = UNSET,
-    addressing_mode: ThreadAddressingMode | _UnsetType = UNSET,
     profile_id: str | None | _UnsetType = UNSET,
     harness_config: Mapping[str, Any] | None | _UnsetType = UNSET,
     inline_runtime_config: Mapping[str, Any] | None | _UnsetType = UNSET,
     now: datetime | None = None,
 ) -> Thread:
-    """Update mutable Thread configuration fields while guarding immutable ``channel_id``."""
+    """Update mutable configuration fields on an active Thread."""
     thread = await _get_or_404(
         session, Thread, thread_id, label="Thread", id_field="thread_id", for_update=True
     )
-    if not isinstance(channel_id, _UnsetType) and channel_id != thread.channel_id:
-        raise ConflictError(
-            "kaly_threads.channel_id is immutable after creation",
-            code="immutable_field",
-            details={
-                "thread_id": thread_id,
-                "current_channel_id": thread.channel_id,
-                "requested_channel_id": channel_id,
-            },
-        )
     if thread.status == "archived":
         raise ConflictError(
             f"Thread '{thread_id}' is archived",
             code="target_archived",
             details={"thread_id": thread_id},
         )
-    if not isinstance(addressing_mode, _UnsetType):
-        _require_valid_choice(addressing_mode, VALID_THREAD_ADDRESSING_MODES, "addressing_mode")
-        thread.addressing_mode = addressing_mode
     if not isinstance(profile_id, _UnsetType):
         thread.profile_id = profile_id
     if not isinstance(harness_config, _UnsetType):
@@ -1936,56 +2172,46 @@ async def archive_thread(
     session: AsyncSession,
     thread_id: str,
     *,
-    archive_channel_if_last: bool = False,
     now: datetime | None = None,
-) -> Thread:
-    """Idempotently archive a single Thread without disturbing peer Threads on its Channel.
+) -> ArchiveThreadResult:
+    """Idempotently archive a single Thread and detach its Channel and Machine edges.
 
-    If the Thread is currently ``running``, emits a
-    ``cancel(mode="force", reason="archived")`` control signal, increments
-    ``fencing_token``, and clears its lease fields. When
-    ``archive_channel_if_last=True``, acquires locks in ``Channel -> Thread``
-    order and archives the owning ``Channel`` if no other non-archived Threads
-    remain on it.
+    - If running, emits ``cancel(mode="force", reason="archived")``, increments
+      ``fencing_token``, and clears lease fields.
+    - Deletes ``kaly_channel_members`` rows with ``thread_id == tid``.
+    - Deletes ``kaly_thread_machines`` rows with ``thread_id == tid`` returning
+      detached ``machine_id``s.
+    - Never scans, locks, or mutates ``kaly_channels``.
     """
-    channel: Channel | None = None
-    if archive_channel_if_last:
-        # Resolve immutable channel_id without locking first, then lock Channel -> Thread.
-        ch_id = (
-            await session.execute(
-                select(col(Thread.channel_id)).where(col(Thread.thread_id) == thread_id)
-            )
-        ).scalar_one_or_none()
-        if ch_id is None:
-            raise NotFoundError(f"Thread '{thread_id}' not found", details={"thread_id": thread_id})
-        channel = await _get_or_404(
-            session, Channel, ch_id, label="Channel", id_field="channel_id", for_update=True
-        )
-
     thread = await _get_or_404(
         session, Thread, thread_id, label="Thread", id_field="thread_id", for_update=True
     )
     ts = _utcnow(now)
-    _archive_threads(session, [thread], cancel_reason="archived", ts=ts)
-    await session.flush()
+    _, cancelled_ids = _archive_threads(session, [thread], cancel_reason="archived", ts=ts)
 
-    if channel is not None and channel.status != "archived":
-        remaining = (
+    await session.execute(
+        sa.delete(ChannelMember)
+        .where(col(ChannelMember.thread_id) == thread_id)
+        .execution_options(synchronize_session="fetch")
+    )
+    detached_mids = (
+        (
             await session.execute(
-                select(sa.func.count())
-                .select_from(Thread)
-                .where(
-                    col(Thread.channel_id) == channel.channel_id,
-                    col(Thread.status) != "archived",
-                )
+                sa.delete(ThreadMachine)
+                .where(col(ThreadMachine.thread_id) == thread_id)
+                .returning(col(ThreadMachine.machine_id))
+                .execution_options(synchronize_session="fetch")
             )
-        ).scalar_one()
-        if remaining == 0:
-            channel.status = "archived"
-            channel.archived_at = channel.archived_at or ts
-            channel.updated_at = ts
-            await session.flush()
-    return thread
+        )
+        .scalars()
+        .all()
+    )
+    await session.flush()
+    return ArchiveThreadResult(
+        thread=thread,
+        detached_machine_ids=tuple(sorted(detached_mids)),
+        cancelled=bool(cancelled_ids),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2076,7 +2302,6 @@ async def release_lease(
     thread_id: str,
     expected_token: int,
     status: ThreadStatus = "idle",
-    last_consumed_channel_seq: int | None = None,
     last_config_hash: str | None = None,
     has_pending_work: bool | None = None,
     next_wake_at: datetime | None | _UnsetType = UNSET,
@@ -2110,8 +2335,6 @@ async def release_lease(
     }
     if status == "archived":
         values["archived_at"] = sa.func.coalesce(col(Thread.archived_at), ts)
-    if last_consumed_channel_seq is not None:
-        values["last_consumed_channel_seq"] = last_consumed_channel_seq
     if last_config_hash is not None:
         values["last_config_hash"] = last_config_hash
     if has_pending_work is not None:
@@ -2205,7 +2428,7 @@ async def reap_expired_leases(
 
 
 # ---------------------------------------------------------------------------
-# Fenced Worker State Persistence (Events, Checkpoints, ToolEffects, PendingActions)
+# Fenced Worker State Persistence (Events, Checkpoints, ToolEffects)
 # ---------------------------------------------------------------------------
 
 
@@ -2246,17 +2469,18 @@ async def list_thread_events(
     *,
     after_seq: int = 0,
     limit: int = 100,
+    event_types: Sequence[str] | None = None,
 ) -> list[ThreadEvent]:
-    """Read durable Thread execution events after ``after_seq`` in ascending order."""
-    stmt = (
-        select(ThreadEvent)
-        .where(
-            col(ThreadEvent.thread_id) == thread_id,
-            col(ThreadEvent.seq) > after_seq,
-        )
-        .order_by(col(ThreadEvent.seq).asc())
-        .limit(limit)
+    """Read durable Thread events after ``after_seq`` with optional ``event_types`` filter."""
+    stmt = select(ThreadEvent).where(
+        col(ThreadEvent.thread_id) == thread_id,
+        col(ThreadEvent.seq) > after_seq,
     )
+    if event_types is not None:
+        if len(event_types) == 0:
+            return []
+        stmt = stmt.where(col(ThreadEvent.event_type).in_(list(event_types)))
+    stmt = stmt.order_by(col(ThreadEvent.seq).asc()).limit(limit)
     return list((await session.execute(stmt)).scalars().all())
 
 
@@ -2269,7 +2493,7 @@ async def save_checkpoint(
     harness_type: HarnessType = "pydantic_ai",
     state: CheckpointState = "complete",
     config_hash: str | None = None,
-    last_consumed_channel_seq: int | None = None,
+    last_transcript_event_seq: int | None = None,
     snapshot_payload: Mapping[str, Any] | None = None,
     oar_runtime: str | None = None,
     harness_session_id: str | None = None,
@@ -2279,7 +2503,7 @@ async def save_checkpoint(
     last_machine_state_digest: str | None = None,
     now: datetime | None = None,
 ) -> ThreadCheckpoint:
-    """Persist a fenced Thread Checkpoint and optionally advance ``last_consumed_channel_seq``."""
+    """Persist a fenced Thread Checkpoint recording ``last_transcript_event_seq``."""
     _require_valid_choice(locality, VALID_CHECKPOINT_LOCALITIES, "locality")
     _require_valid_choice(harness_type, VALID_HARNESS_TYPES, "harness_type")
     _require_valid_choice(state, VALID_CHECKPOINT_STATES, "state")
@@ -2288,6 +2512,12 @@ async def save_checkpoint(
             "control_plane checkpoints must have host_machine_id = NULL",
             code="invalid_state",
             details={"locality": locality, "host_machine_id": host_machine_id},
+        )
+    if last_transcript_event_seq is not None and last_transcript_event_seq < 0:
+        raise ConflictError(
+            "last_transcript_event_seq must be >= 0",
+            code="invalid_state",
+            details={"last_transcript_event_seq": last_transcript_event_seq},
         )
 
     thread = await _lock_and_verify_fencing(session, thread_id, expected_token)
@@ -2302,14 +2532,8 @@ async def save_checkpoint(
 
     ts = _utcnow(now)
     watermark = (
-        last_consumed_channel_seq
-        if last_consumed_channel_seq is not None
-        else thread.last_consumed_channel_seq
+        last_transcript_event_seq if last_transcript_event_seq is not None else thread.last_seq
     )
-    if last_consumed_channel_seq is not None:
-        thread.last_consumed_channel_seq = max(
-            thread.last_consumed_channel_seq, last_consumed_channel_seq
-        )
     thread.updated_at = ts
 
     checkpoint = ThreadCheckpoint(
@@ -2320,7 +2544,7 @@ async def save_checkpoint(
         harness_type=harness_type,
         state=state,
         config_hash=config_hash,
-        last_consumed_channel_seq=watermark,
+        last_transcript_event_seq=watermark,
         snapshot_payload=dict(snapshot_payload) if snapshot_payload is not None else None,
         oar_runtime=oar_runtime,
         harness_session_id=harness_session_id,
@@ -2419,167 +2643,25 @@ async def list_tool_effects(
     return list((await session.execute(stmt)).scalars().all())
 
 
-async def create_or_get_pending_action(
-    session: AsyncSession,
-    *,
-    thread_id: str,
-    expected_token: int,
-    tool_name: str,
-    args_hash: str,
-    validated_args: Mapping[str, Any],
-    turn_id: str | None = None,
-    tool_call_id: str | None = None,
-    channel_message_id: str | None = None,
-    now: datetime | None = None,
-) -> tuple[PendingAction, bool]:
-    """Create or deduplicate an active ``pending`` approval entry under ``fencing_token``."""
-    await _lock_and_verify_fencing(session, thread_id, expected_token)
-    existing_stmt = select(PendingAction).where(
-        col(PendingAction.thread_id) == thread_id,
-        col(PendingAction.tool_name) == tool_name,
-        col(PendingAction.args_hash) == args_hash,
-        col(PendingAction.status) == "pending",
-    )
-    existing = (await session.execute(existing_stmt)).scalar_one_or_none()
-    if existing is not None:
-        return existing, False
-
-    ts = _utcnow(now)
-    action = PendingAction(
-        action_id=new_id("act"),
-        thread_id=thread_id,
-        turn_id=turn_id,
-        tool_call_id=tool_call_id,
-        tool_name=tool_name,
-        args_hash=args_hash,
-        validated_args=dict(validated_args),
-        status="pending",
-        channel_message_id=channel_message_id,
-        created_at=ts,
-        updated_at=ts,
-    )
-    session.add(action)
-    await session.flush()
-    return action, True
-
-
-async def resolve_pending_action(
-    session: AsyncSession,
-    *,
-    action_id: str,
-    status: PendingActionStatus,
-    override_args: Mapping[str, Any] | None = None,
-    answered_by: str | None = None,
-    expected_token: int | None = None,
-    now: datetime | None = None,
-) -> PendingAction:
-    """Transition a ``PendingAction`` status (optionally guarded by ``expected_token``)."""
-    _require_valid_choice(status, VALID_PENDING_ACTION_STATUSES, "status")
-    action = await _get_or_404(
-        session,
-        PendingAction,
-        action_id,
-        label="PendingAction",
-        id_field="action_id",
-        for_update=True,
-    )
-    if expected_token is not None:
-        await _lock_and_verify_fencing(session, action.thread_id, expected_token)
-    ts = _utcnow(now)
-    action.status = status
-    if override_args is not None:
-        action.override_args = dict(override_args)
-    if answered_by is not None:
-        action.answered_by = answered_by
-    action.updated_at = ts
-    if status != "pending" and action.resolved_at is None:
-        action.resolved_at = ts
-    await session.flush()
-    return action
-
-
-async def list_pending_actions(
-    session: AsyncSession,
-    thread_id: str,
-    *,
-    status: PendingActionStatus | None = None,
-) -> list[PendingAction]:
-    """List pending actions for ``thread_id``, optionally filtered by status."""
-    stmt = select(PendingAction).where(col(PendingAction.thread_id) == thread_id)
-    if status is not None:
-        stmt = stmt.where(col(PendingAction.status) == status)
-    stmt = stmt.order_by(col(PendingAction.created_at).asc())
-    return list((await session.execute(stmt)).scalars().all())
-
-
 # ---------------------------------------------------------------------------
 # Messaging, Inbox Deliveries, Control Signals & Scoped FTS
 # ---------------------------------------------------------------------------
 
 
-async def append_channel_message(
+async def prepare_channel_for_message_append(
     session: AsyncSession,
     *,
     channel_id: str,
-    message_kind: MessageKind,
-    from_kind: str,
-    from_id: str,
-    to_kind: str,
-    to_id: str,
-    body_text: str = "",
-    from_display_name: str | None = None,
-    origin: MessageOrigin = "user",
     idempotency_key: str | None = None,
-    causation_id: str | None = None,
-    correlation_id: str | None = None,
-    target_message_id: str | None = None,
-    attachments_json: Sequence[Mapping[str, Any]] | None = None,
-    metadata_json: Mapping[str, Any] | None = None,
-    expected_thread_fencing: tuple[str, int] | None = None,
-    mirror_source_channel_id: str | None = None,
-    now: datetime | None = None,
-) -> AppendChannelMessageResult:
-    """Lock the target Channel, allocate monotonic ``seq``, and persist a ChannelMessage.
+) -> tuple[Channel, ChannelMessage | None]:
+    """Lock ``channel_id`` for write, resolve idempotency deduplication, and verify active scope.
 
-    Contract details:
-    - ``idempotency_key``: retries targeting the same ``channel_id`` return the
-      existing message with ``created=False``; reusing a key across different
-      Channels raises ``ConflictError(..., code="duplicate")``.
-    - Rejects writes to archived Channels (``ConflictError(..., code="channel_retired")``)
-      or tombstoned scopes (``TombstonedError``).
-    - ``expected_thread_fencing=(thread_id, token)``: locks the sending Thread
-      and raises ``FencingError`` if its ``fencing_token`` no longer matches.
-    - ``mirror_source_channel_id`` (when distinct from ``channel_id``): locks
-      both Channels in ascending ``channel_id`` order, enforces matching
-      ``namespace``, and atomically appends a zero-local-wake ``actor_signal``
-      record to the source Channel with ``target_message_id = primary.message_id``
-      and ``metadata_json`` augmented with ``{"outbound_mirror": True,
-      "target_channel_id": channel_id}``.
+    Returns ``(channel, existing_message)``. When ``existing_message`` is non-None,
+    the caller should return it immediately with ``created=False`` without writing.
     """
-    _require_valid_choice(message_kind, VALID_MESSAGE_KINDS, "message_kind")
-    _require_valid_choice(origin, VALID_MESSAGE_ORIGINS, "origin")
-
-    need_mirror = (
-        mirror_source_channel_id is not None and mirror_source_channel_id != channel_id
+    target_ch = await _get_or_404(
+        session, Channel, channel_id, label="Channel", id_field="channel_id", for_update=True
     )
-    lock_ids = sorted({channel_id, mirror_source_channel_id} if need_mirror else {channel_id})
-    locked_channels = {
-        ch.channel_id: ch
-        for ch in (
-            await session.execute(
-                select(Channel)
-                .where(col(Channel.channel_id).in_(lock_ids))
-                .order_by(col(Channel.channel_id).asc())
-                .with_for_update()
-            )
-        )
-        .scalars()
-        .all()
-    }
-
-    target_ch = locked_channels.get(channel_id)
-    if target_ch is None:
-        raise NotFoundError(f"Channel '{channel_id}' not found", details={"channel_id": channel_id})
 
     if idempotency_key is not None:
         existing = (
@@ -2599,21 +2681,7 @@ async def append_channel_message(
                         "existing_channel_id": existing.channel_id,
                     },
                 )
-            existing_mirror: ChannelMessage | None = None
-            if need_mirror and mirror_source_channel_id is not None:
-                existing_mirror = (
-                    await session.execute(
-                        select(ChannelMessage)
-                        .where(
-                            col(ChannelMessage.channel_id) == mirror_source_channel_id,
-                            col(ChannelMessage.target_message_id) == existing.message_id,
-                        )
-                        .limit(1)
-                    )
-                ).scalar_one_or_none()
-            return AppendChannelMessageResult(
-                message=existing, created=False, mirror_message=existing_mirror
-            )
+            return target_ch, existing
 
     await assert_not_tombstoned(
         session, namespace=target_ch.namespace, resource_group_id=target_ch.resource_group_id
@@ -2624,59 +2692,48 @@ async def append_channel_message(
             code="channel_retired",
             details={"channel_id": channel_id},
         )
+    return target_ch, None
 
-    source_ch: Channel | None = None
-    if need_mirror and mirror_source_channel_id is not None:
-        source_ch = locked_channels.get(mirror_source_channel_id)
-        if source_ch is None:
-            raise NotFoundError(
-                f"Mirror source Channel '{mirror_source_channel_id}' not found",
-                details={"channel_id": mirror_source_channel_id},
-            )
-        await assert_not_tombstoned(
-            session, namespace=source_ch.namespace, resource_group_id=source_ch.resource_group_id
-        )
-        if source_ch.status != "active":
-            raise ConflictError(
-                f"Mirror source Channel '{mirror_source_channel_id}' is archived",
-                code="channel_retired",
-                details={"channel_id": mirror_source_channel_id},
-            )
-        if source_ch.namespace != target_ch.namespace:
-            raise ForbiddenError(
-                "Cross-channel delivery and mirroring require matching namespaces",
-                code="cross_namespace_forbidden",
-                details={
-                    "source_namespace": source_ch.namespace,
-                    "target_namespace": target_ch.namespace,
-                },
-            )
 
-    if expected_thread_fencing is not None:
-        fencing_thread_id, expected_token = expected_thread_fencing
-        await _lock_and_verify_fencing(session, fencing_thread_id, expected_token)
+async def insert_channel_message_locked(
+    session: AsyncSession,
+    *,
+    channel: Channel,
+    from_kind: str,
+    from_id: str,
+    body_text: str = "",
+    from_display_name: str | None = None,
+    origin: MessageOrigin = "user",
+    idempotency_key: str | None = None,
+    causation_id: str | None = None,
+    correlation_id: str | None = None,
+    mentions: Sequence[str] = (),
+    attachments_json: Sequence[Mapping[str, Any]] | None = None,
+    metadata_json: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+) -> AppendChannelMessageResult:
+    """Allocate monotonic ``seq`` and insert a ``ChannelMessage`` on an already-locked Channel."""
+    _require_valid_choice(origin, VALID_MESSAGE_ORIGINS, "origin")
 
     ts = _utcnow(now)
     attachments = [dict(a) for a in attachments_json] if attachments_json is not None else []
     metadata = dict(metadata_json) if metadata_json is not None else {}
+    deduped_mentions = list(dict.fromkeys(m for m in mentions if m))
 
-    target_ch.last_seq += 1
-    target_ch.updated_at = ts
+    channel.last_seq += 1
+    channel.updated_at = ts
     primary = ChannelMessage(
         message_id=new_id("msg"),
-        channel_id=target_ch.channel_id,
-        seq=target_ch.last_seq,
+        channel_id=channel.channel_id,
+        seq=channel.last_seq,
         idempotency_key=idempotency_key,
-        message_kind=message_kind,
         from_kind=from_kind,
         from_id=from_id,
         from_display_name=from_display_name,
-        to_kind=to_kind,
-        to_id=to_id,
         origin=origin,
         causation_id=causation_id,
         correlation_id=correlation_id,
-        target_message_id=target_message_id,
+        mentions=deduped_mentions,
         body_text=body_text,
         attachments_json=attachments,
         metadata_json=metadata,
@@ -2685,37 +2742,65 @@ async def append_channel_message(
     session.add(primary)
     await session.flush()
 
-    mirror: ChannelMessage | None = None
-    if source_ch is not None:
-        source_ch.last_seq += 1
-        source_ch.updated_at = ts
-        mirror_meta = dict(metadata)
-        mirror_meta["outbound_mirror"] = True
-        mirror_meta["target_channel_id"] = target_ch.channel_id
-        mirror = ChannelMessage(
-            message_id=new_id("msg"),
-            channel_id=source_ch.channel_id,
-            seq=source_ch.last_seq,
-            idempotency_key=None,
-            message_kind="actor_signal",
-            from_kind=from_kind,
-            from_id=from_id,
-            from_display_name=from_display_name,
-            to_kind=to_kind,
-            to_id=to_id,
-            origin=origin,
-            causation_id=causation_id,
-            correlation_id=correlation_id,
-            target_message_id=primary.message_id,
-            body_text=body_text,
-            attachments_json=[dict(a) for a in attachments],
-            metadata_json=mirror_meta,
-            created_at=ts,
-        )
-        session.add(mirror)
-        await session.flush()
+    return AppendChannelMessageResult(message=primary, created=True)
 
-    return AppendChannelMessageResult(message=primary, created=True, mirror_message=mirror)
+
+async def append_channel_message(
+    session: AsyncSession,
+    *,
+    channel_id: str,
+    from_kind: str,
+    from_id: str,
+    body_text: str = "",
+    from_display_name: str | None = None,
+    origin: MessageOrigin = "user",
+    idempotency_key: str | None = None,
+    causation_id: str | None = None,
+    correlation_id: str | None = None,
+    mentions: Sequence[str] = (),
+    attachments_json: Sequence[Mapping[str, Any]] | None = None,
+    metadata_json: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+) -> AppendChannelMessageResult:
+    """Lock the target Channel, allocate monotonic ``seq``, and persist a ChannelMessage.
+
+    Contract details:
+    - ``idempotency_key``: retries targeting the same ``channel_id`` return the
+      existing message with ``created=False``; reusing a key across different
+      Channels raises ``ConflictError(..., code="duplicate")``.
+    - Rejects writes to archived Channels (``ConflictError(..., code="channel_retired")``)
+      or tombstoned scopes (``TombstonedError``).
+    - Persists canonical deduplicated ``mentions`` strings in ``TEXT[]`` backed
+      by GIN index ``ix_kaly_cmsg_mentions``.
+    - Thread fencing validation is performed by ``MessageRouter.deliver`` in
+      canonical ascending ``thread_id`` order alongside woken Thread locks.
+    """
+    _require_valid_choice(origin, VALID_MESSAGE_ORIGINS, "origin")
+
+    target_ch, existing = await prepare_channel_for_message_append(
+        session,
+        channel_id=channel_id,
+        idempotency_key=idempotency_key,
+    )
+    if existing is not None:
+        return AppendChannelMessageResult(message=existing, created=False)
+
+    return await insert_channel_message_locked(
+        session,
+        channel=target_ch,
+        from_kind=from_kind,
+        from_id=from_id,
+        body_text=body_text,
+        from_display_name=from_display_name,
+        origin=origin,
+        idempotency_key=idempotency_key,
+        causation_id=causation_id,
+        correlation_id=correlation_id,
+        mentions=mentions,
+        attachments_json=attachments_json,
+        metadata_json=metadata_json,
+        now=now,
+    )
 
 
 async def list_channel_messages(
@@ -2724,22 +2809,15 @@ async def list_channel_messages(
     *,
     after_seq: int = 0,
     limit: int = 100,
-    message_kinds: Sequence[MessageKind] | None = None,
+    mentioned_actor: str | None = None,
 ) -> list[ChannelMessage]:
-    """Read durable ChannelMessages after ``after_seq``, enforcing optional ``message_kinds``.
-
-    Passing an empty sequence for ``message_kinds`` fails closed and returns ``[]``.
-    """
+    """Read durable ChannelMessages after ``after_seq`` with optional ``mentioned_actor`` filter."""
     stmt = select(ChannelMessage).where(
         col(ChannelMessage.channel_id) == channel_id,
         col(ChannelMessage.seq) > after_seq,
     )
-    if message_kinds is not None:
-        if len(message_kinds) == 0:
-            return []
-        for mk in message_kinds:
-            _require_valid_choice(mk, VALID_MESSAGE_KINDS, "message_kinds")
-        stmt = stmt.where(col(ChannelMessage.message_kind).in_(list(message_kinds)))
+    if mentioned_actor:
+        stmt = stmt.where(col(ChannelMessage.mentions).contains([mentioned_actor]))
     stmt = stmt.order_by(col(ChannelMessage.seq).asc()).limit(limit)
     return list((await session.execute(stmt)).scalars().all())
 
@@ -2748,31 +2826,18 @@ async def search_channel_messages(
     session: AsyncSession,
     *,
     query: str,
-    message_kinds: Sequence[MessageKind],
     resource_group_ids: Sequence[str] | None = None,
     channel_ids: Sequence[str] | None = None,
+    mentioned_actor: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> list[ChannelMessage]:
     """Execute permission-scoped PostgreSQL full-text search across ``kaly_channel_messages``.
 
-    Fail-closed requirements (Design 05 §1.4 / LD-11):
-    - ``message_kinds`` MUST be a non-empty list of valid message kinds.
-    - At least one non-empty authorization scope (``resource_group_ids`` or
-      ``channel_ids``) MUST be supplied.
+    Fail-closed requirement: at least one non-empty authorization scope
+    (``resource_group_ids`` or ``channel_ids``) MUST be supplied. Supports
+    optional ``mentioned_actor`` filtering backed by ``ix_kaly_cmsg_mentions``.
     """
-    if not message_kinds:
-        raise ForbiddenError(
-            "search_channel_messages requires a non-empty message_kinds allowlist",
-            code="invalid_message_kinds",
-        )
-    for mk in message_kinds:
-        if mk not in VALID_MESSAGE_KINDS:
-            raise ForbiddenError(
-                f"Invalid message_kind '{mk}' in search filter",
-                code="invalid_message_kinds",
-                details={"message_kind": mk},
-            )
     if not resource_group_ids and not channel_ids:
         raise ForbiddenError(
             "search_channel_messages requires authorized resource_group_ids and/or channel_ids",
@@ -2787,15 +2852,14 @@ async def search_channel_messages(
     stmt = (
         select(ChannelMessage)
         .join(Channel, col(Channel.channel_id) == col(ChannelMessage.channel_id))
-        .where(
-            col(ChannelMessage.message_kind).in_(list(message_kinds)),
-            col(ChannelMessage.search_vector).op("@@")(ts_query),
-        )
+        .where(col(ChannelMessage.search_vector).op("@@")(ts_query))
     )
     if resource_group_ids:
         stmt = stmt.where(col(Channel.resource_group_id).in_(list(resource_group_ids)))
     if channel_ids:
         stmt = stmt.where(col(ChannelMessage.channel_id).in_(list(channel_ids)))
+    if mentioned_actor:
+        stmt = stmt.where(col(ChannelMessage.mentions).contains([mentioned_actor]))
     stmt = (
         stmt.order_by(rank.desc(), col(ChannelMessage.created_at).desc())
         .offset(offset)
@@ -2804,20 +2868,57 @@ async def search_channel_messages(
     return list((await session.execute(stmt)).scalars().all())
 
 
+async def enqueue_inbox_delivery_locked(
+    session: AsyncSession,
+    *,
+    thread: Thread,
+    channel_message_id: str,
+    input_id: str | None = None,
+    when: DeliveryWhen = "now",
+    check_tombstone: bool = True,
+    now: datetime | None = None,
+) -> InboxDelivery:
+    """Insert an ``InboxDelivery`` on an already-locked ``Thread`` and mark pending work."""
+    _require_valid_choice(when, VALID_DELIVERY_WHEN, "when")
+    if check_tombstone:
+        await assert_not_tombstoned(
+            session, namespace=thread.namespace, resource_group_id=thread.resource_group_id
+        )
+    if thread.status == "archived":
+        raise ConflictError(
+            f"Thread '{thread.thread_id}' is archived",
+            code="target_archived",
+            details={"thread_id": thread.thread_id},
+        )
+
+    ts = _utcnow(now)
+    delivery = InboxDelivery(
+        delivery_id=new_id("dlv"),
+        target_thread_id=thread.thread_id,
+        channel_message_id=channel_message_id,
+        input_id=input_id,
+        when=when,
+        status="pending",
+        created_at=ts,
+    )
+    session.add(delivery)
+    thread.has_pending_work = True
+    thread.wake_requested_at = thread.wake_requested_at or ts
+    thread.updated_at = ts
+    await session.flush()
+    return delivery
+
+
 async def enqueue_inbox_delivery(
     session: AsyncSession,
     *,
     target_thread_id: str,
-    channel_message_id: str | None = None,
-    action_id: str | None = None,
-    delivery_kind: DeliveryKind = "message",
+    channel_message_id: str,
     input_id: str | None = None,
     when: DeliveryWhen = "now",
-    priority: int = 0,
     now: datetime | None = None,
 ) -> InboxDelivery:
-    """Insert a lightweight inbox pointer and mark the target Thread as having pending work."""
-    _require_valid_choice(delivery_kind, VALID_DELIVERY_KINDS, "delivery_kind")
+    """Insert a ChannelMessage inbox pointer and mark the target Thread as having pending work."""
     _require_valid_choice(when, VALID_DELIVERY_WHEN, "when")
 
     thread = await _get_or_404(
@@ -2828,35 +2929,15 @@ async def enqueue_inbox_delivery(
         id_field="thread_id",
         for_update=True,
     )
-    await assert_not_tombstoned(
-        session, namespace=thread.namespace, resource_group_id=thread.resource_group_id
-    )
-    if thread.status == "archived":
-        raise ConflictError(
-            f"Thread '{target_thread_id}' is archived",
-            code="target_archived",
-            details={"thread_id": target_thread_id},
-        )
-
-    ts = _utcnow(now)
-    delivery = InboxDelivery(
-        delivery_id=new_id("dlv"),
-        target_thread_id=target_thread_id,
+    return await enqueue_inbox_delivery_locked(
+        session,
+        thread=thread,
         channel_message_id=channel_message_id,
-        action_id=action_id,
-        delivery_kind=delivery_kind,
         input_id=input_id,
         when=when,
-        priority=priority,
-        status="pending",
-        created_at=ts,
+        check_tombstone=True,
+        now=now,
     )
-    session.add(delivery)
-    thread.has_pending_work = True
-    thread.wake_requested_at = thread.wake_requested_at or ts
-    thread.updated_at = ts
-    await session.flush()
-    return delivery
 
 
 async def withdraw_inbox_delivery(
@@ -2918,14 +2999,10 @@ async def consume_inbox_deliveries(
     thread_id: str,
     expected_token: int,
     delivery_ids: Sequence[str] | None = None,
+    when_in: Sequence[DeliveryWhen] | None = None,
     now: datetime | None = None,
 ) -> list[InboxDelivery]:
-    """Consume pending deliveries for a leased Thread ordered by priority and age.
-
-    Returns items ordered by ``priority DESC, created_at ASC`` so higher
-    ``priority`` entries (e.g. approved ``PendingAction`` execution items) run
-    before lower-priority messages, with FIFO ordering within the same priority.
-    """
+    """Consume pending deliveries for a leased Thread in FIFO order (``created_at ASC``)."""
     await _lock_and_verify_fencing(session, thread_id, expected_token)
     stmt = select(InboxDelivery).where(
         col(InboxDelivery.target_thread_id) == thread_id,
@@ -2935,8 +3012,12 @@ async def consume_inbox_deliveries(
         if not delivery_ids:
             return []
         stmt = stmt.where(col(InboxDelivery.delivery_id).in_(list(delivery_ids)))
+    if when_in is not None:
+        if not when_in:
+            return []
+        stmt = stmt.where(col(InboxDelivery.when).in_(list(when_in)))
     stmt = stmt.order_by(
-        col(InboxDelivery.priority).desc(), col(InboxDelivery.created_at).asc()
+        col(InboxDelivery.created_at).asc(), col(InboxDelivery.delivery_id).asc()
     ).with_for_update()
 
     items = list((await session.execute(stmt)).scalars().all())
@@ -3012,9 +3093,14 @@ __all__ = [
     "UNSET",
     "AppendChannelMessageResult",
     "ArchiveChannelResult",
+    "ArchiveThreadResult",
+    "ChannelMembershipSpec",
     "CreditDecrementResult",
+    "MachineMountSpec",
+    "MemberSpec",
     "RetireMachineResult",
     "RetireResourceGroupResult",
+    "advance_member_watermark",
     "append_channel_message",
     "append_thread_event",
     "archive_channel",
@@ -3026,7 +3112,6 @@ __all__ = [
     "create_channel",
     "create_control_signal",
     "create_machine",
-    "create_or_get_pending_action",
     "create_resource_group",
     "create_snapshot_record",
     "create_thread",
@@ -3035,6 +3120,7 @@ __all__ = [
     "delete_snapshot_record",
     "drop_pending_deliveries",
     "enqueue_inbox_delivery",
+    "enqueue_inbox_delivery_locked",
     "find_tombstone",
     "get_channel",
     "get_latest_checkpoint",
@@ -3042,17 +3128,21 @@ __all__ = [
     "get_resource_group",
     "get_snapshot_record",
     "get_thread",
+    "insert_channel_message_locked",
     "list_channel_members",
     "list_channel_messages",
+    "list_channels",
     "list_idle_machines_for_stop",
     "list_machines",
     "list_machines_due_for_gc",
-    "list_pending_actions",
+    "list_thread_channels",
     "list_thread_events",
     "list_thread_machines",
+    "list_threads",
     "list_tool_effects",
     "mark_machine_destroyed",
     "mount_machine",
+    "prepare_channel_for_message_append",
     "purge_tombstoned_scope",
     "reap_expired_leases",
     "record_machine_gc_failure",
@@ -3060,7 +3150,6 @@ __all__ = [
     "remove_channel_member",
     "renew_lease",
     "reset_auto_wake_credits",
-    "resolve_pending_action",
     "retire_machine",
     "retire_resource_group",
     "save_checkpoint",

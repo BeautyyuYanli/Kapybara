@@ -28,7 +28,7 @@ npm run preview        # Preview production dist/ bundle locally
 | Route | View | Kaly / Kapy Surface |
 | --- | --- | --- |
 | `/` | Redirect -> `/channels` | Default landing route (unknown paths also redirect to `/channels`) |
-| `/channels/:channelId?` | `src/views/ChannelsView.vue` | ResourceGroup filter & bookmarks, quick search, `ResourceGroupBar`, `MessageTimeline`, inline `ActionCard` / `ExecutionSteps`, multi-agent `@mention` composer (`steer`, `withdraw`, `cancel`), `ThreadInspector` |
+| `/channels/:channelId?` | `src/views/ChannelsView.vue` | ResourceGroup filter & bookmarks, `mentioned_actor` quick search & timeline filter, `ResourceGroupBar`, homogeneous `MessageTimeline`, inline `ExecutionSteps`, multi-agent `@mention` composer (`steer`, `withdraw`, `cancel`, `blocked_threads`), `ThreadInspector` (M:N `channel_memberships` + `auto_wake` toggle + `Leave`) |
 | `/channels/:channelId/machines` | `src/views/MachinesPanel.vue` | OpenSOL `managed`/`attached` Machine management (LD-7, 4 honest states, projected static capabilities), dynamic OpenSOL backend discovery (`GET /api/machine-backends`), unified derivation (`source`), live Fork & logical Snapshots with explicit fidelity, M:N thread mounts, bounded `keep-awake`, single-machine retire/detach, capability-adapted Direct Files, Direct Exec |
 | `/settings` | `src/views/SettingsView.vue` | Kapy independent config CRUD: Providers (redacted keys), three-part orthogonal OpenSOL Machine Profiles (`GET /api/machine-backends` discovery + `daemon_dial_json`), Agents (`active_snapshot_hash`) |
 
@@ -46,12 +46,11 @@ src/
 │   ├── ModalDialog.vue              # Shared accessible dialog/form modal shell
 │   ├── AuthModal.vue                # Optional KAPY_WEB_TOKEN unlock modal
 │   ├── ResourceGroupBar.vue         # RG credits/cap, auto_wake_paused, retire & tombstone controls
-│   ├── MessageTimeline.vue          # Merged channel timeline, drafts, banners & inline cards
-│   ├── ActionCard.vue               # Non-blocking PendingAction approval card with JSON editor
+│   ├── MessageTimeline.vue          # Homogeneous channel timeline, mention chips, drafts & banners
 │   ├── ExecutionSteps.vue           # Collapsible per-turn & in-flight execution step trace
-│   ├── ThreadInspector.vue          # Right drawer: Thread 4-state badges, LD-9 drift, mounts, actions
+│   ├── ThreadInspector.vue          # Right drawer: Thread 4-state badges, LD-9 drift, M:N memberships, mounts, actions
 │   ├── ChannelCreateModal.vue       # Unified "+ New Channel" RG/channel/thread creation modal
-│   ├── AddMemberModal.vue           # "+ Add Agent Member" multi-agent thread modal
+│   ├── AddMemberModal.vue           # Dual-mode "+ Add Member" modal (create Thread / attach existing actor)
 │   ├── MachineFilesBrowser.vue      # Capability-adapted Direct Files browser (daemon list vs daemonless opensol_transfer)
 │   ├── MachineExecConsole.vue       # Keyed Direct Exec console (command/cwd/stdout/stderr)
 │   ├── SettingsProvidersTab.vue     # Providers CRUD tab (redacted keys & PATCH secret preservation)

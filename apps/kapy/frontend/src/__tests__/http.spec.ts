@@ -45,7 +45,7 @@ describe("KapyHttpClient", () => {
     const onUnauthorized = vi.fn();
     const responses: Response[] = [
       jsonResponse({ code: "unauthorized", detail: "Invalid or missing bearer token" }, 401),
-      jsonResponse({ code: "forbidden", detail: "Cross-group mount denied" }, 403),
+      jsonResponse({ code: "forbidden", detail: "Cross-namespace access denied" }, 403),
       jsonResponse({ detail: { code: "validation_error", message: "Title too long" } }, 422),
       new Response("Bad gateway from proxy", { status: 502 }),
     ];
@@ -66,7 +66,7 @@ describe("KapyHttpClient", () => {
     await expect(client.getChannel("ch_1")).rejects.toMatchObject({
       status: 403,
       code: "forbidden",
-      detail: "Cross-group mount denied",
+      detail: "Cross-namespace access denied",
     });
     await expect(
       client.createChannel({ resource_group_id: "rg_1", title: "x" }),
@@ -154,16 +154,18 @@ describe("KapyHttpClient", () => {
     const client = new KapyHttpClient({ fetchImpl });
 
     await client.getChannel("../escape/ch#1");
-    await client.resolveThreadAction("th/1", "act 2", "approve", {
-      answered_by: "chat_user",
-      override_args: { safe: true },
+    await client.upsertChannelMember("ch/1", {
+      actor_kind: "thread",
+      actor_id: "th 2",
+      role: "member",
+      auto_wake: true,
     });
     await client.unmountThreadMachine("th/a", "m/b");
     await client.deleteSnapshot("snap/with space");
 
     expect(urls).toEqual([
       "/api/channels/..%2Fescape%2Fch%231",
-      "/api/threads/th%2F1/actions/act%202/approve",
+      "/api/channels/ch%2F1/members",
       "/api/threads/th%2Fa/machines/m%2Fb",
       "/api/snapshots/snap%2Fwith%20space",
     ]);
@@ -285,6 +287,12 @@ describe("KapyHttpClient", () => {
         body: init?.body ? JSON.parse(String(init.body)) : undefined,
       });
 
+      if (url.includes("/resource-groups/rg_1/channels")) {
+        return jsonResponse({ channels: [{ channel_id: "ch_1", resource_group_id: "rg_1" }] });
+      }
+      if (url.includes("/resource-groups/rg_1/threads")) {
+        return jsonResponse({ threads: [{ thread_id: "th_1", resource_group_id: "rg_1" }] });
+      }
       if (url.includes("/messages/search")) {
         return jsonResponse({ results: [{ message_id: "m1", seq: 1 }] });
       }
@@ -324,22 +332,30 @@ describe("KapyHttpClient", () => {
 
     const client = new KapyHttpClient({ fetchImpl });
 
+    expect((await client.listResourceGroupChannels("rg_1"))[0]?.channel_id).toBe("ch_1");
+    expect((await client.listResourceGroupThreads("rg_1"))[0]?.thread_id).toBe("th_1");
     expect(
       await client.listChannelMessages("ch_1", {
         afterSeq: 10,
         limit: 50,
-        messageKinds: ["chat", "action_card"],
+        mentionedActor: "thread:th_1",
       }),
     ).toHaveLength(1);
-    expect(await client.listThreadEvents("th_1", { afterSeq: 2, limit: 25 })).toHaveLength(1);
+    expect(
+      await client.listThreadEvents("th_1", {
+        afterSeq: 2,
+        limit: 25,
+        eventTypes: ["transcript_input", "transcript_output"],
+      }),
+    ).toHaveLength(1);
     expect(await client.listAgents("active")).toEqual([]);
     expect(await client.listBookmarks("rg_1")).toEqual([]);
-    await client.deleteChannelMember("ch_1", { member_id: "u_1" }, [["role", "observer"]]);
+    await client.deleteChannelMember("ch_1", "user", "u_1");
     expect(
       await client.searchMessages({
         query: "deploy",
         resource_group_ids: ["rg_1"],
-        message_kinds: ["chat"],
+        mentioned_actor: "thread:th_1",
       }),
     ).toHaveLength(1);
     expect((await client.listMachines("rg_1"))[0]?.machine_id).toBe("mc_1");
@@ -366,12 +382,22 @@ describe("KapyHttpClient", () => {
     expect(requests).toEqual([
       {
         method: "GET",
-        url: "/api/channels/ch_1/messages?after_seq=10&limit=50&message_kinds=chat&message_kinds=action_card",
+        url: "/api/resource-groups/rg_1/channels",
         body: undefined,
       },
       {
         method: "GET",
-        url: "/api/threads/th_1/events?after_seq=2&limit=25",
+        url: "/api/resource-groups/rg_1/threads",
+        body: undefined,
+      },
+      {
+        method: "GET",
+        url: "/api/channels/ch_1/messages?after_seq=10&limit=50&mentioned_actor=thread%3Ath_1",
+        body: undefined,
+      },
+      {
+        method: "GET",
+        url: "/api/threads/th_1/events?after_seq=2&limit=25&event_types=transcript_input&event_types=transcript_output",
         body: undefined,
       },
       {
@@ -386,8 +412,8 @@ describe("KapyHttpClient", () => {
       },
       {
         method: "DELETE",
-        url: "/api/channels/ch_1/members?role=observer",
-        body: { member_id: "u_1" },
+        url: "/api/channels/ch_1/members?actor_kind=user&actor_id=u_1",
+        body: undefined,
       },
       {
         method: "POST",
@@ -395,7 +421,7 @@ describe("KapyHttpClient", () => {
         body: {
           query: "deploy",
           resource_group_ids: ["rg_1"],
-          message_kinds: ["chat"],
+          mentioned_actor: "thread:th_1",
         },
       },
       {

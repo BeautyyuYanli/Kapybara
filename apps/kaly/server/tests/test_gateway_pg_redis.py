@@ -3,19 +3,20 @@
 Activated when ``KALY_TEST_DATABASE_URL`` and ``KALY_TEST_REDIS_URL``
 are configured. Exercises:
 - Complete ``/v3/*`` HTTP Control API (ResourceGroups, explicit null clearing,
-  Channels, Kapy ``member_id`` & ``PATCH .../members`` promotion, repeated &
-  comma-separated ``message_kinds``, shorthand ``deliver``, Threads, Machine
-  mounts, Direct Machine API via real ``RedisMachineCommandDispatcher`` +
-  orphan VM cleanup on mid-RPC RG retirement, ``keep-awake`` cancel/unsupported,
-  retired/tombstoned pre-RPC guards, FTS search, ControlSignals + Redis nudges,
-  Revocations, Stage 2 retire, Stage 3 Tombstones with
-  ``LocalFsArtifactStore.purge_scope`` and tombstone fencing on ``cancel``/``withdraw``).
+  orthogonal M:N Channels & Threads, ``POST/DELETE .../members`` with ``auto_wake``,
+  ``GET /resource-groups/{id}/{channels,threads}``, ``mentions`` & ``mentioned_actor``
+  filtering, shorthand ``deliver``, uniform write gating, Machine mounts, Direct
+  Machine API via real ``RedisMachineCommandDispatcher`` + orphan VM cleanup on
+  mid-RPC RG retirement, ``keep-awake`` cancel/unsupported, retired/tombstoned
+  pre-RPC guards, FTS search, ControlSignals + Redis nudges, Revocations, Stage 2
+  retire, Stage 3 Tombstones with ``LocalFsArtifactStore.purge_scope`` and tombstone
+  fencing on ``cancel``/``withdraw``).
 - Multiplexed ``WS /v3/stream`` over real local TCP sockets (upgrade auth
   ``4001``, binary frame ``1003``, true subscribe-before-replay lossless handoff,
-  post-subscribe concurrent retire/tombstone re-check, live ``message_kinds`` and
-  ``include_ephemeral=False`` filtering, ``cursor_expired`` for channels & threads,
-  live mid-stream single-channel vs RG ``retired``, tombstoned-target subscribe
-  rejection, synchronized ``unsubscribe``, ``abort_turn`` fan-out, deterministic
+  post-subscribe concurrent retire/tombstone re-check, ``include_ephemeral=False``
+  filtering, ``cursor_expired`` for channels & threads, live mid-stream
+  single-channel vs RG ``retired``, tombstoned-target subscribe rejection,
+  synchronized ``unsubscribe``, ``abort_turn`` fan-out, deterministic
   ``slow_subscription`` isolation & ``4008 slow_consumer``, and ``1001`` drain).
 """
 
@@ -62,7 +63,6 @@ from kaly.storage.db import Database
 from kaly.storage.models import (
     ChannelMessage,
     ControlSignal,
-    InboxDelivery,
     Machine,
     ThreadEvent,
 )
@@ -472,10 +472,11 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         assert m_local_resp.status_code == 201
         local_machine_id = m_local_resp.json()["machine_id"]
 
-        # Reject legacy snapshot_ref / existing_workspace_ref with 422 extra_forbidden.
+        # Reject legacy snapshot_ref / existing_workspace_ref / allow_cross_group_mount (422).
         for legacy_key, legacy_val in (
             ("existing_workspace_ref", "/old"),
             ("snapshot_ref", "snap_legacy"),
+            ("allow_cross_group_mount", True),
         ):
             bad_mc = await client.post(
                 f"/v3/resource-groups/{rg_id}/machines",
@@ -580,22 +581,27 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
 
         assert (await client.delete(f"/v3/snapshots/{snap_id}")).status_code == 200
 
-        # 4. Thread creation, POST /threads/{id}/machines 201, and POST /machines/{id}/retire
-        auto_th = await client.post(
+        # 4. Orthogonal Channel & Thread creation, RG listings, POST /threads/{id}/machines 201
+        missing_rg_th = await client.post(
             "/v3/threads",
-            json={"namespace": "ns_auto", "channel_role": "member", "profile_id": "solo"},
+            json={"profile_id": "solo"},
         )
-        assert auto_th.status_code == 201
-        auto_ch_id = auto_th.json()["channel_id"]
-        auto_ch = await client.get(f"/v3/channels/{auto_ch_id}")
-        assert auto_ch.json()["default_responder"] == auto_th.json()["thread_id"]
+        assert missing_rg_th.status_code == 422
+
+        solo_th_resp = await client.post(
+            "/v3/threads",
+            json={"resource_group_id": rg_id, "profile_id": "solo"},
+        )
+        assert solo_th_resp.status_code == 201
+        solo_th_id = solo_th_resp.json()["thread_id"]
+        assert solo_th_resp.json()["channel_memberships"] == []
 
         ch_resp = await client.post(
             "/v3/channels",
             json={
                 "resource_group_id": rg_id,
                 "dispatch_policy": "mention_only",
-                "members": [{"actor_kind": "user", "actor_id": "u_alice", "role": "chat_user"}],
+                "members": [{"actor_kind": "user", "actor_id": "u_alice", "role": "member"}],
             },
         )
         assert ch_resp.status_code == 201
@@ -605,9 +611,10 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
             "/v3/threads",
             json={
                 "resource_group_id": rg_id,
-                "channel_id": ch_id,
-                "channel_role": "member",
                 "profile_id": "coder",
+                "channel_memberships": [
+                    {"channel_id": ch_id, "role": "member", "auto_wake": True},
+                ],
                 "machine_mounts": [
                     {
                         "machine_id": machine_id,
@@ -623,6 +630,16 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         th_id = th_resp.json()["thread_id"]
         assert len(th_resp.json()["machines"]) == 1
         assert th_resp.json()["machines"][0]["base_snapshot_id"] is None
+        assert [m["channel_id"] for m in th_resp.json()["channel_memberships"]] == [ch_id]
+
+        # GET /v3/resource-groups/{rg_id}/channels & /threads
+        rg_chs = await client.get(f"/v3/resource-groups/{rg_id}/channels")
+        assert rg_chs.status_code == 200
+        assert [c["channel_id"] for c in rg_chs.json()["channels"]] == [ch_id]
+
+        rg_ths = await client.get(f"/v3/resource-groups/{rg_id}/threads")
+        assert rg_ths.status_code == 200
+        assert {t["thread_id"] for t in rg_ths.json()["threads"]} == {solo_th_id, th_id}
 
         # POST /v3/threads/{id}/machines 201 happy path with joined Machine metadata.
         mount_resp = await client.post(
@@ -688,73 +705,90 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
             await client.patch(f"/v3/channels/{ch_id}", json={"default_responder": th_id})
         ).status_code == 200
 
-        # Channel members: custom Pydantic v2 ValueError -> 422 validation_error (NEVER 500!).
+        # Channel members: invalid role literal -> 422 validation_error.
         bad_member = await client.post(
             f"/v3/channels/{ch_id}/members",
-            json={"role": "chat_user"},
+            json={"actor_kind": "user", "actor_id": "u_bad", "role": "chat_user"},
         )
         assert bad_member.status_code == 422
         assert bad_member.json()["code"] == "validation_error"
 
-        # Create a real `direct` Thread on ch_id so we can verify PATCH `direct -> member`
-        # promotion with Kapy's `member_id` wire shape, plus user `member_id` POST/DELETE!
-        th_direct_resp = await client.post(
-            "/v3/threads",
+        # Upsert solo_th_id via POST /v3/channels/{id}/members (auto_wake toggle & role update).
+        post_solo = await client.post(
+            f"/v3/channels/{ch_id}/members",
             json={
-                "resource_group_id": rg_id,
-                "channel_id": ch_id,
-                "channel_role": "direct",
-                "profile_id": "helper",
+                "actor_kind": "thread",
+                "actor_id": solo_th_id,
+                "role": "member",
+                "auto_wake": False,
             },
         )
-        assert th_direct_resp.status_code == 201
-        th_direct_id = th_direct_resp.json()["thread_id"]
+        assert post_solo.status_code == 200
+        assert post_solo.json()["actor_kind"] == "thread"
+        assert post_solo.json()["actor_id"] == solo_th_id
+        assert post_solo.json()["role"] == "member"
+        assert post_solo.json()["auto_wake"] is False
 
-        # Omit `actor_kind` to exercise Kapy role-to-actor_kind inference (`member` -> `thread`)
-        # and verify in-place promotion with zero duplicate member rows!
-        patch_promote = await client.patch(
+        post_solo_wake = await client.post(
             f"/v3/channels/{ch_id}/members",
-            json={"member_id": th_direct_id, "role": "member"},
+            json={
+                "actor_kind": "thread",
+                "actor_id": solo_th_id,
+                "role": "moderator",
+                "auto_wake": True,
+            },
         )
-        assert patch_promote.status_code == 200
-        assert patch_promote.json()["actor_kind"] == "thread"
-        assert patch_promote.json()["actor_id"] == th_direct_id
-        assert patch_promote.json()["role"] == "member"
-        ch_after_promote = await client.get(f"/v3/channels/{ch_id}")
+        assert post_solo_wake.status_code == 200
+        assert post_solo_wake.json()["role"] == "moderator"
+        assert post_solo_wake.json()["auto_wake"] is True
+
+        ch_after_upsert = await client.get(f"/v3/channels/{ch_id}")
         matching_rows = [
-            m for m in ch_after_promote.json()["members"] if m["actor_id"] == th_direct_id
+            m for m in ch_after_upsert.json()["members"] if m["actor_id"] == solo_th_id
         ]
         assert len(matching_rows) == 1
         assert matching_rows[0]["actor_kind"] == "thread"
-        assert matching_rows[0]["role"] == "member"
+        assert matching_rows[0]["role"] == "moderator"
+        assert matching_rows[0]["auto_wake"] is True
 
-        # POST / DELETE with Kapy's `member_id` (body, query, ambiguous 422, absent removed=False).
-        post_kapy = await client.post(
+        # Remove solo_th_id before delivery tests below so only th_id is active.
+        del_solo = await client.delete(
             f"/v3/channels/{ch_id}/members",
-            json={"member_id": "u_kapy", "actor_kind": "user", "role": "observer"},
+            params={"actor_kind": "thread", "actor_id": solo_th_id},
         )
-        assert post_kapy.status_code == 200
-        assert post_kapy.json()["actor_id"] == "u_kapy"
-        assert post_kapy.json()["role"] == "observer"
+        assert del_solo.status_code == 200
+        assert del_solo.json()["removed"] is True
 
-        del_body = await client.request(
-            "DELETE",
+        # POST / DELETE with canonical (actor_kind, actor_id) query params.
+        post_user = await client.post(
             f"/v3/channels/{ch_id}/members",
-            json={"member_id": "u_kapy"},
+            json={"actor_kind": "user", "actor_id": "u_kapy", "role": "observer"},
         )
-        assert del_body.status_code == 200
-        assert del_body.json()["removed"] is True
-        assert del_body.json()["actor_kind"] == "user"
+        assert post_user.status_code == 200
+        assert post_user.json()["actor_id"] == "u_kapy"
+        assert post_user.json()["role"] == "observer"
 
-        # DELETE absent member_id -> removed=False.
+        # DELETE without required query params -> 422.
+        del_missing_params = await client.delete(f"/v3/channels/{ch_id}/members")
+        assert del_missing_params.status_code == 422
+
+        del_user = await client.delete(
+            f"/v3/channels/{ch_id}/members",
+            params={"actor_kind": "user", "actor_id": "u_kapy"},
+        )
+        assert del_user.status_code == 200
+        assert del_user.json()["removed"] is True
+        assert del_user.json()["actor_kind"] == "user"
+
+        # DELETE absent member -> removed=False.
         del_absent = await client.delete(
             f"/v3/channels/{ch_id}/members",
-            params={"member_id": "does_not_exist"},
+            params={"actor_kind": "user", "actor_id": "does_not_exist"},
         )
         assert del_absent.status_code == 200
         assert del_absent.json()["removed"] is False
 
-        # Ambiguous member_id across two actor_kinds -> 422 without actor_kind.
+        # Distinct actor_kinds sharing actor_id coexist and delete independently.
         assert (
             await client.post(
                 f"/v3/channels/{ch_id}/members",
@@ -764,16 +798,9 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         assert (
             await client.post(
                 f"/v3/channels/{ch_id}/members",
-                json={"actor_kind": "external", "actor_id": "shared_id", "role": "observer"},
+                json={"actor_kind": "external_actor", "actor_id": "shared_id", "role": "observer"},
             )
         ).status_code == 200
-        del_ambig = await client.delete(
-            f"/v3/channels/{ch_id}/members",
-            params={"member_id": "shared_id"},
-        )
-        assert del_ambig.status_code == 422
-        assert del_ambig.json()["code"] == "validation_error"
-
         assert (
             await client.delete(
                 f"/v3/channels/{ch_id}/members",
@@ -783,17 +810,24 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         assert (
             await client.delete(
                 f"/v3/channels/{ch_id}/members",
-                params={"actor_kind": "external", "actor_id": "shared_id"},
+                params={"actor_kind": "external_actor", "actor_id": "shared_id"},
             )
         ).json()["removed"] is True
 
-        # 5. Deliver (canonical + shorthand), list messages (comma, repeated, invalid 422), FTS
+        # 5. Deliver (uniform write gate, canonical + shorthand), mentioned_actor filter, FTS
+        stranger_dlv = await client.post(
+            f"/v3/channels/{ch_id}/deliver",
+            json={"from": "user:stranger", "content": "unauthorized"},
+        )
+        assert stranger_dlv.status_code == 403
+        assert stranger_dlv.json()["code"] == "channel_write_forbidden"
+
         dlv1 = await client.post(
             f"/v3/channels/{ch_id}/deliver",
             json={
                 "from": {"kind": "user", "id": "u_alice", "display_name": "Alice"},
+                "mentions": [f"thread:{th_id}"],
                 "content": {"text": "quantum entanglement report"},
-                "message_kind": "chat",
                 "origin": "user",
                 "input_id": "in_withdraw_me",
                 "idempotency_key": "idem_http_1",
@@ -802,13 +836,14 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         assert dlv1.status_code == 200
         assert dlv1.json()["seq"] == 1
         assert dlv1.json()["woken_thread_ids"] == [th_id]
+        assert dlv1.json()["blocked_threads"] == []
+        assert dlv1.json()["message"]["mentions"] == [f"thread:{th_id}"]
 
         dlv2 = await client.post(
             f"/v3/channels/{ch_id}/deliver",
             json={
                 "from": {"kind": "thread", "id": th_id},
-                "content": {"text": "secret quantum internal prompt"},
-                "message_kind": "actor_signal",
+                "content": {"text": "quantum observation log"},
                 "origin": "automation",
             },
         )
@@ -820,60 +855,68 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
             f"/v3/channels/{ch_id}/deliver",
             json={
                 "from": "user:u_alice",
-                "content": "shorthand card note",
-                "message_kind": "action_card",
+                "content": "shorthand note",
             },
         )
         assert dlv3.status_code == 200
         assert dlv3.json()["seq"] == 3
         assert dlv3.json()["message"]["from"] == {"kind": "user", "id": "u_alice"}
-        assert dlv3.json()["message"]["content"]["text"] == "shorthand card note"
+        assert dlv3.json()["message"]["content"]["text"] == "shorthand note"
 
-        # GET /messages supports comma-separated AND repeated message_kinds, rejects invalid (422).
-        msgs_comma = await client.get(
-            f"/v3/channels/{ch_id}/messages", params={"message_kinds": "chat,action_card"}
-        )
-        assert [m["seq"] for m in msgs_comma.json()["messages"]] == [1, 3]
+        # GET /messages supports mentioned_actor filtering.
+        msgs_all = await client.get(f"/v3/channels/{ch_id}/messages")
+        assert [m["seq"] for m in msgs_all.json()["messages"]] == [1, 2, 3]
 
-        msgs_repeated = await client.get(
+        msgs_mentioned = await client.get(
             f"/v3/channels/{ch_id}/messages",
-            params=[("message_kinds", "chat"), ("message_kinds", "action_card")],
+            params={"mentioned_actor": f"thread:{th_id}"},
         )
-        assert [m["seq"] for m in msgs_repeated.json()["messages"]] == [1, 3]
+        assert [m["seq"] for m in msgs_mentioned.json()["messages"]] == [1]
 
-        msgs_invalid = await client.get(
-            f"/v3/channels/{ch_id}/messages", params={"message_kinds": "bogus_kind"}
+        msgs_unmatched = await client.get(
+            f"/v3/channels/{ch_id}/messages", params={"mentioned_actor": "user:nobody"}
         )
-        assert msgs_invalid.status_code == 422
-        assert msgs_invalid.json()["code"] == "validation_error"
+        assert msgs_unmatched.status_code == 200
+        assert msgs_unmatched.json()["messages"] == []
 
-        # Fail-closed FTS search: empty message_kinds or missing scope -> 403.
+        # Fail-closed FTS search: missing scope -> 403; scoped + mentioned_actor filter -> 200.
         assert (
             await client.post(
                 "/v3/messages/search",
-                json={"query": "quantum", "message_kinds": [], "channel_ids": [ch_id]},
-            )
-        ).status_code == 403
-        assert (
-            await client.post(
-                "/v3/messages/search",
-                json={"query": "quantum", "message_kinds": ["chat"]},
+                json={"query": "quantum"},
             )
         ).status_code == 403
 
-        srch = await client.post(
+        srch_all = await client.post(
             "/v3/messages/search",
-            json={"query": "quantum", "message_kinds": ["chat"], "channel_ids": [ch_id]},
+            json={"query": "quantum", "channel_ids": [ch_id]},
         )
-        assert srch.status_code == 200
-        assert [m["seq"] for m in srch.json()["messages"]] == [1]
+        assert srch_all.status_code == 200
+        assert {m["seq"] for m in srch_all.json()["messages"]} == {1, 2}
+
+        srch_mentioned = await client.post(
+            "/v3/messages/search",
+            json={
+                "query": "quantum",
+                "channel_ids": [ch_id],
+                "mentioned_actor": f"thread:{th_id}",
+            },
+        )
+        assert srch_mentioned.status_code == 200
+        assert [m["seq"] for m in srch_mentioned.json()["messages"]] == [1]
 
         # Withdraw pending input_id.
         wd = await client.post(f"/v3/threads/{th_id}/withdraw", json={"input_id": "in_withdraw_me"})
         assert wd.status_code == 200
         assert wd.json()["withdrawn_count"] == 1
 
-        # 6. Cancel / compact / rebuild-context / PendingActions + persisted ControlSignals + Redis
+        # 6. Cancel / compact / rebuild-context + persisted ControlSignals + Redis
+        th_detail = await client.get(f"/v3/threads/{th_id}")
+        assert th_detail.status_code == 200
+        assert "pending_actions" not in th_detail.json()
+        assert "addressing_mode" not in th_detail.json()
+        assert [m["channel_id"] for m in th_detail.json()["channel_memberships"]] == [ch_id]
+
         ctrl_topic = thread_control_key(th_id)
         async with _collect_redis_messages(redis_client, (ctrl_topic, WAKE_CHANNEL)) as pub_msgs:
             c_resp = await client.post(
@@ -885,66 +928,11 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
             reb_resp = await client.post(f"/v3/threads/{th_id}/rebuild-context")
             assert reb_resp.status_code == 200
 
-            async with pg_database.session() as session:
-                claimed = await repositories.claim_pending_threads(
-                    session, worker_id="wk_test", batch_size=5
-                )
-                token = next(t.fencing_token for t in claimed if t.thread_id == th_id)
-                act_approve, _ = await repositories.create_or_get_pending_action(
-                    session,
-                    thread_id=th_id,
-                    expected_token=token,
-                    tool_name="deploy",
-                    args_hash="h1",
-                    validated_args={"env": "staging"},
-                )
-                act_cancel, _ = await repositories.create_or_get_pending_action(
-                    session,
-                    thread_id=th_id,
-                    expected_token=token,
-                    tool_name="delete_db",
-                    args_hash="h2",
-                    validated_args={"force": True},
-                )
-                await session.commit()
-
-            th_detail = await client.get(f"/v3/threads/{th_id}")
-            assert len(th_detail.json()["pending_actions"]) == 2
-
-            # Wrong thread_id -> 404.
-            assert (
-                await client.post(
-                    f"/v3/threads/{auto_th.json()['thread_id']}/actions/{act_approve.action_id}/approve"
-                )
-            ).status_code == 404
-
-            app_resp = await client.post(
-                f"/v3/threads/{th_id}/actions/{act_approve.action_id}/approve",
-                json={"override_args": {"env": "prod"}, "answered_by": "u_alice"},
-            )
-            assert app_resp.status_code == 200
-            assert app_resp.json()["status"] == "approved"
-            assert app_resp.json()["override_args"] == {"env": "prod"}
-            assert app_resp.json()["delivery_id"]
-
-            # Re-approving already resolved action -> 409 invalid_state.
-            assert (
-                await client.post(f"/v3/threads/{th_id}/actions/{act_approve.action_id}/approve")
-            ).status_code == 409
-
-            can_resp = await client.post(
-                f"/v3/threads/{th_id}/actions/{act_cancel.action_id}/cancel",
-                json={"reason": "too_risky"},
-            )
-            assert can_resp.status_code == 200
-            assert can_resp.json()["status"] == "cancelled"
-            assert can_resp.json()["signal_id"]
-
-            # Wait until all 5 control nudges and 3 wake nudges are observed on Redis.
+            # Wait until all 3 control nudges and 2 wake nudges are observed on Redis.
             await pub_msgs.wait_until(
                 lambda msgs: (
-                    sum(1 for t, _ in msgs if t == ctrl_topic) >= 5
-                    and sum(1 for t, _ in msgs if t == WAKE_CHANNEL) >= 3
+                    sum(1 for t, _ in msgs if t == ctrl_topic) >= 3
+                    and sum(1 for t, _ in msgs if t == WAKE_CHANNEL) >= 2
                 )
             )
             ctrl_types = [p.get("type") for t, p in pub_msgs.messages if t == ctrl_topic]
@@ -952,13 +940,11 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
                 "cancel",
                 "compact",
                 "rebuild_context",
-                "action_resolved",
-                "cancel",
             ]
             wake_reasons = [p.get("reason") for t, p in pub_msgs.messages if t == WAKE_CHANNEL]
             assert "compact" in wake_reasons and "rebuild_context" in wake_reasons
 
-        # Verify persisted ControlSignal & InboxDelivery rows in a fresh DB session.
+        # Verify persisted ControlSignal rows in a fresh DB session.
         async with pg_database.session() as session:
             sig_kinds = list(
                 (
@@ -971,22 +957,7 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
                 .scalars()
                 .all()
             )
-            assert sorted(sig_kinds) == ["cancel", "cancel", "compact", "rebuild_context"]
-
-            inbox_items = (
-                (
-                    await session.execute(
-                        select(InboxDelivery).where(
-                            col(InboxDelivery.action_id) == act_approve.action_id
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            assert len(inbox_items) == 1
-            assert inbox_items[0].priority == 100
-            assert inbox_items[0].delivery_kind == "execute_approved_action"
+            assert sorted(sig_kinds) == ["cancel", "compact", "rebuild_context"]
 
         # 7. Upload an artifact under rg_id without Bearer auth, then trigger Stage 3 tombstone!
         issued = await artifact_store.issue_upload_url(
@@ -1067,7 +1038,9 @@ async def test_machine_retire_tolerates_503_and_create_cleans_up_orphan_on_mid_r
         rg1 = await repositories.create_resource_group(session, namespace="ns_mret")
         ch1 = await repositories.create_channel(session, resource_group_id=rg1.resource_group_id)
         t1 = await repositories.create_thread(
-            session, channel_id=ch1.channel_id, channel_role="member"
+            session,
+            resource_group_id=rg1.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch1.channel_id)],
         )
         m1 = await repositories.create_machine(
             session,
@@ -1154,7 +1127,9 @@ async def test_stage2_retire_tolerates_unconfigured_machine_dispatcher(
         rg = await repositories.create_resource_group(session, namespace="ns_retire")
         ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
         t = await repositories.create_thread(
-            session, channel_id=ch.channel_id, channel_role="member"
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
         )
         m = await repositories.create_machine(
             session,
@@ -1168,11 +1143,8 @@ async def test_stage2_retire_tolerates_unconfigured_machine_dispatcher(
         await repositories.append_channel_message(
             session,
             channel_id=ch.channel_id,
-            message_kind="chat",
             from_kind="user",
             from_id="u_1",
-            to_kind="channel",
-            to_id=ch.channel_id,
             body_text="audit history",
         )
         await session.commit()
@@ -1222,45 +1194,51 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_ws")
-        ch1 = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
-        ch2 = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
-        t1 = await repositories.create_thread(
-            session, channel_id=ch1.channel_id, channel_role="member"
+        ch1 = await repositories.create_channel(
+            session,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_1", role="member")
+            ],
         )
-        await repositories.enqueue_inbox_delivery(session, target_thread_id=t1.thread_id)
-        claimed = await repositories.claim_pending_threads(session, worker_id="wk_ws", batch_size=5)
-        token = claimed[0].fencing_token
-
-        await repositories.append_channel_message(
+        ch2 = await repositories.create_channel(
+            session,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_1", role="member")
+            ],
+        )
+        t1 = await repositories.create_thread(
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch1.channel_id)],
+        )
+        m1 = await repositories.append_channel_message(
             session,
             channel_id=ch1.channel_id,
-            message_kind="chat",
             from_kind="user",
             from_id="u_1",
-            to_kind="channel",
-            to_id=ch1.channel_id,
             body_text="msg 1",
         )
         await repositories.append_channel_message(
             session,
             channel_id=ch1.channel_id,
-            message_kind="actor_signal",
             from_kind="thread",
             from_id=t1.thread_id,
-            to_kind="channel",
-            to_id=ch1.channel_id,
-            body_text="internal 2",
+            body_text="msg 2",
         )
         await repositories.append_channel_message(
             session,
             channel_id=ch2.channel_id,
-            message_kind="chat",
             from_kind="user",
             from_id="u_1",
-            to_kind="channel",
-            to_id=ch2.channel_id,
             body_text="ch2 msg 1",
         )
+        await repositories.enqueue_inbox_delivery(
+            session, target_thread_id=t1.thread_id, channel_message_id=m1.message.message_id
+        )
+        claimed = await repositories.claim_pending_threads(session, worker_id="wk_ws", batch_size=5)
+        token = claimed[0].fencing_token
         await session.commit()
 
     async with _run_gateway_server(app) as base_url:
@@ -1280,12 +1258,12 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
             assert err["code"] == "unsupported_frame"
             assert await _expect_ws_closed(bin_ws) == WS_CLOSE_UNSUPPORTED_DATA
 
-        # 3. Multiplexed channel + sibling + resource_group + live message_kinds & ephemeral filter
+        # 3. Multiplexed channel + sibling + resource_group + ephemeral filter
         async with ws_connect(ws_url, additional_headers=auth_headers) as ws:
             await ws.send(json.dumps({"type": "ping", "ts": 12345}))
             assert await _recv_json(ws) == {"type": "pong", "ts": 12345}
 
-            # Subscribe s_ch1 (object target, chat only, include_execution_steps=True)
+            # Subscribe s_ch1 (object target, include_execution_steps=True)
             await ws.send(
                 json.dumps(
                     {
@@ -1293,28 +1271,26 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
                         "sub_id": "s_ch1",
                         "target": {"kind": "channel", "id": ch1.channel_id},
                         "after_seq": 0,
-                        "message_kinds": ["chat"],
                         "include_ephemeral": True,
                         "include_execution_steps": True,
                     }
                 )
             )
             r1 = await _recv_json(ws)
+            r1b = await _recv_json(ws)
             r1_end = await _recv_json(ws)
-            assert r1["type"] == "replay_event"
-            assert r1["sub_id"] == "s_ch1"
-            assert r1["seq"] == 1
-            assert r1_end == {"type": "replay_end", "sub_id": "s_ch1", "last_seq": 1}
+            assert r1["type"] == "replay_event" and r1["sub_id"] == "s_ch1" and r1["seq"] == 1
+            assert r1b["type"] == "replay_event" and r1b["sub_id"] == "s_ch1" and r1b["seq"] == 2
+            assert r1_end == {"type": "replay_end", "sub_id": "s_ch1", "last_seq": 2}
 
-            # Subscribe s_ch1_no_eph (include_ephemeral=False, chat only)
+            # Subscribe s_ch1_no_eph (include_ephemeral=False)
             await ws.send(
                 json.dumps(
                     {
                         "type": "subscribe",
                         "sub_id": "s_ch1_no_eph",
                         "target": f"channel:{ch1.channel_id}",
-                        "after_seq": 1,
-                        "message_kinds": ["chat"],
+                        "after_seq": 2,
                         "include_ephemeral": False,
                     }
                 )
@@ -1322,7 +1298,7 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
             assert await _recv_json(ws) == {
                 "type": "replay_end",
                 "sub_id": "s_ch1_no_eph",
-                "last_seq": 1,
+                "last_seq": 2,
             }
 
             # Subscribe s_ch2 (compact "kind:id" target) on SAME multiplexed connection
@@ -1341,7 +1317,7 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
             assert r2["sub_id"] == "s_ch2" and r2["seq"] == 1
             assert r2_end == {"type": "replay_end", "sub_id": "s_ch2", "last_seq": 1}
 
-            # Subscribe s_rg (resource_group target -> per-channel watermarks, chat only!)
+            # Subscribe s_rg (resource_group target -> per-channel watermarks)
             await ws.send(
                 json.dumps(
                     {
@@ -1349,46 +1325,31 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
                         "sub_id": "s_rg",
                         "target": f"resource_group:{rg.resource_group_id}",
                         "after_seq": 0,
-                        "message_kinds": ["chat"],
                     }
                 )
             )
-            rg_frames = [await _recv_json(ws) for _ in range(3)]
+            rg_frames = [await _recv_json(ws) for _ in range(4)]
             assert rg_frames[-1]["type"] == "replay_end"
-            assert rg_frames[-1]["last_seq_by_channel"] == {ch1.channel_id: 1, ch2.channel_id: 1}
+            assert rg_frames[-1]["last_seq_by_channel"] == {ch1.channel_id: 2, ch2.channel_id: 1}
             assert registry.active_subscriptions == 4
 
-            # Duplicate live_event with seq <= watermark (seq=1) MUST be dropped silently!
+            # Duplicate live_event with seq <= watermark (seq=2) MUST be dropped silently!
             await redis_client.publish_channel_event(
                 ch1.channel_id,
                 {
                     "type": "live_event",
                     "channel_id": ch1.channel_id,
-                    "seq": 1,
-                    "message_kind": "chat",
-                    "event": {"seq": 1},
+                    "seq": 2,
+                    "event": {"seq": 2},
                 },
             )
-            # Live actor_signal (seq=3) MUST be filtered out on s_ch1, s_ch1_no_eph, AND s_rg!
-            async with httpx.AsyncClient(base_url=base_url, headers=auth_headers) as http:
-                sig_dlv = await http.post(
-                    f"/v3/channels/{ch1.channel_id}/deliver",
-                    json={
-                        "from": {"kind": "thread", "id": t1.thread_id},
-                        "content": {"text": "internal signal filtered live"},
-                        "message_kind": "actor_signal",
-                        "origin": "automation",
-                    },
-                )
-                assert sig_dlv.status_code == 200
-                assert sig_dlv.json()["seq"] == 3
 
-            # Ephemeral delta + execution_step + committed chat (seq=4) via EgressGate!
+            # Ephemeral delta + execution_step + committed message (seq=3) via EgressGate!
             await gate.emit_text_delta(ch1.channel_id, t1.thread_id, "turn_ws", "streaming...")
             async with pg_database.session() as session:
                 await gate.emit_execution_step(
                     session,
-                    channel_id=ch1.channel_id,
+                    origin_channel_id=ch1.channel_id,
                     thread_id=t1.thread_id,
                     expected_token=token,
                     turn_id="turn_ws",
@@ -1398,7 +1359,7 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
                 )
                 await gate.commit_chat_message(
                     session,
-                    channel_id=ch1.channel_id,
+                    target_channel_id=ch1.channel_id,
                     thread_id=t1.thread_id,
                     turn_id="turn_ws",
                     content="committed reply",
@@ -1407,10 +1368,9 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
                 )
 
             # Expected total = 6 frames:
-            # - s_ch1: ephemeral_delta, execution_step, live_event(seq=4)
-            # - s_ch1_no_eph: ONLY live_event(seq=4) (ephemeral_delta suppressed!)
-            # - s_rg: ephemeral_delta, live_event(seq=4)
-            # Neither s_ch1, s_ch1_no_eph, nor s_rg receives seq=3 (actor_signal)!
+            # - s_ch1: ephemeral_delta, execution_step, live_event(seq=3)
+            # - s_ch1_no_eph: ONLY live_event(seq=3) (ephemeral_delta suppressed!)
+            # - s_rg: ephemeral_delta, live_event(seq=3)
             got = [await _recv_json(ws) for _ in range(6)]
 
             s_ch1_frames = [f for f in got if f.get("sub_id") == "s_ch1"]
@@ -1419,17 +1379,17 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
                 "execution_step",
                 "live_event",
             ]
-            assert s_ch1_frames[2]["seq"] == 4
+            assert s_ch1_frames[2]["seq"] == 3
             assert s_ch1_frames[2]["turn_id"] == "turn_ws"
 
             s_no_eph_frames = [f for f in got if f.get("sub_id") == "s_ch1_no_eph"]
             assert [f["type"] for f in s_no_eph_frames] == ["live_event"]
-            assert s_no_eph_frames[0]["seq"] == 4
+            assert s_no_eph_frames[0]["seq"] == 3
 
             s_rg_frames = [f for f in got if f.get("sub_id") == "s_rg"]
             assert [f["type"] for f in s_rg_frames] == ["ephemeral_delta", "live_event"]
             assert s_rg_frames[1]["channel_id"] == ch1.channel_id
-            assert s_rg_frames[1]["seq"] == 4
+            assert s_rg_frames[1]["seq"] == 3
 
             # Revoke ONLY ch1 via HTTP POST /v3/revocations -> s_ch1, s_ch1_no_eph, s_rg
             # fail-closed with per-sub error `revoked`, while sibling s_ch2 stays alive!
@@ -1530,11 +1490,8 @@ async def test_ws_stream_subscribe_before_replay_handoff_and_post_subscribe_rech
             await repositories.append_channel_message(
                 session,
                 channel_id=ch_handoff.channel_id,
-                message_kind="chat",
                 from_kind="user",
                 from_id="u_1",
-                to_kind="channel",
-                to_id=ch_handoff.channel_id,
                 body_text=f"seed {idx}",
             )
         await session.commit()
@@ -1552,7 +1509,7 @@ async def test_ws_stream_subscribe_before_replay_handoff_and_post_subscribe_rech
         *,
         after_seq: int = 0,
         limit: int = 100,
-        message_kinds: Any = None,
+        mentioned_actor: str | None = None,
     ) -> list[ChannelMessage]:
         nonlocal handoff_injected
         rows = await orig_list(
@@ -1560,7 +1517,7 @@ async def test_ws_stream_subscribe_before_replay_handoff_and_post_subscribe_rech
             channel_id,
             after_seq=after_seq,
             limit=limit,
-            message_kinds=message_kinds,
+            mentioned_actor=mentioned_actor,
         )
         if channel_id == ch_handoff.channel_id and not handoff_injected:
             handoff_injected = True
@@ -1571,7 +1528,6 @@ async def test_ws_stream_subscribe_before_replay_handoff_and_post_subscribe_rech
                     "type": "live_event",
                     "channel_id": ch_handoff.channel_id,
                     "seq": 2,
-                    "message_kind": "chat",
                     "event": {"seq": 2, "body_text": "seed 2"},
                 },
             )
@@ -1580,11 +1536,8 @@ async def test_ws_stream_subscribe_before_replay_handoff_and_post_subscribe_rech
                 appended3 = await repositories.append_channel_message(
                     concurrent_session,
                     channel_id=ch_handoff.channel_id,
-                    message_kind="chat",
                     from_kind="user",
                     from_id="u_2",
-                    to_kind="channel",
-                    to_id=ch_handoff.channel_id,
                     body_text="concurrent 3",
                 )
                 await concurrent_session.commit()
@@ -1594,7 +1547,6 @@ async def test_ws_stream_subscribe_before_replay_handoff_and_post_subscribe_rech
                     "type": "live_event",
                     "channel_id": ch_handoff.channel_id,
                     "seq": appended3.message.seq,
-                    "message_kind": "chat",
                     "event": {"seq": appended3.message.seq, "body_text": "concurrent 3"},
                 },
             )
@@ -1709,23 +1661,30 @@ async def test_ws_stream_cursor_expired_live_retired_and_deterministic_4008(
         ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
         ch_arch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
         th = await repositories.create_thread(
-            session, channel_id=ch.channel_id, channel_role="member"
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
         )
-        await repositories.enqueue_inbox_delivery(session, target_thread_id=th.thread_id)
+        appended_msgs = []
+        for idx in range(1, 5):
+            appended_msgs.append(
+                await repositories.append_channel_message(
+                    session,
+                    channel_id=ch.channel_id,
+                    from_kind="user",
+                    from_id="u_1",
+                    body_text=f"m{idx}",
+                )
+            )
+        await repositories.enqueue_inbox_delivery(
+            session,
+            target_thread_id=th.thread_id,
+            channel_message_id=appended_msgs[0].message.message_id,
+        )
         claimed = await repositories.claim_pending_threads(session, worker_id="wk_e", batch_size=5)
         token = claimed[0].fencing_token
 
         for idx in range(1, 5):
-            await repositories.append_channel_message(
-                session,
-                channel_id=ch.channel_id,
-                message_kind="chat",
-                from_kind="user",
-                from_id="u_1",
-                to_kind="channel",
-                to_id=ch.channel_id,
-                body_text=f"m{idx}",
-            )
             await repositories.append_thread_event(
                 session,
                 thread_id=th.thread_id,
@@ -1754,7 +1713,11 @@ async def test_ws_stream_cursor_expired_live_retired_and_deterministic_4008(
             session, resource_group_id=rg_live.resource_group_id
         )
         ch_l2 = await repositories.create_channel(
-            session, resource_group_id=rg_live.resource_group_id
+            session,
+            resource_group_id=rg_live.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_1", role="member")
+            ],
         )
         await session.commit()
 
@@ -1958,11 +1921,8 @@ async def test_ws_stream_per_sub_slow_subscription_does_not_drop_sibling(
         await repositories.append_channel_message(
             session,
             channel_id=ch_flood.channel_id,
-            message_kind="chat",
             from_kind="user",
             from_id="u_1",
-            to_kind="channel",
-            to_id=ch_flood.channel_id,
             body_text="seed 1",
         )
         await session.commit()
@@ -1986,7 +1946,7 @@ async def test_ws_stream_per_sub_slow_subscription_does_not_drop_sibling(
         *,
         after_seq: int = 0,
         limit: int = 100,
-        message_kinds: Any = None,
+        mentioned_actor: str | None = None,
     ) -> list[ChannelMessage]:
         if channel_id == ch_flood.channel_id:
             for n in range(5):
@@ -2008,7 +1968,7 @@ async def test_ws_stream_per_sub_slow_subscription_does_not_drop_sibling(
             channel_id,
             after_seq=after_seq,
             limit=limit,
-            message_kinds=message_kinds,
+            mentioned_actor=mentioned_actor,
         )
 
     monkeypatch.setattr(stream_mod, "_pump_pubsub_to_stream", _signal_pump)
@@ -2060,8 +2020,7 @@ async def test_ws_stream_per_sub_slow_subscription_does_not_drop_sibling(
                     "type": "live_event",
                     "channel_id": ch_healthy.channel_id,
                     "seq": 1,
-                    "message_kind": "chat",
-                    "event": {"seq": 1, "message_kind": "chat"},
+                    "event": {"seq": 1},
                 },
             )
             live = await _recv_json(ws)
@@ -2070,11 +2029,11 @@ async def test_ws_stream_per_sub_slow_subscription_does_not_drop_sibling(
             assert live["seq"] == 1
 
 
-async def test_gateway_archive_exclusive_machines_deny_credits_cancel_and_ns_tombstone(
+async def test_gateway_archive_exclusive_machines_ns_boundary_credits_cancel_and_ns_tombstone(
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
-    """Verify archive exclusive-machine rules, action deny, mount 403, credits cancel, ns purge."""
+    """Verify orthogonal archive, exclusive-machine retirement, ns boundary, credits, ns purge."""
     deps = GatewayDependencies(database=pg_database, redis=redis_client)
     app = FastAPI()
     register_gateway(app, deps)
@@ -2082,13 +2041,18 @@ async def test_gateway_archive_exclusive_machines_deny_credits_cancel_and_ns_tom
     async with pg_database.session() as session:
         rg_a = await repositories.create_resource_group(session, namespace="ns_arch")
         rg_b = await repositories.create_resource_group(session, namespace="ns_arch")
+        rg_other = await repositories.create_resource_group(session, namespace="ns_other")
         ch_a1 = await repositories.create_channel(session, resource_group_id=rg_a.resource_group_id)
         ch_a2 = await repositories.create_channel(session, resource_group_id=rg_a.resource_group_id)
         t_a1 = await repositories.create_thread(
-            session, channel_id=ch_a1.channel_id, channel_role="member"
+            session,
+            resource_group_id=rg_a.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch_a1.channel_id)],
         )
         t_a2 = await repositories.create_thread(
-            session, channel_id=ch_a2.channel_id, channel_role="member"
+            session,
+            resource_group_id=rg_a.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch_a2.channel_id)],
         )
 
         m_excl = await repositories.create_machine(
@@ -2108,14 +2072,12 @@ async def test_gateway_archive_exclusive_machines_deny_credits_cancel_and_ns_tom
             resource_group_id=rg_b.resource_group_id,
             backend_type="docker",
             machine_ref="docker://borrowed",
-            allow_cross_group_mount=True,
         )
-        m_private_b = await repositories.create_machine(
+        m_other_ns = await repositories.create_machine(
             session,
-            resource_group_id=rg_b.resource_group_id,
+            resource_group_id=rg_other.resource_group_id,
             backend_type="docker",
-            machine_ref="docker://private_b",
-            allow_cross_group_mount=False,
+            machine_ref="docker://other_ns",
         )
         await repositories.mount_machine(
             session, thread_id=t_a1.thread_id, machine_id=m_excl.machine_id, alias="excl"
@@ -2126,11 +2088,19 @@ async def test_gateway_archive_exclusive_machines_deny_credits_cancel_and_ns_tom
         await repositories.mount_machine(
             session, thread_id=t_a2.thread_id, machine_id=m_shared.machine_id, alias="shared"
         )
-        await repositories.mount_machine(
-            session, thread_id=t_a1.thread_id, machine_id=m_borrowed.machine_id, alias="borrowed"
-        )
 
-        await repositories.enqueue_inbox_delivery(session, target_thread_id=t_a2.thread_id)
+        seed_a2 = await repositories.append_channel_message(
+            session,
+            channel_id=ch_a2.channel_id,
+            from_kind="user",
+            from_id="u_1",
+            body_text="seed a2",
+        )
+        await repositories.enqueue_inbox_delivery(
+            session,
+            target_thread_id=t_a2.thread_id,
+            channel_message_id=seed_a2.message.message_id,
+        )
         claimed = await repositories.claim_pending_threads(session, worker_id="wk_a", batch_size=5)
         tok_a2 = next(t.fencing_token for t in claimed if t.thread_id == t_a2.thread_id)
         await repositories.append_thread_event(
@@ -2140,13 +2110,12 @@ async def test_gateway_archive_exclusive_machines_deny_credits_cancel_and_ns_tom
             event_type="turn_started",
             payload_json={"step": 1},
         )
-        act_deny, _ = await repositories.create_or_get_pending_action(
+        await repositories.append_thread_event(
             session,
             thread_id=t_a2.thread_id,
             expected_token=tok_a2,
-            tool_name="rm_rf",
-            args_hash="hd1",
-            validated_args={"path": "/"},
+            event_type="transcript_input",
+            payload_json={"text": "hello"},
         )
         await session.commit()
 
@@ -2154,45 +2123,65 @@ async def test_gateway_archive_exclusive_machines_deny_credits_cancel_and_ns_tom
         transport=httpx.ASGITransport(app=app),
         base_url="http://testserver",
     ) as client:
+        # Same-namespace cross-RG mount succeeds freely (RG is lifecycle/credits, not permissions).
+        ok_cross_rg_mount = await client.post(
+            f"/v3/threads/{t_a1.thread_id}/machines",
+            json={"machine_id": m_borrowed.machine_id, "alias": "borrowed"},
+        )
+        assert ok_cross_rg_mount.status_code == 201
+
+        # Cross-namespace mount fails closed with 403 cross_namespace_forbidden.
         bad_mount = await client.post(
             f"/v3/threads/{t_a2.thread_id}/machines",
-            json={"machine_id": m_private_b.machine_id, "alias": "nope"},
+            json={"machine_id": m_other_ns.machine_id, "alias": "nope"},
         )
         assert bad_mount.status_code == 403
-        assert bad_mount.json()["code"] == "cross_group_mount_forbidden"
+        assert bad_mount.json()["code"] == "cross_namespace_forbidden"
 
         evts = await client.get(f"/v3/threads/{t_a2.thread_id}/events")
         assert evts.status_code == 200
-        assert [e["event_type"] for e in evts.json()["events"]] == ["turn_started"]
+        assert [e["event_type"] for e in evts.json()["events"]] == [
+            "turn_started",
+            "transcript_input",
+        ]
 
-        deny_resp = await client.post(
-            f"/v3/threads/{t_a2.thread_id}/actions/{act_deny.action_id}/deny",
-            json={"answered_by": "u_sec"},
+        evts_filtered = await client.get(
+            f"/v3/threads/{t_a2.thread_id}/events",
+            params={"event_types": "transcript_input"},
         )
-        assert deny_resp.status_code == 200
-        assert deny_resp.json()["status"] == "denied"
-        async with pg_database.session() as session:
-            dlvs = (
-                (
-                    await session.execute(
-                        select(InboxDelivery).where(
-                            col(InboxDelivery.action_id) == act_deny.action_id
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            assert len(dlvs) == 1
-            assert dlvs[0].delivery_kind == "action_denied"
-            assert dlvs[0].priority == 100
+        assert evts_filtered.status_code == 200
+        assert [e["event_type"] for e in evts_filtered.json()["events"]] == ["transcript_input"]
 
-        arch_ch = await client.post(
-            f"/v3/channels/{ch_a1.channel_id}/archive",
+        # Verify explicit DELETE unmount on a separate active mount on t_a2 so m_borrowed stays
+        # exclusively mounted on t_a1 during archive_thread(retire_exclusive_machines=True)!
+        tmp_mount = await client.post(
+            f"/v3/threads/{t_a2.thread_id}/machines",
+            json={"machine_id": m_borrowed.machine_id, "alias": "borrowed_tmp"},
+        )
+        assert tmp_mount.status_code == 201
+        unmount = await client.delete(
+            f"/v3/threads/{t_a2.thread_id}/machines/{m_borrowed.machine_id}"
+        )
+        assert unmount.status_code == 200
+        assert unmount.json()["removed"] is True
+
+        # Orthogonal archive: archiving ch_a1 detaches t_a1 without archiving t_a1 or retiring VM!
+        arch_ch = await client.post(f"/v3/channels/{ch_a1.channel_id}/archive")
+        assert arch_ch.status_code == 200
+        assert arch_ch.json()["status"] == "archived"
+        assert arch_ch.json()["detached_thread_ids"] == [t_a1.thread_id]
+        assert (await client.get(f"/v3/threads/{t_a1.thread_id}")).json()["status"] == "idle"
+        assert (await client.get(f"/v3/machines/{m_excl.machine_id}")).json()["status"] == "active"
+
+        # Archiving t_a1 with retire_exclusive_machines=True retires ONLY same-RG exclusive m_excl
+        # while detaching (and NEVER retiring) exclusively mounted cross-RG m_borrowed!
+        arch_t1 = await client.post(
+            f"/v3/threads/{t_a1.thread_id}/archive",
             json={"retire_exclusive_machines": True},
         )
-        assert arch_ch.status_code == 200
-        assert arch_ch.json()["retired_machine_ids"] == [m_excl.machine_id]
+        assert arch_t1.status_code == 200
+        assert m_borrowed.machine_id in arch_t1.json()["detached_machine_ids"]
+        assert arch_t1.json()["retired_machine_ids"] == [m_excl.machine_id]
         assert (await client.get(f"/v3/machines/{m_excl.machine_id}")).json()["status"] == "retired"
         assert (await client.get(f"/v3/machines/{m_shared.machine_id}")).json()[
             "status"
@@ -2217,19 +2206,17 @@ async def test_gateway_archive_exclusive_machines_deny_credits_cancel_and_ns_tom
                 )
             )
 
+        # Archiving t_a2 detaches ch_a2 without archiving ch_a2, and retires now-exclusive m_shared!
         arch_th = await client.post(
             f"/v3/threads/{t_a2.thread_id}/archive",
-            json={"cascade_channel": True, "retire_exclusive_machines": True},
+            json={"retire_exclusive_machines": True},
         )
         assert arch_th.status_code == 200
-        assert arch_th.json()["channel_archived"] is True
+        assert arch_th.json()["detached_machine_ids"] == [m_shared.machine_id]
         assert arch_th.json()["retired_machine_ids"] == [m_shared.machine_id]
-
-        unmount = await client.delete(
-            f"/v3/threads/{t_a1.thread_id}/machines/{m_borrowed.machine_id}"
-        )
-        assert unmount.status_code == 200
-        assert unmount.json()["removed"] is True
+        ch_a2_after = (await client.get(f"/v3/channels/{ch_a2.channel_id}")).json()
+        assert ch_a2_after["status"] == "active"
+        assert all(m["actor_id"] != t_a2.thread_id for m in ch_a2_after["members"])
 
         ns_tomb = await client.post(
             "/v3/tombstones",
@@ -2259,9 +2246,22 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
         rg = await repositories.create_resource_group(session, namespace="ns_th_ws")
         ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
         th = await repositories.create_thread(
-            session, channel_id=ch.channel_id, channel_role="member"
+            session,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
         )
-        await repositories.enqueue_inbox_delivery(session, target_thread_id=th.thread_id)
+        seed_th = await repositories.append_channel_message(
+            session,
+            channel_id=ch.channel_id,
+            from_kind="user",
+            from_id="u_1",
+            body_text="seed th",
+        )
+        await repositories.enqueue_inbox_delivery(
+            session,
+            target_thread_id=th.thread_id,
+            channel_message_id=seed_th.message.message_id,
+        )
         claimed = await repositories.claim_pending_threads(session, worker_id="wk_t", batch_size=5)
         token = claimed[0].fencing_token
         await repositories.append_thread_event(
@@ -2303,6 +2303,7 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
                     }
                 )
             )
+            assert (await _recv_json(ws))["type"] == "replay_event"
             assert (await _recv_json(ws))["type"] == "replay_end"
             assert registry.active_subscriptions == 2
 
@@ -2310,7 +2311,7 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
             async with pg_database.session() as session:
                 await gate.emit_execution_step(
                     session,
-                    channel_id=ch.channel_id,
+                    origin_channel_id=ch.channel_id,
                     thread_id=th.thread_id,
                     expected_token=token,
                     turn_id="turn_t1",
@@ -2323,8 +2324,14 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
             assert live_ev["type"] == "live_event"
             assert live_ev["seq"] == 2
 
-            # Abort turn -> BOTH s_th and s_rg receive turn_aborted delta with exact reason!
-            await gate.abort_turn(ch.channel_id, th.thread_id, "turn_t1", "user_abort")
+            # Stream a partial delta on ch so ch is recorded as streamed this turn,
+            # then abort turn -> BOTH s_th and s_rg receive turn_aborted delta with exact reason!
+            await gate.emit_text_delta(ch.channel_id, th.thread_id, "turn_t1", "draft...")
+            draft_frames = [await _recv_json(ws) for _ in range(2)]
+            assert {f["sub_id"] for f in draft_frames} == {"s_th", "s_rg"}
+            assert all(f["type"] == "ephemeral_delta" for f in draft_frames)
+
+            await gate.abort_turn(th.thread_id, "turn_t1", "user_abort")
             abort_frames = [await _recv_json(ws) for _ in range(2)]
             assert {f["sub_id"] for f in abort_frames} == {"s_th", "s_rg"}
             for frame in abort_frames:
@@ -2341,7 +2348,7 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
             async with pg_database.session() as session:
                 await gate.emit_execution_step(
                     session,
-                    channel_id=ch.channel_id,
+                    origin_channel_id=ch.channel_id,
                     thread_id=th.thread_id,
                     expected_token=token,
                     turn_id="turn_t2",
@@ -3323,18 +3330,27 @@ async def test_production_worker_runtime_revocation_listener_cross_worker_keep_a
             assert ka_worker_b.get_state(pe_id) is None
             assert ka_worker_a.get_state(pe_id) is None
 
-            # 3. archive_thread & archive_channel with retire_exclusive_machines=True
-            #    publish keep_awake_cancel over Redis cancelling peer Worker B's live heartbeats!
+            # 3. archive_thread with retire_exclusive_machines=True publishes keep_awake_cancel
+            #    over Redis cancelling peer Worker B's live heartbeats; archive_channel detaches
+            #    Threads orthogonally WITHOUT retiring exclusive Machines!
             ch_r = await client.post("/v3/channels", json={"resource_group_id": rg})
             assert ch_r.status_code == 201
             ch_id = ch_r.json()["channel_id"]
             th1_r = await client.post(
-                "/v3/threads", json={"resource_group_id": rg, "channel_id": ch_id}
+                "/v3/threads",
+                json={
+                    "resource_group_id": rg,
+                    "channel_memberships": [{"channel_id": ch_id, "role": "member"}],
+                },
             )
             assert th1_r.status_code == 201
             th1_id = th1_r.json()["thread_id"]
             th2_r = await client.post(
-                "/v3/threads", json={"resource_group_id": rg, "channel_id": ch_id}
+                "/v3/threads",
+                json={
+                    "resource_group_id": rg,
+                    "channel_memberships": [{"channel_id": ch_id, "role": "member"}],
+                },
             )
             assert th2_r.status_code == 201
             th2_id = th2_r.json()["thread_id"]
@@ -3384,11 +3400,20 @@ async def test_production_worker_runtime_revocation_listener_cross_worker_keep_a
             await _wait_for(lambda: ka_worker_b.get_state(m_th1) is None)
             assert ka_worker_b.get_state(m_th1) is None
 
-            r_arch_ch = await client.post(
-                f"/v3/channels/{ch_id}/archive",
+            r_arch_ch = await client.post(f"/v3/channels/{ch_id}/archive")
+            assert r_arch_ch.status_code == 200
+            assert r_arch_ch.json()["detached_thread_ids"] == [th2_id]
+            # Channel archive is orthogonal: m_th2 stays active & keeps heartbeat until th2 goes.
+            r_m_th2 = await client.get(f"/v3/machines/{m_th2}")
+            assert r_m_th2.status_code == 200
+            assert r_m_th2.json()["status"] == "active"
+            assert ka_worker_b.get_state(m_th2) is not None
+
+            r_arch_th2 = await client.post(
+                f"/v3/threads/{th2_id}/archive",
                 json={"retire_exclusive_machines": True},
             )
-            assert r_arch_ch.status_code == 200
+            assert r_arch_th2.status_code == 200
             await _wait_for(lambda: ka_worker_b.get_state(m_th2) is None)
             assert ka_worker_b.get_state(m_th2) is None
 

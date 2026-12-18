@@ -1,4 +1,4 @@
-"""Cold-contract N:1 Channel Message Router and anti-loop delivery engine.
+"""Orthogonal M:N homogeneous Channel Message Router and anti-loop delivery engine.
 
 Implements Design 03 §4–5 and LD-11 on top of ``kaly.storage.repositories``:
 
@@ -8,28 +8,32 @@ Implements Design 03 §4–5 and LD-11 on top of ``kaly.storage.repositories``:
   Callers commit PostgreSQL first and then invoke
   ``await router.publish_notifications(result)`` so uncommitted ghost events
   never leak over Redis Pub/Sub.
-- **No stale ORM identity-map reads**: Pre-validation and candidate resolution
-  use scalar column selects rather than loading unlocked ORM entities into the
-  ``AsyncSession`` identity map prior to ``FOR UPDATE`` locks inside
-  ``kaly.storage.repositories``.
-- **No self-echo & role isolation**: Targeted deliveries (``to_kind="thread"``
-  or ``target_thread_id``) reach any active same-channel Thread (``member``,
-  ``moderator``, or ``direct``) and reject ``archived`` targets with
-  ``ConflictError(..., code="target_archived")``. Channel-wide deliveries
-  (``to_kind="channel"``) verify ``to.id == channel_id``, consider only active
-  ``member | moderator`` Threads, and apply ``mention_only`` / ``moderator`` /
-  ``broadcast`` dispatch policies; ``direct`` Threads never wake on
-  channel-wide traffic.
+- **Uniform write gate (zero exceptions)**: Every sender (``user``, ``thread``,
+  ``external_actor``, etc.) must hold an active ``role IN ('member', 'moderator')``
+  membership in ``kaly_channel_members`` for ``channel_id``; otherwise
+  ``ForbiddenError(code="channel_write_forbidden")`` is raised before allocating
+  a channel sequence number.
+- **All-member ``@mention`` resolution**: Explicit ``payload.mentions`` and inline
+  ``@<token>`` tokens in ``body_text`` are resolved against active
+  ``kaly_channel_members`` (matching exact ``ActorRef.compact()`` or uniquely
+  matching bare ``actor_id``; never ``Thread.profile_id``) and persisted in
+  ``kaly_channel_messages.mentions``.
+- **``auto_wake`` routing & canonical ascending locks**: Eligible wake candidates
+  are active (non-archived) ``thread`` members with ``role IN ('member', 'moderator')``,
+  ``auto_wake=True``, and ``actor_id != from_id``. Sender fencing (if supplied)
+  and all woken Threads are locked in strictly ascending ``thread_id`` order
+  after the ``Channel`` lock to eliminate AB-BA deadlocks.
 - **Anti-loop credit bucket (LD-11)**: Human ingress (``origin="user"``) resets
-  the channel group's credit pool to ``auto_wake_credit_limit`` without
-  deducting credits. Non-human wakes atomically deduct from each woken Thread's
-  ``credit_pool_group_id``; on ``auto_wake_paused`` or ``auto_wake_exhausted``,
-  the primary message stays persisted while wake delivery is skipped and a
-  durable ``message_kind="system"`` notice is recorded.
+  all distinct ``credit_pool_group_id``s (the Channel's group and woken Threads'
+  groups) in ascending order without deducting credits. Non-human wakes
+  atomically deduct from each woken Thread's ``credit_pool_group_id`` in
+  ascending pool order; on ``auto_wake_paused`` or ``auto_wake_exhausted``,
+  the primary message stays persisted while wake delivery is skipped and
+  recorded in ``DeliveryResult.blocked_threads`` (never injecting synthetic
+  system messages into the Channel).
 - **Delivery ``when`` semantics**: ``when="now"`` nudges ``steer`` and
   ``when="interrupt"`` nudges ``interrupt`` on ``thread_control_key(tid)``
-  (plus ``WAKE_CHANNEL``) without synthesizing ``ControlSignal(kind="cancel")``,
-  which has turn-abort semantics rather than in-turn interrupt-and-merge.
+  (plus ``WAKE_CHANNEL``) without synthesizing ``ControlSignal(kind="cancel")``.
 """
 
 from __future__ import annotations
@@ -45,14 +49,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from kaly.storage import repositories
-from kaly.storage.errors import ConflictError, NotFoundError
+from kaly.storage.errors import FencingError, ForbiddenError, NotFoundError
 from kaly.storage.models import (
-    Channel,
+    ChannelMember,
     ChannelMessage,
     DeliveryWhen,
     InboxDelivery,
-    MessageKind,
     MessageOrigin,
+    ResourceGroup,
     Thread,
     ThreadEvent,
 )
@@ -61,21 +65,22 @@ from kaly.storage.redis import (
     RedisClient,
     channel_stream_key,
     thread_control_key,
+    thread_events_key,
 )
 
 logger = logging.getLogger(__name__)
 
-# Matches @token or @thread:id outside email-like word boundaries.
-_MENTION_PATTERN = re.compile(r"(?<![A-Za-z0-9_])@((?:thread:)?[A-Za-z0-9_.-]+)")
+# Matches @actor_id or @kind:actor_id outside email-like word boundaries.
+_MENTION_PATTERN = re.compile(r"(?<![A-Za-z0-9_])@((?:[A-Za-z0-9_-]+:)?[A-Za-z0-9_.-]+)")
 _TRAILING_PUNCTUATION = ".,:;!?)]\"'"
-_ELIGIBLE_CHANNEL_WIDE_ROLES: frozenset[str] = frozenset({"member", "moderator"})
+_WRITABLE_ROLES: frozenset[str] = frozenset({"member", "moderator"})
 _LOW_BUDGET_HINT_THRESHOLD = 2
 _CONTROL_NUDGE_BY_WHEN: Mapping[str, str] = {"now": "steer", "interrupt": "interrupt"}
 
 
 @dataclass(frozen=True)
 class ActorRef:
-    """Actor-neutral sender or recipient identifier in a ``MessageEnvelope``."""
+    """Actor-neutral sender identifier in a ``MessageEnvelope``."""
 
     kind: str
     id: str
@@ -104,21 +109,33 @@ class DeliverInput:
 
     channel_id: str
     from_actor: ActorRef
-    to_actor: ActorRef | None = None
     content: MessageContent = field(default_factory=MessageContent)
-    message_kind: MessageKind = "chat"
     origin: MessageOrigin = "user"
     when: DeliveryWhen = "now"
     idempotency_key: str | None = None
     input_id: str | None = None
     causation_id: str | None = None
     correlation_id: str | None = None
-    target_message_id: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     mentions: Sequence[str] = ()
-    target_thread_id: str | None = None
     expected_thread_fencing: tuple[str, int] | None = None
-    mirror_source_channel_id: str | None = None
+
+
+@dataclass(frozen=True)
+class BlockedThreadInfo:
+    """Record of an eligible wake target skipped due to anti-loop pause or credit exhaustion."""
+
+    thread_id: str
+    reason: str
+    remaining_credits: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to the canonical API v3 / ``auto_wake_blocked`` dictionary."""
+        return {
+            "thread_id": self.thread_id,
+            "reason": self.reason,
+            "remaining_credits": self.remaining_credits,
+        }
 
 
 @dataclass(frozen=True)
@@ -135,21 +152,11 @@ class DeliveryResult:
 
     message: ChannelMessage
     created: bool
-    mirror_message: ChannelMessage | None = None
     deliveries: tuple[InboxDelivery, ...] = ()
     woken_thread_ids: tuple[str, ...] = ()
-    system_notices: tuple[ChannelMessage, ...] = ()
+    blocked_threads: tuple[BlockedThreadInfo, ...] = ()
     budget_hints: dict[str, int] = field(default_factory=dict)
     post_commit_events: tuple[PostCommitNotification, ...] = ()
-
-
-@dataclass(frozen=True)
-class _ThreadTarget:
-    """Scalar Thread projection used for wake routing without polluting the ORM identity map."""
-
-    thread_id: str
-    resource_group_id: str
-    profile_id: str | None
 
 
 def serialize_channel_message(msg: ChannelMessage) -> dict[str, Any]:
@@ -164,13 +171,11 @@ def serialize_channel_message(msg: ChannelMessage) -> dict[str, Any]:
         "channel_id": msg.channel_id,
         "seq": msg.seq,
         "idempotency_key": msg.idempotency_key,
-        "message_kind": msg.message_kind,
         "from": from_obj,
-        "to": {"kind": msg.to_kind, "id": msg.to_id},
         "origin": msg.origin,
         "causation_id": msg.causation_id,
         "correlation_id": msg.correlation_id,
-        "target_message_id": msg.target_message_id,
+        "mentions": list(msg.mentions),
         "content": {
             "text": msg.body_text,
             "attachments": [dict(a) for a in msg.attachments_json],
@@ -215,13 +220,63 @@ async def publish_notifications_best_effort(
             )
 
 
+def build_thread_event_notifications(
+    event: ThreadEvent,
+    *,
+    channel_id: str | None = None,
+    causation_message_id: str | None = None,
+    turn_id: str | None = None,
+) -> list[PostCommitNotification]:
+    """Build post-commit Redis notifications for a persisted ``ThreadEvent``.
+
+    Always emits ``live_event`` to ``thread_events_key(event.thread_id)``. When
+    ``channel_id`` is provided and ``event.event_type`` is not a private
+    ``transcript_*`` event, also fans out ``execution_step`` to
+    ``channel_stream_key(channel_id)``.
+    """
+    effective_turn_id = turn_id if turn_id is not None else event.turn_id
+    effective_causation = (
+        causation_message_id
+        if causation_message_id is not None
+        else event.causation_message_id
+    )
+    serialized = serialize_thread_event(event)
+    notes: list[PostCommitNotification] = [
+        PostCommitNotification(
+            topic=thread_events_key(event.thread_id),
+            payload={
+                "type": "live_event",
+                "thread_id": event.thread_id,
+                "seq": event.seq,
+                "turn_id": effective_turn_id,
+                "event": serialized,
+            },
+        )
+    ]
+    if channel_id is not None and not event.event_type.startswith("transcript_"):
+        notes.append(
+            PostCommitNotification(
+                topic=channel_stream_key(channel_id),
+                payload={
+                    "type": "execution_step",
+                    "channel_id": channel_id,
+                    "thread_id": event.thread_id,
+                    "thread_seq": event.seq,
+                    "turn_id": effective_turn_id,
+                    "causation_message_id": effective_causation,
+                    "event": serialized,
+                },
+            )
+        )
+    return notes
+
+
 def _build_channel_live_frame(msg: ChannelMessage) -> PostCommitNotification:
     serialized = serialize_channel_message(msg)
     frame: dict[str, Any] = {
         "type": "live_event",
         "channel_id": msg.channel_id,
         "seq": msg.seq,
-        "message_kind": msg.message_kind,
         "event": serialized,
     }
     turn_id = msg.metadata_json.get("turn_id")
@@ -231,33 +286,33 @@ def _build_channel_live_frame(msg: ChannelMessage) -> PostCommitNotification:
 
 
 def _normalize_mention_token(raw: str) -> str:
-    cleaned = raw.strip().lstrip("@").rstrip(_TRAILING_PUNCTUATION)
-    if cleaned.startswith("thread:"):
-        cleaned = cleaned.removeprefix("thread:")
-    return cleaned
+    return raw.strip().lstrip("@").rstrip(_TRAILING_PUNCTUATION)
 
 
-def _extract_mentions(
+def _resolve_mentions_against_members(
     *,
     explicit_mentions: Sequence[str],
     body_text: str,
-    eligible_threads: Mapping[str, _ThreadTarget | Thread],
-    self_thread_id: str | None,
+    active_members: Sequence[ChannelMember],
 ) -> list[str]:
-    """Resolve explicit and inline ``@<token>`` mentions to active eligible Thread IDs.
+    """Resolve explicit and inline ``@<token>`` mentions against active ``kaly_channel_members``.
 
-    Matches either an exact ``thread_id`` (with or without ``thread:`` prefix)
-    or a ``profile_id`` that is strictly unique among active eligible Threads
-    on the Channel. Preserves first-seen order and filters out self-echo.
+    Matches exact ``ActorRef.compact()`` (e.g. ``thread:t_1``, ``user:chat_user``,
+    ``external_actor:host``) or a bare ``actor_id`` when uniquely matching a
+    single active member on the Channel. Never resolves against ``Thread.profile_id``.
     """
-    profile_counts: dict[str, int] = {}
-    profile_to_tid: dict[str, str] = {}
-    for tid, thread in eligible_threads.items():
-        if thread.profile_id:
-            profile_counts[thread.profile_id] = profile_counts.get(thread.profile_id, 0) + 1
-            profile_to_tid[thread.profile_id] = tid
-    unique_profiles = {
-        pid: tid for pid, tid in profile_to_tid.items() if profile_counts.get(pid) == 1
+    exact_map: dict[str, str] = {}
+    bare_counts: dict[str, int] = {}
+    bare_to_compact: dict[str, str] = {}
+    for member in active_members:
+        compact = f"{member.actor_kind}:{member.actor_id}"
+        exact_map[compact] = compact
+        bare_counts[member.actor_id] = bare_counts.get(member.actor_id, 0) + 1
+        bare_to_compact[member.actor_id] = compact
+    unique_bare = {
+        actor_id: compact
+        for actor_id, compact in bare_to_compact.items()
+        if bare_counts.get(actor_id) == 1
     }
 
     raw_tokens: list[str] = list(explicit_mentions)
@@ -270,20 +325,16 @@ def _extract_mentions(
         token = _normalize_mention_token(raw)
         if not token:
             continue
-        matched_tid: str | None = None
-        if token in eligible_threads:
-            matched_tid = token
-        elif token in unique_profiles:
-            matched_tid = unique_profiles[token]
-        if matched_tid is None or matched_tid == self_thread_id or matched_tid in seen:
+        matched = exact_map.get(token) or unique_bare.get(token)
+        if matched is None or matched in seen:
             continue
-        seen.add(matched_tid)
-        resolved.append(matched_tid)
+        seen.add(matched)
+        resolved.append(matched)
     return resolved
 
 
 class MessageRouter:
-    """Scoped N:1 Channel bus router enforcing cold-contract delivery and anti-loop rules.
+    """Homogeneous M:N Channel bus router enforcing uniform write gating and anti-loop rules.
 
     ``MessageRouter`` holds only an optional ``RedisClient`` for post-commit
     Pub/Sub fan-out and is completely stateless across requests.
@@ -304,194 +355,270 @@ class MessageRouter:
         *,
         now: datetime | None = None,
     ) -> DeliveryResult:
-        """Persist a message, resolve wake targets, enforce credits, and enqueue deliveries.
+        """Persist a homogeneous Channel message, resolve wakes, enforce credits, and enqueue.
 
         Operates strictly inside ``session`` (flush-only, never committing).
         Callers must commit ``session`` before invoking
         ``await router.publish_notifications(result)``.
 
         Raises:
-            NotFoundError: Target Channel or explicit target Thread does not exist.
-            TombstonedError: Target Channel or mirror source scope is tombstoned.
-            ForbiddenError: Cross-namespace mirroring violation.
+            NotFoundError: Target Channel (or fenced sender Thread) does not exist.
+            TombstonedError: Target Channel or woken Thread scope is tombstoned.
+            ForbiddenError: Sender is not a writable (``member | moderator``)
+                member of ``channel_id`` (``channel_write_forbidden``).
             FencingError: ``expected_thread_fencing`` token no longer matches.
-            ConflictError: Target Channel is archived (``channel_retired``),
-                targeted Thread is archived (``target_archived``), targeted
-                Thread does not belong to ``channel_id`` or channel-wide
-                ``to.id != channel_id`` (``invalid_state``), or
+            ConflictError: Target Channel is archived (``channel_retired``) or
                 ``idempotency_key`` conflicts across Channels (``duplicate``).
         """
-        to_actor, targeted_thread_id = self._resolve_recipient(payload)
-
-        # Pre-validate targeted Thread using scalar selects (never loading ORM
-        # entities before repositories acquire FOR UPDATE locks) so an invalid
-        # or archived target fails before allocating a channel seq. Skip on
-        # idempotency replay so retries after archiving still return the record.
-        is_replay = False
-        if payload.idempotency_key is not None:
-            existing_idemp = (
-                await session.execute(
-                    select(col(ChannelMessage.channel_id)).where(
-                        col(ChannelMessage.idempotency_key) == payload.idempotency_key
-                    )
-                )
-            ).scalar_one_or_none()
-            is_replay = existing_idemp == payload.channel_id
-
-        preloaded_target: _ThreadTarget | None = None
-        if targeted_thread_id is not None and not is_replay:
-            ch_row = (
-                await session.execute(
-                    select(
-                        col(Channel.namespace),
-                        col(Channel.resource_group_id),
-                        col(Channel.status),
-                    ).where(col(Channel.channel_id) == payload.channel_id)
-                )
-            ).one_or_none()
-            if ch_row is None:
-                raise NotFoundError(
-                    f"Channel '{payload.channel_id}' not found",
-                    details={"channel_id": payload.channel_id},
-                )
-            ch_namespace, ch_rg_id, ch_status = ch_row
-            await repositories.assert_not_tombstoned(
-                session,
-                namespace=ch_namespace,
-                resource_group_id=ch_rg_id,
-            )
-            if ch_status != "active":
-                raise ConflictError(
-                    f"Channel '{payload.channel_id}' is archived",
-                    code="channel_retired",
-                    details={"channel_id": payload.channel_id},
-                )
-            preloaded_target = await self._validate_targeted_thread(
-                session,
-                channel_id=payload.channel_id,
-                target_thread_id=targeted_thread_id,
-            )
-
-        append_res = await repositories.append_channel_message(
+        channel, existing = await repositories.prepare_channel_for_message_append(
             session,
             channel_id=payload.channel_id,
-            message_kind=payload.message_kind,
+            idempotency_key=payload.idempotency_key,
+        )
+        if existing is not None:
+            return DeliveryResult(message=existing, created=False)
+
+        # 1 query on kaly_channel_members + 1 batch scalar query on member Thread statuses.
+        members = await repositories.list_channel_members(session, payload.channel_id)
+        member_thread_ids = [m.actor_id for m in members if m.actor_kind == "thread"]
+        thread_status_by_id: dict[str, str] = {}
+        if member_thread_ids:
+            thread_rows = (
+                await session.execute(
+                    select(
+                        col(Thread.thread_id),
+                        col(Thread.status),
+                    ).where(col(Thread.thread_id).in_(member_thread_ids))
+                )
+            ).all()
+            thread_status_by_id = {tid: status for tid, status in thread_rows}
+
+        # Single in-memory pass:
+        # 1. Uniform write gate (zero exceptions)
+        # 2. Active member list for @mention resolution
+        # 3. Eligible auto_wake candidate Threads
+        sender_writable = False
+        active_members: list[ChannelMember] = []
+        eligible_wake_order: list[str] = []
+        eligible_roles_by_tid: dict[str, str] = {}
+        self_thread_id = payload.from_actor.id if payload.from_actor.kind == "thread" else None
+
+        for member in members:
+            if member.actor_kind == "thread":
+                status = thread_status_by_id.get(member.actor_id)
+                if status is None or status == "archived":
+                    continue
+            active_members.append(member)
+            if (
+                member.actor_kind == payload.from_actor.kind
+                and member.actor_id == payload.from_actor.id
+                and member.role in _WRITABLE_ROLES
+            ):
+                sender_writable = True
+            if (
+                member.actor_kind == "thread"
+                and member.role in _WRITABLE_ROLES
+                and member.auto_wake
+                and member.actor_id != self_thread_id
+            ):
+                eligible_wake_order.append(member.actor_id)
+                eligible_roles_by_tid[member.actor_id] = member.role
+
+        if not sender_writable:
+            raise ForbiddenError(
+                f"Actor '{payload.from_actor.compact()}' is not a writable member of "
+                f"Channel '{payload.channel_id}'",
+                code="channel_write_forbidden",
+                details={
+                    "channel_id": payload.channel_id,
+                    "actor_kind": payload.from_actor.kind,
+                    "actor_id": payload.from_actor.id,
+                },
+            )
+
+        resolved_mentions = _resolve_mentions_against_members(
+            explicit_mentions=payload.mentions,
+            body_text=payload.content.text,
+            active_members=active_members,
+        )
+
+        # Compute routed wake candidates according to dispatch_policy.
+        eligible_set = set(eligible_wake_order)
+        mentioned_eligible_tids: list[str] = []
+        for compact in resolved_mentions:
+            if compact.startswith("thread:"):
+                tid = compact.removeprefix("thread:")
+                if tid in eligible_set and tid not in mentioned_eligible_tids:
+                    mentioned_eligible_tids.append(tid)
+
+        routed_woken_tids: list[str] = []
+        if channel.dispatch_policy == "mention_only":
+            if mentioned_eligible_tids:
+                routed_woken_tids = list(mentioned_eligible_tids)
+            elif (
+                payload.origin == "user"
+                and channel.default_responder is not None
+                and channel.default_responder in eligible_set
+            ):
+                routed_woken_tids = [channel.default_responder]
+        elif channel.dispatch_policy == "moderator":
+            moderator_tids = [
+                tid
+                for tid in eligible_wake_order
+                if eligible_roles_by_tid.get(tid) == "moderator"
+            ]
+            mentioned_member_tids = [
+                tid
+                for tid in mentioned_eligible_tids
+                if eligible_roles_by_tid.get(tid) == "member"
+            ]
+            routed_woken_tids = list(dict.fromkeys([*moderator_tids, *mentioned_member_tids]))
+        elif channel.dispatch_policy == "broadcast":
+            routed_woken_tids = list(eligible_wake_order)
+
+        # Canonical ascending lock acquisition across sender (if fenced) and woken Threads.
+        sender_fencing_tid = (
+            payload.expected_thread_fencing[0]
+            if payload.expected_thread_fencing is not None
+            else None
+        )
+        lock_tid_set: set[str] = set(routed_woken_tids)
+        if sender_fencing_tid is not None:
+            lock_tid_set.add(sender_fencing_tid)
+        thread_lock_ids = sorted(lock_tid_set)
+
+        locked_threads: dict[str, Thread] = {}
+        if thread_lock_ids:
+            locked_rows = (
+                await session.execute(
+                    select(Thread)
+                    .where(col(Thread.thread_id).in_(thread_lock_ids))
+                    .order_by(col(Thread.thread_id).asc())
+                    .with_for_update()
+                )
+            ).scalars().all()
+            locked_threads = {t.thread_id: t for t in locked_rows}
+
+        if payload.expected_thread_fencing is not None:
+            fencing_tid, expected_token = payload.expected_thread_fencing
+            sender_thread = locked_threads.get(fencing_tid)
+            if sender_thread is None:
+                raise NotFoundError(
+                    f"Thread '{fencing_tid}' not found", details={"thread_id": fencing_tid}
+                )
+            if sender_thread.fencing_token != expected_token:
+                raise FencingError(
+                    f"Thread '{fencing_tid}' fencing token mismatch: "
+                    f"expected {expected_token}, actual {sender_thread.fencing_token}",
+                    details={
+                        "thread_id": fencing_tid,
+                        "expected_token": expected_token,
+                        "actual_token": sender_thread.fencing_token,
+                    },
+                )
+
+        # Filter out any woken Thread that transitioned to archived concurrently before locking.
+        active_routed_tids = [
+            tid
+            for tid in routed_woken_tids
+            if tid in locked_threads and locked_threads[tid].status != "archived"
+        ]
+
+        append_res = await repositories.insert_channel_message_locked(
+            session,
+            channel=channel,
             from_kind=payload.from_actor.kind,
             from_id=payload.from_actor.id,
             from_display_name=payload.from_actor.display_name,
-            to_kind=to_actor.kind,
-            to_id=to_actor.id,
             body_text=payload.content.text,
             origin=payload.origin,
             idempotency_key=payload.idempotency_key,
             causation_id=payload.causation_id,
             correlation_id=payload.correlation_id,
-            target_message_id=payload.target_message_id,
+            mentions=resolved_mentions,
             attachments_json=payload.content.attachments,
             metadata_json=payload.metadata,
-            expected_thread_fencing=payload.expected_thread_fencing,
-            mirror_source_channel_id=payload.mirror_source_channel_id,
             now=now,
         )
-
-        if not append_res.created:
-            return DeliveryResult(
-                message=append_res.message,
-                created=False,
-                mirror_message=append_res.mirror_message,
-            )
-
         primary = append_res.message
-        mirror = append_res.mirror_message
         notifications: list[PostCommitNotification] = [_build_channel_live_frame(primary)]
-        if mirror is not None:
-            notifications.append(_build_channel_live_frame(mirror))
 
-        channel_meta = (
-            await session.execute(
-                select(
-                    col(Channel.resource_group_id),
-                    col(Channel.dispatch_policy),
-                    col(Channel.default_responder),
-                ).where(col(Channel.channel_id) == payload.channel_id)
-            )
-        ).one_or_none()
-        if channel_meta is None:  # pragma: no cover - locked and verified above
-            raise NotFoundError(
-                f"Channel '{payload.channel_id}' not found",
-                details={"channel_id": payload.channel_id},
-            )
-        channel_rg_id, dispatch_policy, default_responder = channel_meta
+        # Resolve credit_pool_group_id for all touched ResourceGroups to update in ascending order.
+        touched_rg_ids = {channel.resource_group_id} | {
+            locked_threads[tid].resource_group_id for tid in active_routed_tids
+        }
+        pool_by_rg: dict[str, str] = {}
+        if touched_rg_ids:
+            rg_pool_rows = (
+                await session.execute(
+                    select(
+                        col(ResourceGroup.resource_group_id),
+                        col(ResourceGroup.credit_pool_group_id),
+                    ).where(col(ResourceGroup.resource_group_id).in_(sorted(touched_rg_ids)))
+                )
+            ).all()
+            pool_by_rg = {rg_id: pool_id for rg_id, pool_id in rg_pool_rows}
 
-        self_thread_id = payload.from_actor.id if payload.from_actor.kind == "thread" else None
-        candidate_threads = await self._resolve_wake_candidates(
-            session,
-            channel_id=payload.channel_id,
-            dispatch_policy=dispatch_policy,
-            default_responder=default_responder,
-            payload=payload,
-            to_actor=to_actor,
-            targeted_thread_id=targeted_thread_id,
-            preloaded_target=preloaded_target,
-            self_thread_id=self_thread_id,
-        )
-
-        # Human ingress resets the channel group's auto-wake credit pool (LD-11).
-        if payload.origin == "user":
-            await repositories.reset_auto_wake_credits(session, channel_rg_id, now=now)
-
-        deliveries: list[InboxDelivery] = []
-        woken_thread_ids: list[str] = []
-        system_notices: list[ChannelMessage] = []
+        blocked_by_tid: dict[str, BlockedThreadInfo] = {}
         budget_hints: dict[str, int] = {}
 
-        for target_thread in candidate_threads:
-            tid = target_thread.thread_id
-            if payload.origin != "user":
+        if payload.origin == "user":
+            distinct_pools = sorted(
+                {pool_by_rg.get(rg_id, rg_id) for rg_id in touched_rg_ids}
+            )
+            for pool_id in distinct_pools:
+                await repositories.reset_auto_wake_credits(session, pool_id, now=now)
+        else:
+            # Decrement credits in ascending credit_pool_group_id order to prevent pool deadlocks.
+            tids_by_pool = sorted(
+                active_routed_tids,
+                key=lambda tid: (
+                    pool_by_rg.get(
+                        locked_threads[tid].resource_group_id,
+                        locked_threads[tid].resource_group_id,
+                    ),
+                    tid,
+                ),
+            )
+            for tid in tids_by_pool:
+                target_rg_id = locked_threads[tid].resource_group_id
                 credit_res = await repositories.decrement_auto_wake_credit(
-                    session, target_thread.resource_group_id, now=now
+                    session, target_rg_id, now=now
                 )
                 if not credit_res.allowed:
-                    reason = credit_res.reason or "auto_wake_exhausted"
-                    notice_res = await repositories.append_channel_message(
-                        session,
-                        channel_id=payload.channel_id,
-                        message_kind="system",
-                        from_kind="system",
-                        from_id="router",
-                        to_kind="channel",
-                        to_id=payload.channel_id,
-                        origin="automation",
-                        causation_id=primary.message_id,
-                        correlation_id=payload.correlation_id,
-                        body_text=f"Auto-wake blocked for thread '{tid}': {reason}",
-                        metadata_json={
-                            "event": reason,
-                            "target_thread_id": tid,
-                            "remaining_credits": credit_res.remaining_credits,
-                            "causation_message_id": primary.message_id,
-                        },
-                        now=now,
+                    blocked_by_tid[tid] = BlockedThreadInfo(
+                        thread_id=tid,
+                        reason=credit_res.reason or "auto_wake_exhausted",
+                        remaining_credits=credit_res.remaining_credits,
                     )
-                    system_notices.append(notice_res.message)
-                    notifications.append(_build_channel_live_frame(notice_res.message))
                     continue
-
                 if (
                     credit_res.remaining_credits is not None
                     and credit_res.remaining_credits <= _LOW_BUDGET_HINT_THRESHOLD
                 ):
                     budget_hints[tid] = credit_res.remaining_credits
 
-            delivery = await repositories.enqueue_inbox_delivery(
+        deliveries: list[InboxDelivery] = []
+        woken_thread_ids: list[str] = []
+        blocked_threads: list[BlockedThreadInfo] = []
+        checked_tombstone_rgs: set[str] = {channel.resource_group_id}
+
+        for tid in active_routed_tids:
+            if tid in blocked_by_tid:
+                blocked_threads.append(blocked_by_tid[tid])
+                continue
+            target_thread = locked_threads[tid]
+            need_tombstone_check = target_thread.resource_group_id not in checked_tombstone_rgs
+            delivery = await repositories.enqueue_inbox_delivery_locked(
                 session,
-                target_thread_id=tid,
+                thread=target_thread,
                 channel_message_id=primary.message_id,
-                delivery_kind="message",
                 input_id=payload.input_id,
                 when=payload.when,
+                check_tombstone=need_tombstone_check,
                 now=now,
             )
+            checked_tombstone_rgs.add(target_thread.resource_group_id)
             deliveries.append(delivery)
             woken_thread_ids.append(tid)
 
@@ -506,8 +633,6 @@ class MessageRouter:
                     },
                 )
             )
-            # In-turn "now"/"interrupt" delivery nudges thread_control_key without
-            # synthesizing ControlSignal(kind="cancel"), which aborts the turn.
             nudge_kind = _CONTROL_NUDGE_BY_WHEN.get(payload.when)
             if nudge_kind is not None:
                 notifications.append(
@@ -526,10 +651,9 @@ class MessageRouter:
         return DeliveryResult(
             message=primary,
             created=True,
-            mirror_message=mirror,
             deliveries=tuple(deliveries),
             woken_thread_ids=tuple(woken_thread_ids),
-            system_notices=tuple(system_notices),
+            blocked_threads=tuple(blocked_threads),
             budget_hints=budget_hints,
             post_commit_events=tuple(notifications),
         )
@@ -542,189 +666,16 @@ class MessageRouter:
         """
         await publish_notifications_best_effort(self._redis, result.post_commit_events)
 
-    def _resolve_recipient(self, payload: DeliverInput) -> tuple[ActorRef, str | None]:
-        """Resolve canonical ``to_actor`` and optional targeted ``thread_id``."""
-        if payload.to_actor is not None:
-            to_actor = payload.to_actor
-            if to_actor.kind == "channel" and to_actor.id != payload.channel_id:
-                raise ConflictError(
-                    f"Recipient channel '{to_actor.id}' does not match "
-                    f"target channel '{payload.channel_id}'",
-                    code="invalid_state",
-                    details={"channel_id": payload.channel_id, "to_id": to_actor.id},
-                )
-            if to_actor.kind == "thread":
-                if payload.target_thread_id is not None and payload.target_thread_id != to_actor.id:
-                    raise ConflictError(
-                        "target_thread_id conflicts with to.id",
-                        code="invalid_state",
-                        details={
-                            "to_id": to_actor.id,
-                            "target_thread_id": payload.target_thread_id,
-                        },
-                    )
-                return to_actor, to_actor.id
-            if payload.target_thread_id is not None:
-                return to_actor, payload.target_thread_id
-            return to_actor, None
-
-        if payload.target_thread_id is not None:
-            return ActorRef(kind="thread", id=payload.target_thread_id), payload.target_thread_id
-        return ActorRef(kind="channel", id=payload.channel_id), None
-
-    async def _validate_targeted_thread(
-        self,
-        session: AsyncSession,
-        *,
-        channel_id: str,
-        target_thread_id: str,
-    ) -> _ThreadTarget:
-        row = (
-            await session.execute(
-                select(
-                    col(Thread.resource_group_id),
-                    col(Thread.channel_id),
-                    col(Thread.profile_id),
-                    col(Thread.status),
-                ).where(col(Thread.thread_id) == target_thread_id)
-            )
-        ).one_or_none()
-        if row is None:
-            raise NotFoundError(
-                f"Thread '{target_thread_id}' not found",
-                details={"thread_id": target_thread_id},
-            )
-        rg_id, thread_channel_id, profile_id, status = row
-        if thread_channel_id != channel_id:
-            raise ConflictError(
-                f"Thread '{target_thread_id}' belongs to Channel '{thread_channel_id}', "
-                f"not '{channel_id}'",
-                code="invalid_state",
-                details={
-                    "thread_id": target_thread_id,
-                    "channel_id": channel_id,
-                    "thread_channel_id": thread_channel_id,
-                },
-            )
-        if status == "archived":
-            raise ConflictError(
-                f"Thread '{target_thread_id}' is archived",
-                code="target_archived",
-                details={"thread_id": target_thread_id},
-            )
-        return _ThreadTarget(
-            thread_id=target_thread_id, resource_group_id=rg_id, profile_id=profile_id
-        )
-
-    async def _resolve_wake_candidates(
-        self,
-        session: AsyncSession,
-        *,
-        channel_id: str,
-        dispatch_policy: str,
-        default_responder: str | None,
-        payload: DeliverInput,
-        to_actor: ActorRef,
-        targeted_thread_id: str | None,
-        preloaded_target: _ThreadTarget | None,
-        self_thread_id: str | None,
-    ) -> list[_ThreadTarget]:
-        """Compute the ordered list of active Threads to wake for this delivery."""
-        if targeted_thread_id is not None:
-            target = preloaded_target or await self._validate_targeted_thread(
-                session,
-                channel_id=channel_id,
-                target_thread_id=targeted_thread_id,
-            )
-            if target.thread_id == self_thread_id:
-                return []
-            return [target]
-
-        if to_actor.kind != "channel":
-            return []
-
-        members = await repositories.list_channel_members(session, channel_id)
-        eligible_roles_by_tid: dict[str, str] = {
-            m.actor_id: m.role
-            for m in members
-            if m.actor_kind == "thread" and m.role in _ELIGIBLE_CHANNEL_WIDE_ROLES
-        }
-        if not eligible_roles_by_tid:
-            return []
-
-        # Use scalar columns so Thread ORM instances are not cached before
-        # enqueue_inbox_delivery acquires FOR UPDATE locks.
-        thread_rows = (
-            await session.execute(
-                select(
-                    col(Thread.thread_id),
-                    col(Thread.resource_group_id),
-                    col(Thread.profile_id),
-                ).where(
-                    col(Thread.thread_id).in_(list(eligible_roles_by_tid.keys())),
-                    col(Thread.channel_id) == channel_id,
-                    col(Thread.status) != "archived",
-                )
-            )
-        ).all()
-        threads_by_id: dict[str, _ThreadTarget] = {
-            tid: _ThreadTarget(thread_id=tid, resource_group_id=rg_id, profile_id=pid)
-            for tid, rg_id, pid in thread_rows
-        }
-        # Preserve member registration order deterministically.
-        ordered_eligible: dict[str, _ThreadTarget] = {
-            m.actor_id: threads_by_id[m.actor_id]
-            for m in members
-            if m.actor_kind == "thread" and m.actor_id in threads_by_id
-        }
-        if not ordered_eligible:
-            return []
-
-        mentioned_tids = _extract_mentions(
-            explicit_mentions=payload.mentions,
-            body_text=payload.content.text,
-            eligible_threads=ordered_eligible,
-            self_thread_id=self_thread_id,
-        )
-
-        if dispatch_policy == "mention_only":
-            if mentioned_tids:
-                return [ordered_eligible[tid] for tid in mentioned_tids]
-            if (
-                payload.origin == "user"
-                and default_responder is not None
-                and default_responder in ordered_eligible
-                and default_responder != self_thread_id
-            ):
-                return [ordered_eligible[default_responder]]
-            return []
-
-        if dispatch_policy == "moderator":
-            sender_is_moderator = (
-                self_thread_id is not None
-                and eligible_roles_by_tid.get(self_thread_id) == "moderator"
-            )
-            if sender_is_moderator and mentioned_tids:
-                return [ordered_eligible[tid] for tid in mentioned_tids]
-            return [
-                thread
-                for tid, thread in ordered_eligible.items()
-                if eligible_roles_by_tid.get(tid) == "moderator" and tid != self_thread_id
-            ]
-
-        if dispatch_policy == "broadcast":
-            return [thread for tid, thread in ordered_eligible.items() if tid != self_thread_id]
-
-        return []
-
 
 __all__ = [
     "ActorRef",
+    "BlockedThreadInfo",
     "DeliverInput",
     "DeliveryResult",
     "MessageContent",
     "MessageRouter",
     "PostCommitNotification",
+    "build_thread_event_notifications",
     "publish_notifications_best_effort",
     "serialize_channel_message",
     "serialize_thread_event",

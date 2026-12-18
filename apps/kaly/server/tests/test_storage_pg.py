@@ -28,7 +28,6 @@ from kaly.storage.models import (
     ControlSignal,
     InboxDelivery,
     Machine,
-    PendingAction,
     ResourceGroup,
     Thread,
     ThreadCheckpoint,
@@ -69,12 +68,16 @@ async def test_schema_contains_all_14_tables_and_partial_indexes(pg_database: Da
         )
 
     assert tables == set(target_metadata.tables.keys())
-    assert len(tables) == 15
+    assert len(tables) == 14
     assert "kaly_snapshots" in tables
+    assert "kaly_pending_actions" not in tables
     expected_special_indexes = {
         "ix_kaly_threads_pending_wake",
         "uq_kaly_tm_one_exec_host_per_thread",
-        "uq_kaly_pending_actions_active_dedup",
+        "ix_kaly_cm_thread",
+        "ix_kaly_cmsg_mentions",
+        "ix_kaly_tev_thread_transcript_seq",
+        "ix_kaly_inbox_thread_status_created",
         "ix_kaly_machines_retired_gc",
         "ix_kaly_threads_running_lease",
         "ix_kaly_cmsg_search_vector",
@@ -139,7 +142,7 @@ def test_alembic_0002_populated_rows_constraints_and_detached_downgrade(pg_url: 
             )
 
         # Upgrade 0001 -> 0002 in-place on populated tables.
-        alembic_command.upgrade(cfg, "head")
+        alembic_command.upgrade(cfg, "0002_machine_opensol_unification")
 
         with sync_engine.begin() as conn:
             rows = {
@@ -239,11 +242,167 @@ def test_alembic_0002_populated_rows_constraints_and_detached_downgrade(pg_url: 
             sync_cleanup.dispose()
 
 
+def test_alembic_0003_populated_rows_upgrade_and_downgrade_roundtrip(pg_url: str) -> None:
+    """Verify 0002 -> 0003 -> 0002 with populated rows, NULL inbox cleanup, & downgrade backfill."""
+    cfg = make_alembic_config(pg_url)
+    alembic_command.downgrade(cfg, "0002_machine_opensol_unification")
+
+    sync_engine = sa.create_engine(pg_url)
+    try:
+        with sync_engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "INSERT INTO kaly_resource_groups "
+                    "(resource_group_id, namespace, status, credit_pool_group_id) "
+                    "VALUES ('rg_mig3', 'ns_mig3', 'active', 'rg_mig3')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO kaly_channels (channel_id, resource_group_id, status) "
+                    "VALUES ('ch_mig3', 'rg_mig3', 'active')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO kaly_threads "
+                    "(thread_id, resource_group_id, channel_id, status, last_consumed_channel_seq) "
+                    "VALUES ('th_mig3', 'rg_mig3', 'ch_mig3', 'idle', 4)"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO kaly_channel_messages "
+                    "(message_id, channel_id, seq, message_kind, from_kind, from_id, "
+                    "to_kind, to_id, origin, body_text) "
+                    "VALUES ('msg_mig3', 'ch_mig3', 1, 'chat', 'user', 'u_1', "
+                    "'channel', 'ch_mig3', 'user', 'hello 0002')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO kaly_inbox_deliveries "
+                    '(delivery_id, target_thread_id, delivery_kind, channel_message_id, '
+                    'action_id, priority, "when", status) VALUES '
+                    "('dlv_mig3_msg', 'th_mig3', 'message', 'msg_mig3', NULL, 0, 'now', "
+                    "'pending'), "
+                    "('dlv_mig3_null', 'th_mig3', 'execute_approved_action', NULL, 'act_1', "
+                    "10, 'now', 'pending')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO kaly_thread_checkpoints "
+                    "(checkpoint_id, thread_id, checkpoint_seq, state, locality, "
+                    "last_consumed_channel_seq, snapshot_payload, harness_type, config_hash) "
+                    "VALUES ('ck_mig3', 'th_mig3', 1, 'complete', 'control_plane', "
+                    "7, '{}', 'pydantic_ai', 'h1')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO kaly_pending_actions "
+                    "(action_id, thread_id, tool_name, args_hash, status) "
+                    "VALUES ('act_1', 'th_mig3', 'shell_run', 'hash1', 'pending')"
+                )
+            )
+
+        # Upgrade 0002 -> 0003 on populated tables.
+        alembic_command.upgrade(cfg, "0003_orthogonal_channel_thread")
+
+        with sync_engine.begin() as conn:
+            insp = sa.inspect(conn)
+            assert "kaly_pending_actions" not in set(insp.get_table_names())
+            assert "allow_cross_group_mount" not in {
+                c["name"] for c in insp.get_columns("kaly_machines")
+            }
+            # NULL channel_message_id inbox row is deleted; non-NULL row survives.
+            dlv_ids = [
+                r[0]
+                for r in conn.execute(
+                    sa.text(
+                        "SELECT delivery_id FROM kaly_inbox_deliveries "
+                        "WHERE target_thread_id = 'th_mig3'"
+                    )
+                ).all()
+            ]
+            assert dlv_ids == ["dlv_mig3_msg"]
+
+            # mentions defaults to '{}' and last_transcript_event_seq preserved value 7.
+            mentions = conn.execute(
+                sa.text(
+                    "SELECT mentions FROM kaly_channel_messages WHERE message_id = 'msg_mig3'"
+                )
+            ).scalar_one()
+            assert mentions == []
+            last_tev = conn.execute(
+                sa.text(
+                    "SELECT last_transcript_event_seq FROM kaly_thread_checkpoints "
+                    "WHERE checkpoint_id = 'ck_mig3'"
+                )
+            ).scalar_one()
+            assert last_tev == 7
+
+        # Verify ck_kaly_cm_thread_fk rejects actor_kind='thread' with NULL thread_id.
+        with sync_engine.connect() as conn:
+            with pytest.raises(IntegrityError):
+                conn.execute(
+                    sa.text(
+                        "INSERT INTO kaly_channel_members "
+                        "(channel_id, actor_kind, actor_id, thread_id, role, auto_wake) "
+                        "VALUES ('ch_mig3', 'thread', 'th_mig3', NULL, 'member', true)"
+                    )
+                )
+                conn.commit()
+            conn.rollback()
+
+        # Downgrade 0003 -> 0002 backfills kaly_threads.channel_id and restores 0002 schema.
+        alembic_command.downgrade(cfg, "0002_machine_opensol_unification")
+        with sync_engine.connect() as conn:
+            insp = sa.inspect(conn)
+            assert "kaly_pending_actions" in set(insp.get_table_names())
+            backfilled_ch = conn.execute(
+                sa.text("SELECT channel_id FROM kaly_threads WHERE thread_id = 'th_mig3'")
+            ).scalar_one()
+            assert backfilled_ch == "ch_mig3"
+            restored_seq = conn.execute(
+                sa.text(
+                    "SELECT last_consumed_channel_seq FROM kaly_thread_checkpoints "
+                    "WHERE checkpoint_id = 'ck_mig3'"
+                )
+            ).scalar_one()
+            assert restored_seq == 7
+    finally:
+        sync_engine.dispose()
+        alembic_command.upgrade(cfg, "head")
+        sync_cleanup = sa.create_engine(pg_url)
+        try:
+            with sync_cleanup.begin() as conn:
+                conn.execute(
+                    sa.text("DELETE FROM kaly_inbox_deliveries WHERE target_thread_id = 'th_mig3'")
+                )
+                conn.execute(
+                    sa.text("DELETE FROM kaly_thread_checkpoints WHERE thread_id = 'th_mig3'")
+                )
+                conn.execute(
+                    sa.text("DELETE FROM kaly_channel_messages WHERE channel_id = 'ch_mig3'")
+                )
+                conn.execute(sa.text("DELETE FROM kaly_threads WHERE thread_id = 'th_mig3'"))
+                conn.execute(sa.text("DELETE FROM kaly_channels WHERE channel_id = 'ch_mig3'"))
+                conn.execute(
+                    sa.text(
+                        "DELETE FROM kaly_resource_groups WHERE resource_group_id = 'rg_mig3'"
+                    )
+                )
+        finally:
+            sync_cleanup.dispose()
+
+
 async def test_db_constraints_enforced_by_postgresql(pg_database: Database) -> None:
     async with pg_database.session() as session:
         rg = await repo.create_resource_group(session, namespace="ns1")
         ch = await repo.create_channel(session, resource_group_id=rg.resource_group_id)
-        th = await repo.create_thread(session, channel_id=ch.channel_id, channel_role="member")
+        th = await repo.create_thread(session, resource_group_id=rg.resource_group_id)
         m1 = await repo.create_machine(
             session,
             resource_group_id=rg.resource_group_id,
@@ -316,136 +475,263 @@ async def test_db_constraints_enforced_by_postgresql(pg_database: Database) -> N
         assert "ck_kaly_chk_locality_host" in str(exc_loc.value)
         await session.rollback()
 
-    # 4. Partial unique index uq_kaly_pending_actions_active_dedup
+    # 4. kaly_channel_members CHECK constraints (role, thread_fk, auto_wake, last_consumed_seq)
     async with pg_database.session() as session:
-        act1 = PendingAction(
-            action_id=new_id("act"),
-            thread_id=th.thread_id,
-            tool_name="shell_run",
-            args_hash="sha256:abc",
-            validated_args={"cmd": "rm -rf /tmp/x"},
-            status="pending",
-        )
-        session.add(act1)
-        await session.flush()
-
-        async with session.begin_nested():
-            session.add(
-                PendingAction(
-                    action_id=new_id("act"),
-                    thread_id=th.thread_id,
-                    tool_name="shell_run",
-                    args_hash="sha256:abc",
-                    validated_args={"cmd": "rm -rf /tmp/x"},
-                    status="pending",
-                )
-            )
-            with pytest.raises(IntegrityError) as exc_dedup:
-                await session.flush()
-            assert "uq_kaly_pending_actions_active_dedup" in str(exc_dedup.value)
-
-        act1.status = "approved"
-        await session.flush()
         session.add(
-            PendingAction(
-                action_id=new_id("act"),
-                thread_id=th.thread_id,
-                tool_name="shell_run",
-                args_hash="sha256:abc",
-                validated_args={"cmd": "rm -rf /tmp/x"},
-                status="pending",
+            ChannelMember(
+                channel_id=ch.channel_id,
+                actor_kind="user",
+                actor_id="alice",
+                thread_id=None,
+                role="member",
+                auto_wake=True,
             )
         )
-        await session.flush()
-        await session.commit()
+        with pytest.raises(IntegrityError) as exc_aw:
+            await session.flush()
+        assert "ck_kaly_cm_auto_wake" in str(exc_aw.value)
+        await session.rollback()
+
+    async with pg_database.session() as session:
+        session.add(
+            ChannelMember(
+                channel_id=ch.channel_id,
+                actor_kind="thread",
+                actor_id=th.thread_id,
+                thread_id=None,
+                role="member",
+                auto_wake=True,
+            )
+        )
+        with pytest.raises(IntegrityError) as exc_fk:
+            await session.flush()
+        assert "ck_kaly_cm_thread_fk" in str(exc_fk.value)
+        await session.rollback()
+
+    async with pg_database.session() as session:
+        session.add(
+            ChannelMember(
+                channel_id=ch.channel_id,
+                actor_kind="thread",
+                actor_id=th.thread_id,
+                thread_id=th.thread_id,
+                role="observer",
+                auto_wake=True,
+            )
+        )
+        with pytest.raises(IntegrityError) as exc_obs_aw:
+            await session.flush()
+        assert "ck_kaly_cm_auto_wake" in str(exc_obs_aw.value)
+        await session.rollback()
 
 
-async def test_thread_creation_immutability_and_explicit_member_registration(
+async def test_orthogonal_mn_channel_members_auto_wake_and_namespace_isolation(
     db_session: AsyncSession,
 ) -> None:
-    implicit_th = await repo.create_thread(db_session, namespace="ns_auto", profile_id="prof_1")
-    assert implicit_th.resource_group_id.startswith("rg_")
-    assert implicit_th.channel_id.startswith("ch_")
-    members = await repo.list_channel_members(db_session, implicit_th.channel_id)
-    assert [(m.actor_kind, m.actor_id, m.role) for m in members] == [
-        ("thread", implicit_th.thread_id, "direct")
-    ]
-
-    other_rg = await repo.create_resource_group(db_session, namespace="ns_auto")
-    with pytest.raises(ConflictError) as exc_info:
-        await repo.create_thread(
-            db_session,
-            resource_group_id=other_rg.resource_group_id,
-            channel_id=implicit_th.channel_id,
-        )
-    assert exc_info.value.code == "invalid_state"
-
-    other_ch = await repo.create_channel(
-        db_session, resource_group_id=implicit_th.resource_group_id
-    )
-    with pytest.raises(ConflictError) as imm_err:
-        await repo.update_thread(
-            db_session, implicit_th.thread_id, channel_id=other_ch.channel_id
-        )
-    assert imm_err.value.code == "immutable_field"
-    await db_session.commit()
-
-
-async def test_upsert_channel_member_roles_and_isolation(db_session: AsyncSession) -> None:
     rg1 = await repo.create_resource_group(db_session, namespace="ns_a")
     rg2 = await repo.create_resource_group(db_session, namespace="ns_a")
     rg_b = await repo.create_resource_group(db_session, namespace="ns_b")
 
-    ch1 = await repo.create_channel(db_session, resource_group_id=rg1.resource_group_id)
+    # Channel seeds zero built-in members; explicit members accepted on create.
+    ch1 = await repo.create_channel(
+        db_session,
+        resource_group_id=rg1.resource_group_id,
+        initial_members=[repo.MemberSpec(actor_kind="user", actor_id="alice", role="member")],
+    )
     ch2 = await repo.create_channel(db_session, resource_group_id=rg2.resource_group_id)
     ch_b = await repo.create_channel(db_session, resource_group_id=rg_b.resource_group_id)
-    th1 = await repo.create_thread(db_session, channel_id=ch1.channel_id, channel_role="direct")
 
-    # Promote direct subagent -> member in its own channel
+    # Standalone Thread with zero channels allowed, plus multi-channel M:N across same-ns RGs!
+    th_standalone = await repo.create_thread(
+        db_session, resource_group_id=rg1.resource_group_id, profile_id="prof_1"
+    )
+    assert await repo.list_thread_channels(db_session, th_standalone.thread_id) == []
+
+    th1 = await repo.create_thread(
+        db_session,
+        resource_group_id=rg1.resource_group_id,
+        channel_memberships=[
+            repo.ChannelMembershipSpec(channel_id=ch1.channel_id, role="member"),
+            repo.ChannelMembershipSpec(channel_id=ch2.channel_id, role="moderator"),
+        ],
+    )
+    th1_channels = await repo.list_thread_channels(db_session, th1.thread_id)
+    assert {(m.channel_id, m.role, m.auto_wake, m.thread_id) for m in th1_channels} == {
+        (ch1.channel_id, "member", True, th1.thread_id),
+        (ch2.channel_id, "moderator", True, th1.thread_id),
+    }
+
+    # Join-from-now: joining a non-empty Channel initializes last_consumed_seq = channel.last_seq.
+    await repo.append_channel_message(
+        db_session,
+        channel_id=ch1.channel_id,
+        from_kind="user",
+        from_id="alice",
+        body_text="msg 1",
+    )
+    await repo.append_channel_message(
+        db_session,
+        channel_id=ch1.channel_id,
+        from_kind="user",
+        from_id="alice",
+        body_text="msg 2",
+    )
+    th_late = await repo.create_thread(db_session, resource_group_id=rg1.resource_group_id)
+    late_mem = await repo.upsert_channel_member(
+        db_session,
+        channel_id=ch1.channel_id,
+        actor_kind="thread",
+        actor_id=th_late.thread_id,
+        role="member",
+    )
+    assert late_mem.last_consumed_seq == 2
+    assert late_mem.auto_wake is True
+
+    # Setting default_responder requires active auto_wake=True member|moderator Thread.
+    await repo.update_channel(db_session, ch1.channel_id, default_responder=th1.thread_id)
+    assert (await repo.get_channel(db_session, ch1.channel_id)).default_responder == th1.thread_id  # type: ignore[union-attr]
+
+    # Negative guards on update_channel(default_responder=...): non-member rejected.
+    with pytest.raises(ConflictError) as err_non_mem:
+        await repo.update_channel(
+            db_session, ch1.channel_id, default_responder=th_standalone.thread_id
+        )
+    assert err_non_mem.value.code == "invalid_state"
+
+    # Disabling auto_wake preserves last_consumed_seq and clears matching default_responder.
+    await repo.advance_member_watermark(
+        db_session,
+        channel_id=ch1.channel_id,
+        thread_id=th1.thread_id,
+        expected_token=th1.fencing_token,
+        last_consumed_seq=5,
+    )
+    muted = await repo.upsert_channel_member(
+        db_session,
+        channel_id=ch1.channel_id,
+        actor_kind="thread",
+        actor_id=th1.thread_id,
+        role="member",
+        auto_wake=False,
+    )
+    assert muted.auto_wake is False
+    assert muted.last_consumed_seq == 5
+    assert (await repo.get_channel(db_session, ch1.channel_id)).default_responder is None  # type: ignore[union-attr]
+
+    # Negative guard: auto_wake=False member cannot be set as default_responder.
+    with pytest.raises(ConflictError) as err_muted_dr:
+        await repo.update_channel(db_session, ch1.channel_id, default_responder=th1.thread_id)
+    assert err_muted_dr.value.code == "invalid_state"
+
+    # Conflict matrix with auto_wake=None:
+    # 1) member(auto_wake=False) -> moderator(auto_wake=None) preserves auto_wake=False & watermark.
+    mod_still_muted = await repo.upsert_channel_member(
+        db_session,
+        channel_id=ch1.channel_id,
+        actor_kind="thread",
+        actor_id=th1.thread_id,
+        role="moderator",
+        auto_wake=None,
+    )
+    assert mod_still_muted.role == "moderator"
+    assert mod_still_muted.auto_wake is False
+    assert mod_still_muted.last_consumed_seq == 5
+
+    # 2) Demoting active default_responder to observer (auto_wake=None) forces auto_wake=False
+    #    and clears default_responder; observer also rejected as default_responder.
+    await repo.upsert_channel_member(
+        db_session,
+        channel_id=ch1.channel_id,
+        actor_kind="thread",
+        actor_id=th1.thread_id,
+        role="member",
+        auto_wake=True,
+    )
+    await repo.update_channel(db_session, ch1.channel_id, default_responder=th1.thread_id)
+    demoted = await repo.upsert_channel_member(
+        db_session,
+        channel_id=ch1.channel_id,
+        actor_kind="thread",
+        actor_id=th1.thread_id,
+        role="observer",
+        auto_wake=None,
+    )
+    assert demoted.role == "observer"
+    assert demoted.auto_wake is False
+    assert demoted.last_consumed_seq == 5
+    assert (await repo.get_channel(db_session, ch1.channel_id)).default_responder is None  # type: ignore[union-attr]
+    with pytest.raises(ConflictError) as err_obs_dr:
+        await repo.update_channel(db_session, ch1.channel_id, default_responder=th1.thread_id)
+    assert err_obs_dr.value.code == "invalid_state"
+
+    # 3) Explicit auto_wake=True on observer raises ValueError.
+    with pytest.raises(ValueError, match="auto_wake"):
+        await repo.upsert_channel_member(
+            db_session,
+            channel_id=ch1.channel_id,
+            actor_kind="thread",
+            actor_id=th1.thread_id,
+            role="observer",
+            auto_wake=True,
+        )
+
+    # 4) Promoting observer -> member with auto_wake=None restores auto_wake=True & keeps watermark.
     promoted = await repo.upsert_channel_member(
         db_session,
         channel_id=ch1.channel_id,
         actor_kind="thread",
         actor_id=th1.thread_id,
         role="member",
+        auto_wake=None,
     )
     assert promoted.role == "member"
+    assert promoted.auto_wake is True
+    assert promoted.last_consumed_seq == 5
 
-    # Cross-channel thread role 'member' forbidden
-    with pytest.raises(ForbiddenError) as err_role:
+    # remove_channel_member clears default_responder when removing the current default_responder.
+    await repo.update_channel(db_session, ch1.channel_id, default_responder=th_late.thread_id)
+    assert (
+        await repo.remove_channel_member(
+            db_session,
+            channel_id=ch1.channel_id,
+            actor_kind="thread",
+            actor_id=th_late.thread_id,
+        )
+        is True
+    )
+    assert (await repo.get_channel(db_session, ch1.channel_id)).default_responder is None  # type: ignore[union-attr]
+
+    # Negative guard: archived thread rejected as default_responder.
+    await repo.archive_thread(db_session, th_late.thread_id)
+    with pytest.raises(ConflictError) as err_arch_dr:
+        await repo.update_channel(db_session, ch1.channel_id, default_responder=th_late.thread_id)
+    assert err_arch_dr.value.code == "invalid_state"
+
+    # Non-thread actor rejects explicit auto_wake=True with ValueError.
+    with pytest.raises(ValueError, match="auto_wake"):
         await repo.upsert_channel_member(
             db_session,
-            channel_id=ch2.channel_id,
-            actor_kind="thread",
-            actor_id=th1.thread_id,
+            channel_id=ch1.channel_id,
+            actor_kind="user",
+            actor_id="bob",
             role="member",
+            auto_wake=True,
         )
-    assert err_role.value.code == "cross_channel_role_forbidden"
 
-    # Same-namespace cross-channel external_sender allowed
-    ext = await repo.upsert_channel_member(
-        db_session,
-        channel_id=ch2.channel_id,
-        actor_kind="thread",
-        actor_id=th1.thread_id,
-        role="external_sender",
-    )
-    assert ext.role == "external_sender"
-
-    # Cross-namespace external_sender forbidden
+    # Cross-namespace Thread join forbidden.
     with pytest.raises(ForbiddenError) as err_ns:
         await repo.upsert_channel_member(
             db_session,
             channel_id=ch_b.channel_id,
             actor_kind="thread",
             actor_id=th1.thread_id,
-            role="external_sender",
+            role="member",
         )
     assert err_ns.value.code == "cross_namespace_forbidden"
     await db_session.commit()
 
 
-async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
+async def test_same_namespace_cross_group_mount_borrower_retire_owner_retire_and_unmount(
     pg_database: Database,
 ) -> None:
     async with pg_database.session() as session:
@@ -453,25 +739,45 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
         rg_borrower = await repo.create_resource_group(session, namespace="tenant_a")
         rg_other_ns = await repo.create_resource_group(session, namespace="tenant_b")
 
-        th_borrower = await repo.create_thread(
-            session, resource_group_id=rg_borrower.resource_group_id, channel_role="member"
-        )
-        th_other_ns = await repo.create_thread(
-            session, resource_group_id=rg_other_ns.resource_group_id, channel_role="member"
-        )
-        m_private = await repo.create_machine(
+        ch_owner = await repo.create_channel(
             session,
             resource_group_id=rg_owner.resource_group_id,
-            backend_type="local",
-            machine_ref="local://priv",
-            allow_cross_group_mount=False,
+            initial_members=[repo.MemberSpec(actor_kind="user", actor_id="owner_u", role="member")],
+        )
+        ch_borrower = await repo.create_channel(
+            session,
+            resource_group_id=rg_borrower.resource_group_id,
+            initial_members=[
+                repo.MemberSpec(actor_kind="user", actor_id="borrower_u", role="member")
+            ],
+        )
+        # Bidirectional cross-RG channel memberships:
+        # - th_owner (rg_owner) joins ch_owner AND ch_borrower
+        # - th_borrower (rg_borrower) joins ch_borrower AND ch_owner
+        th_owner = await repo.create_thread(
+            session,
+            resource_group_id=rg_owner.resource_group_id,
+            channel_memberships=[
+                repo.ChannelMembershipSpec(channel_id=ch_owner.channel_id, role="member"),
+                repo.ChannelMembershipSpec(channel_id=ch_borrower.channel_id, role="member"),
+            ],
+        )
+        th_borrower = await repo.create_thread(
+            session,
+            resource_group_id=rg_borrower.resource_group_id,
+            channel_memberships=[
+                repo.ChannelMembershipSpec(channel_id=ch_borrower.channel_id, role="member"),
+                repo.ChannelMembershipSpec(channel_id=ch_owner.channel_id, role="member"),
+            ],
+        )
+        th_other_ns = await repo.create_thread(
+            session, resource_group_id=rg_other_ns.resource_group_id
         )
         m_shared = await repo.create_machine(
             session,
             resource_group_id=rg_owner.resource_group_id,
             backend_type="e2b",
             machine_ref="e2b://shared",
-            allow_cross_group_mount=True,
         )
         m_borrower_own = await repo.create_machine(
             session,
@@ -480,17 +786,7 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
             machine_ref="docker://b1",
         )
 
-        # Default same-group hard isolation
-        with pytest.raises(ForbiddenError) as err_priv:
-            await repo.mount_machine(
-                session,
-                thread_id=th_borrower.thread_id,
-                machine_id=m_private.machine_id,
-                alias="priv",
-            )
-        assert err_priv.value.code == "cross_group_mount_forbidden"
-
-        # Cross-namespace forbidden even when allow_cross_group_mount=True
+        # Cross-namespace mount is strictly forbidden (namespace is sole isolation boundary).
         with pytest.raises(ForbiddenError) as err_ns:
             await repo.mount_machine(
                 session,
@@ -498,9 +794,16 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
                 machine_id=m_shared.machine_id,
                 alias="cross-ns",
             )
-        assert err_ns.value.code == "cross_group_mount_forbidden"
+        assert err_ns.value.code == "cross_namespace_forbidden"
 
-        # Execution host requires rw
+        # retire_machine enforces expected_namespace when provided.
+        with pytest.raises(ForbiddenError) as err_ret_ns:
+            await repo.retire_machine(
+                session, m_shared.machine_id, expected_namespace="tenant_b"
+            )
+        assert err_ret_ns.value.code == "cross_namespace_forbidden"
+
+        # Execution host requires rw.
         with pytest.raises(ConflictError) as err_ro:
             await repo.mount_machine(
                 session,
@@ -512,7 +815,7 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
             )
         assert err_ro.value.code == "invalid_state"
 
-        # Valid same-namespace cross-group mount + own mount
+        # Same-namespace cross-RG mount works directly with zero opt-in flag.
         await repo.mount_machine(
             session,
             thread_id=th_borrower.thread_id,
@@ -529,8 +832,19 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
             permissions="rw",
         )
 
-        # Borrower thread running when borrower RG retires -> force-cancel & fencing bump
-        await repo.enqueue_inbox_delivery(session, target_thread_id=th_borrower.thread_id)
+        # Borrower thread running when borrower RG retires -> force-cancel & fencing bump.
+        msg_b = await repo.append_channel_message(
+            session,
+            channel_id=ch_borrower.channel_id,
+            from_kind="user",
+            from_id="u_1",
+            body_text="wake borrower",
+        )
+        await repo.enqueue_inbox_delivery(
+            session,
+            target_thread_id=th_borrower.thread_id,
+            channel_message_id=msg_b.message.message_id,
+        )
         claimed = await repo.claim_pending_threads(session, worker_id="w-1", batch_size=5)
         stale_token = claimed[0].fencing_token
 
@@ -541,7 +855,7 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
         assert m_borrower_own.machine_id in retire_borrower.retired_machine_ids
         assert retire_borrower.detached_mount_count == 2
 
-        # P1 #2 regression: stale worker cannot resurrect archived thread via release_lease
+        # Stale worker cannot resurrect archived thread via release_lease.
         with pytest.raises(FencingError):
             await repo.release_lease(
                 session,
@@ -551,7 +865,7 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
             )
         await session.commit()
 
-    # Verify persisted state in a fresh post-commit session
+    # Verify persisted state in a fresh post-commit session.
     async with pg_database.session() as verify:
         persisted_th = await repo.get_thread(verify, th_borrower.thread_id)
         assert persisted_th is not None
@@ -563,6 +877,25 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
         persisted_shared = await repo.get_machine(verify, m_shared.machine_id)
         assert persisted_shared is not None
         assert persisted_shared.status == "active"
+
+        # Cross-RG ChannelMember isolation on borrower RG retirement:
+        # - ch_borrower (owned by retired rg_borrower) detaches ALL Thread rows (including external
+        #   th_owner, which stays idle) while preserving historical non-Thread member rows!
+        # - ch_owner (owned by active rg_owner) stays active with owner_u & th_owner intact and
+        #   retired th_borrower cleanly detached!
+        borrower_ch_members = {
+            (m.actor_kind, m.actor_id)
+            for m in await repo.list_channel_members(verify, ch_borrower.channel_id)
+        }
+        assert borrower_ch_members == {("user", "borrower_u")}
+        owner_ch_members = {
+            (m.actor_kind, m.actor_id)
+            for m in await repo.list_channel_members(verify, ch_owner.channel_id)
+        }
+        assert owner_ch_members == {("user", "owner_u"), ("thread", th_owner.thread_id)}
+        persisted_th_owner = await repo.get_thread(verify, th_owner.thread_id)
+        assert persisted_th_owner is not None
+        assert persisted_th_owner.status == "idle"
 
         signals = (
             (
@@ -579,22 +912,33 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
         assert signals[0].kind == "cancel"
         assert signals[0].payload_json == {"mode": "force", "reason": "retired"}
 
-        # Owner-side retire test + unmount_machine checkpoint invalidation
+        # Owner-side retire test + unmount_machine checkpoint invalidation + cross-RG ChannelMember.
         rg_borrower2 = await repo.create_resource_group(verify, namespace="tenant_a")
-        th_b2 = await repo.create_thread(
-            verify, resource_group_id=rg_borrower2.resource_group_id, channel_role="member"
+        ch_b2 = await repo.create_channel(
+            verify,
+            resource_group_id=rg_borrower2.resource_group_id,
+            initial_members=[repo.MemberSpec(actor_kind="user", actor_id="b2_u", role="member")],
         )
-        th_owner = await repo.create_thread(
-            verify, resource_group_id=rg_owner.resource_group_id, channel_role="member"
+        th_b2 = await repo.create_thread(
+            verify,
+            resource_group_id=rg_borrower2.resource_group_id,
+            channel_memberships=[
+                repo.ChannelMembershipSpec(channel_id=ch_owner.channel_id, role="member"),
+                repo.ChannelMembershipSpec(channel_id=ch_b2.channel_id, role="member"),
+            ],
+        )
+        await repo.upsert_channel_member(
+            verify,
+            channel_id=ch_b2.channel_id,
+            actor_kind="thread",
+            actor_id=th_owner.thread_id,
+            role="member",
         )
         owner_msg = await repo.append_channel_message(
             verify,
-            channel_id=th_owner.channel_id,
-            message_kind="chat",
+            channel_id=ch_owner.channel_id,
             from_kind="user",
             from_id="u_1",
-            to_kind="channel",
-            to_id=th_owner.channel_id,
             body_text="Audit log retained after Stage 2 retire",
         )
         await repo.mount_machine(
@@ -617,7 +961,7 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
             session_dir="/var/lib/kaly/harness-sessions/th_b2",
         )
 
-        # Unmounting invalidates machine_local checkpoint without retiring machine
+        # Unmounting invalidates machine_local checkpoint without retiring machine.
         assert (
             await repo.unmount_machine(
                 verify, thread_id=th_b2.thread_id, machine_id=m_shared.machine_id
@@ -629,7 +973,7 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
         assert unmounted_chk.state == "invalidated"
         assert unmounted_chk.invalidated_reason == "host_machine_detached"
 
-        # Re-mount + create fresh machine_local checkpoint, then retire OWNER RG
+        # Re-mount + create fresh machine_local checkpoint, then retire OWNER RG.
         await repo.mount_machine(
             verify,
             thread_id=th_b2.thread_id,
@@ -651,7 +995,7 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
         assert owner_retire.invalidated_checkpoint_count == 1
         assert m_shared.machine_id in owner_retire.retired_machine_ids
 
-        # Idempotent second call does not fail or double-count
+        # Idempotent second call does not fail or double-count.
         owner_retire_2 = await repo.retire_resource_group(verify, rg_owner.resource_group_id)
         assert owner_retire_2.archived_thread_ids == ()
         assert owner_retire_2.retired_machine_ids == ()
@@ -669,7 +1013,19 @@ async def test_cross_group_mount_borrower_retire_owner_retire_and_unmount(
         b2_after = await repo.get_thread(after, th_b2.thread_id)
         assert b2_after is not None
         assert b2_after.status == "idle"
-        retained = await repo.list_channel_messages(after, th_owner.channel_id)
+        # Owner RG retirement detached th_b2 from retired ch_owner (preserving historical owner_u)
+        # and detached retired th_owner from active ch_b2, leaving ch_b2's own members intact.
+        ch_owner_after = {
+            (m.actor_kind, m.actor_id)
+            for m in await repo.list_channel_members(after, ch_owner.channel_id)
+        }
+        assert ch_owner_after == {("user", "owner_u")}
+        ch_b2_members = {
+            (m.actor_kind, m.actor_id)
+            for m in await repo.list_channel_members(after, ch_b2.channel_id)
+        }
+        assert ch_b2_members == {("user", "b2_u"), ("thread", th_b2.thread_id)}
+        retained = await repo.list_channel_messages(after, ch_owner.channel_id)
         assert [m.message_id for m in retained] == [owner_msg.message.message_id]
 
 
@@ -751,21 +1107,43 @@ async def test_skip_locked_concurrent_claim_fencing_and_reaper(pg_database: Data
     t0 = datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)
     async with pg_database.session() as setup:
         rg = await repo.create_resource_group(setup, now=t0)
+        ch = await repo.create_channel(setup, resource_group_id=rg.resource_group_id, now=t0)
         th1 = await repo.create_thread(setup, resource_group_id=rg.resource_group_id, now=t0)
         th2 = await repo.create_thread(setup, resource_group_id=rg.resource_group_id, now=t0)
         th_live = await repo.create_thread(setup, resource_group_id=rg.resource_group_id, now=t0)
         th_future = await repo.create_thread(setup, resource_group_id=rg.resource_group_id, now=t0)
+        msg = await repo.append_channel_message(
+            setup,
+            channel_id=ch.channel_id,
+            from_kind="user",
+            from_id="u_1",
+            body_text="wake",
+            now=t0 - timedelta(seconds=15),
+        )
+        mid = msg.message.message_id
         await repo.enqueue_inbox_delivery(
-            setup, target_thread_id=th1.thread_id, now=t0 - timedelta(seconds=10)
+            setup,
+            target_thread_id=th1.thread_id,
+            channel_message_id=mid,
+            now=t0 - timedelta(seconds=10),
         )
         await repo.enqueue_inbox_delivery(
-            setup, target_thread_id=th2.thread_id, now=t0 - timedelta(seconds=5)
+            setup,
+            target_thread_id=th2.thread_id,
+            channel_message_id=mid,
+            now=t0 - timedelta(seconds=5),
         )
         await repo.enqueue_inbox_delivery(
-            setup, target_thread_id=th_live.thread_id, now=t0 - timedelta(seconds=3)
+            setup,
+            target_thread_id=th_live.thread_id,
+            channel_message_id=mid,
+            now=t0 - timedelta(seconds=3),
         )
         await repo.enqueue_inbox_delivery(
-            setup, target_thread_id=th_future.thread_id, now=t0 - timedelta(seconds=1)
+            setup,
+            target_thread_id=th_future.thread_id,
+            channel_message_id=mid,
+            now=t0 - timedelta(seconds=1),
         )
         th_future.next_wake_at = t0 + timedelta(minutes=5)
         await setup.commit()
@@ -836,7 +1214,7 @@ async def test_skip_locked_concurrent_claim_fencing_and_reaper(pg_database: Data
         )
         assert renewed_live.lease_expires_at == t0 + timedelta(seconds=130)
 
-        # Stale fencing checks across all fenced operations including append_channel_message
+        # Stale fencing checks across all fenced operations
         with pytest.raises(FencingError):
             await repo.append_thread_event(
                 s, thread_id=th1.thread_id, expected_token=0, event_type="stale_write"
@@ -852,18 +1230,6 @@ async def test_skip_locked_concurrent_claim_fencing_and_reaper(pg_database: Data
                 tool_name="shell_run",
             )
         with pytest.raises(FencingError):
-            await repo.append_channel_message(
-                s,
-                channel_id=th1.channel_id,
-                message_kind="chat",
-                from_kind="thread",
-                from_id=th1.thread_id,
-                to_kind="channel",
-                to_id=th1.channel_id,
-                body_text="stale egress",
-                expected_thread_fencing=(th1.thread_id, 0),
-            )
-        with pytest.raises(FencingError):
             await repo.renew_lease(s, thread_id=th1.thread_id, expected_token=0)
         with pytest.raises(FencingError):
             await repo.release_lease(s, thread_id=th1.thread_id, expected_token=0)
@@ -873,7 +1239,6 @@ async def test_skip_locked_concurrent_claim_fencing_and_reaper(pg_database: Data
             thread_id=th1.thread_id,
             expected_token=1,
             status="idle",
-            last_consumed_channel_seq=7,
             last_config_hash="sha256:abc",
             has_pending_work=False,
             now=t0 + timedelta(seconds=12),
@@ -881,7 +1246,6 @@ async def test_skip_locked_concurrent_claim_fencing_and_reaper(pg_database: Data
         assert released.status == "idle"
         assert released.lease_owner is None
         assert released.lease_expires_at is None
-        assert released.last_consumed_channel_seq == 7
         assert released.last_config_hash == "sha256:abc"
         assert released.has_pending_work is False
         assert released.wake_requested_at is None
@@ -949,8 +1313,20 @@ async def test_anti_loop_credit_pool_clamping_and_cascade_cancel(
     ok = await repo.decrement_auto_wake_credit(db_session, unbounded_rg.resource_group_id)
     assert ok.allowed is True and ok.remaining_credits is None
 
+    ch_unb = await repo.create_channel(db_session, resource_group_id=unbounded_rg.resource_group_id)
     th = await repo.create_thread(db_session, resource_group_id=unbounded_rg.resource_group_id)
-    await repo.enqueue_inbox_delivery(db_session, target_thread_id=th.thread_id)
+    msg_unb = await repo.append_channel_message(
+        db_session,
+        channel_id=ch_unb.channel_id,
+        from_kind="user",
+        from_id="u_1",
+        body_text="go",
+    )
+    await repo.enqueue_inbox_delivery(
+        db_session,
+        target_thread_id=th.thread_id,
+        channel_message_id=msg_unb.message.message_id,
+    )
     await repo.claim_pending_threads(db_session, worker_id="w-1", batch_size=5)
 
     await repo.update_resource_group_credits(
@@ -977,36 +1353,68 @@ async def test_anti_loop_credit_pool_clamping_and_cascade_cancel(
     await db_session.commit()
 
 
-async def test_archive_thread_cascade_and_non_resurrection(pg_database: Database) -> None:
+async def test_archive_channel_and_thread_are_strictly_orthogonal(
+    pg_database: Database,
+) -> None:
     async with pg_database.session() as s:
         rg = await repo.create_resource_group(s)
-        ch = await repo.create_channel(s, resource_group_id=rg.resource_group_id)
-        t1 = await repo.create_thread(s, channel_id=ch.channel_id, channel_role="member")
-        t2 = await repo.create_thread(s, channel_id=ch.channel_id, channel_role="member")
-        await repo.enqueue_inbox_delivery(s, target_thread_id=t2.thread_id)
+        ch = await repo.create_channel(
+            s,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[repo.MemberSpec(actor_kind="user", actor_id="u_1", role="member")],
+        )
+        m1 = await repo.create_machine(
+            s, resource_group_id=rg.resource_group_id, backend_type="docker", machine_ref="d://1"
+        )
+        t1 = await repo.create_thread(
+            s,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repo.ChannelMembershipSpec(channel_id=ch.channel_id)],
+        )
+        t2 = await repo.create_thread(
+            s,
+            resource_group_id=rg.resource_group_id,
+            channel_memberships=[repo.ChannelMembershipSpec(channel_id=ch.channel_id)],
+            machine_mounts=[repo.MachineMountSpec(machine_id=m1.machine_id, alias="ws")],
+        )
+        msg = await repo.append_channel_message(
+            s, channel_id=ch.channel_id, from_kind="user", from_id="u_1", body_text="hi"
+        )
+        await repo.enqueue_inbox_delivery(
+            s, target_thread_id=t2.thread_id, channel_message_id=msg.message.message_id
+        )
         claimed = await repo.claim_pending_threads(s, worker_id="w-1", batch_size=5)
         t2_token = claimed[0].fencing_token
 
-        # Archiving 1st thread with archive_channel_if_last=True keeps Channel active
-        await repo.archive_thread(s, t1.thread_id, archive_channel_if_last=True)
+        # Archiving running Thread t2 force-cancels, detaches its membership & mount,
+        # and NEVER archives or mutates Channel ch.
+        arch_t2 = await repo.archive_thread(s, t2.thread_id)
+        assert arch_t2.cancelled is True
+        assert arch_t2.detached_machine_ids == (m1.machine_id,)
+        with pytest.raises(FencingError):
+            await repo.release_lease(s, thread_id=t2.thread_id, expected_token=t2_token)
         ch_mid = await repo.get_channel(s, ch.channel_id)
         assert ch_mid is not None and ch_mid.status == "active"
 
-        # Archiving last running thread cascades Channel -> archived and fences stale release_lease
-        await repo.archive_thread(s, t2.thread_id, archive_channel_if_last=True)
-        with pytest.raises(FencingError):
-            await repo.release_lease(s, thread_id=t2.thread_id, expected_token=t2_token)
+        # Archiving Channel ch detaches remaining Thread t1 without archiving t1,
+        # and preserves non-Thread member history (user:u_1).
+        arch_ch = await repo.archive_channel(s, ch.channel_id)
+        assert arch_ch.detached_thread_ids == (t1.thread_id,)
         await s.commit()
 
     async with pg_database.session() as verify:
         ch_after = await repo.get_channel(verify, ch.channel_id)
+        t1_after = await repo.get_thread(verify, t1.thread_id)
         t2_after = await repo.get_thread(verify, t2.thread_id)
         assert ch_after is not None and ch_after.status == "archived"
+        assert t1_after is not None and t1_after.status == "idle"
         assert t2_after is not None and t2_after.status == "archived"
         assert t2_after.lease_owner is None
+        remaining_members = await repo.list_channel_members(verify, ch.channel_id)
+        assert [(m.actor_kind, m.actor_id) for m in remaining_members] == [("user", "u_1")]
 
 
-async def test_messaging_mirror_fts_and_full_stage3_purge(pg_database: Database) -> None:
+async def test_messaging_mentions_fts_and_full_stage3_purge(pg_database: Database) -> None:
     t_tomb = datetime(2026, 12, 16, 14, 0, 0, tzinfo=UTC)
     async with pg_database.session() as s:
         rg1 = await repo.create_resource_group(s, namespace="ns_search")
@@ -1015,123 +1423,96 @@ async def test_messaging_mirror_fts_and_full_stage3_purge(pg_database: Database)
 
         ch1 = await repo.create_channel(s, resource_group_id=rg1.resource_group_id)
         ch2 = await repo.create_channel(s, resource_group_id=rg2.resource_group_id)
-        ch_other = await repo.create_channel(s, resource_group_id=rg_other.resource_group_id)
+        await repo.create_channel(s, resource_group_id=rg_other.resource_group_id)
 
-        # Idempotent append + monotonic seq
+        # Idempotent append + monotonic seq + persisted mentions array
         res1 = await repo.append_channel_message(
             s,
             channel_id=ch1.channel_id,
-            message_kind="chat",
             from_kind="user",
             from_id="u_1",
-            to_kind="channel",
-            to_id=ch1.channel_id,
+            mentions=["thread:th_a", "user:alice"],
             body_text="Deploy PostgreSQL cluster using pgvector",
             idempotency_key="idem-001",
         )
         assert res1.created is True and res1.message.seq == 1
+        assert res1.message.mentions == ["thread:th_a", "user:alice"]
 
         res1_dup = await repo.append_channel_message(
             s,
             channel_id=ch1.channel_id,
-            message_kind="chat",
             from_kind="user",
             from_id="u_1",
-            to_kind="channel",
-            to_id=ch1.channel_id,
+            mentions=["thread:th_a", "user:alice"],
             body_text="Deploy PostgreSQL cluster using pgvector",
             idempotency_key="idem-001",
         )
         assert res1_dup.created is False
         assert res1_dup.message.message_id == res1.message.message_id
 
-        # Cross-channel mirror writes zero-local-wake actor_signal in source channel
-        mirrored = await repo.append_channel_message(
+        res2 = await repo.append_channel_message(
             s,
             channel_id=ch2.channel_id,
-            message_kind="actor_signal",
             from_kind="thread",
             from_id="th_src",
-            to_kind="channel",
-            to_id=ch2.channel_id,
-            body_text="Secret internal delegation prompt for PostgreSQL migration",
+            mentions=["user:bob"],
+            body_text="PostgreSQL migration plan ready",
             origin="automation",
-            mirror_source_channel_id=ch1.channel_id,
         )
-        assert mirrored.created is True and mirrored.message.seq == 1
-        assert mirrored.mirror_message is not None
-        assert mirrored.mirror_message.channel_id == ch1.channel_id
-        assert mirrored.mirror_message.seq == 2
-        assert mirrored.mirror_message.message_kind == "actor_signal"
-        assert mirrored.mirror_message.target_message_id == mirrored.message.message_id
-        assert mirrored.mirror_message.metadata_json["outbound_mirror"] is True
+        assert res2.created is True and res2.message.seq == 1
 
-        # list_channel_messages enforces message_kinds filter & fail-closed empty list
-        chat_only = await repo.list_channel_messages(s, ch1.channel_id, message_kinds=["chat"])
-        assert [m.message_id for m in chat_only] == [res1.message.message_id]
-        assert await repo.list_channel_messages(s, ch1.channel_id, message_kinds=[]) == []
+        # list_channel_messages supports GIN-backed mentioned_actor filtering.
+        alice_only = await repo.list_channel_messages(
+            s, ch1.channel_id, mentioned_actor="user:alice"
+        )
+        assert [m.message_id for m in alice_only] == [res1.message.message_id]
+        assert (
+            await repo.list_channel_messages(s, ch1.channel_id, mentioned_actor="user:nobody")
+            == []
+        )
 
-        # Cross-namespace mirror rejected
-        with pytest.raises(ForbiddenError) as err_xns:
-            await repo.append_channel_message(
-                s,
-                channel_id=ch_other.channel_id,
-                message_kind="actor_signal",
-                from_kind="thread",
-                from_id="th_src",
-                to_kind="channel",
-                to_id=ch_other.channel_id,
-                body_text="Cross namespace",
-                mirror_source_channel_id=ch1.channel_id,
-            )
-        assert err_xns.value.code == "cross_namespace_forbidden"
-
-        # Scoped FTS: empty message_kinds or missing scope fail closed
-        with pytest.raises(ForbiddenError) as err_mk:
-            await repo.search_channel_messages(
-                s,
-                query="PostgreSQL",
-                message_kinds=[],
-                resource_group_ids=[rg1.resource_group_id],
-            )
-        assert err_mk.value.code == "invalid_message_kinds"
-
+        # Scoped FTS fails closed without scope and supports mentioned_actor filtering.
         with pytest.raises(ForbiddenError) as err_scope:
-            await repo.search_channel_messages(s, query="PostgreSQL", message_kinds=["chat"])
+            await repo.search_channel_messages(s, query="PostgreSQL")
         assert err_scope.value.code == "missing_search_scope"
 
-        chat_hits = await repo.search_channel_messages(
+        all_hits = await repo.search_channel_messages(
             s,
             query="PostgreSQL",
-            message_kinds=["chat"],
             resource_group_ids=[rg1.resource_group_id, rg2.resource_group_id],
         )
-        assert [m.message_id for m in chat_hits] == [res1.message.message_id]
+        assert {m.message_id for m in all_hits} == {
+            res1.message.message_id,
+            res2.message.message_id,
+        }
 
-        rg2_hits = await repo.search_channel_messages(
+        bob_hits = await repo.search_channel_messages(
             s,
             query="PostgreSQL",
-            message_kinds=["chat", "actor_signal"],
-            resource_group_ids=[rg2.resource_group_id],
+            resource_group_ids=[rg1.resource_group_id, rg2.resource_group_id],
+            mentioned_actor="user:bob",
         )
-        assert [m.message_id for m in rg2_hits] == [mirrored.message.message_id]
+        assert [m.message_id for m in bob_hits] == [res2.message.message_id]
 
-        # Prepare cross-channel external_sender + shared machine borrowed by rg2's thread
-        th1 = await repo.create_thread(s, channel_id=ch1.channel_id, channel_role="member")
-        th2 = await repo.create_thread(s, channel_id=ch2.channel_id, channel_role="member")
-        await repo.upsert_channel_member(
+        # Prepare cross-RG M:N membership + shared machine borrowed by rg2's thread.
+        th1 = await repo.create_thread(
             s,
-            channel_id=ch2.channel_id,
-            actor_kind="thread",
-            actor_id=th1.thread_id,
-            role="external_sender",
+            resource_group_id=rg1.resource_group_id,
+            channel_memberships=[
+                repo.ChannelMembershipSpec(channel_id=ch1.channel_id),
+                repo.ChannelMembershipSpec(channel_id=ch2.channel_id),
+            ],
+        )
+        th2 = await repo.create_thread(
+            s,
+            resource_group_id=rg2.resource_group_id,
+            channel_memberships=[repo.ChannelMembershipSpec(channel_id=ch2.channel_id)],
         )
         m_rg1 = await repo.create_machine(
             s,
             resource_group_id=rg1.resource_group_id,
             backend_type="docker",
             machine_ref="docker://rg1-shared",
-            allow_cross_group_mount=True,
         )
         await repo.mount_machine(
             s,
@@ -1153,28 +1534,27 @@ async def test_messaging_mirror_fts_and_full_stage3_purge(pg_database: Database)
             s, target_thread_id=th1.thread_id, channel_message_id=res1.message.message_id
         )
 
-        # Archiving ch2 blocks further writes with channel_retired
-        await repo.archive_channel(s, ch2.channel_id)
+        # Archiving an independent channel blocks further writes with channel_retired
+        # (keeping ch2 active so purge_tombstoned_scope(rg1) genuinely deletes cross-RG (ch2, th1)).
+        ch_arch = await repo.create_channel(s, resource_group_id=rg2.resource_group_id)
+        await repo.archive_channel(s, ch_arch.channel_id)
         with pytest.raises(ConflictError) as retired_err:
             await repo.append_channel_message(
                 s,
-                channel_id=ch2.channel_id,
-                message_kind="chat",
+                channel_id=ch_arch.channel_id,
                 from_kind="user",
                 from_id="u_1",
-                to_kind="channel",
-                to_id=ch2.channel_id,
                 body_text="Too late",
             )
         assert retired_err.value.code == "channel_retired"
 
-        # Purging without an existing tombstone fails with NotFoundError
+        # Purging without an existing tombstone fails with NotFoundError.
         with pytest.raises(NotFoundError):
             await repo.purge_tombstoned_scope(
                 s, scope_type="resource_group", scope_id=rg1.resource_group_id
             )
 
-        # Duplicate create_tombstone preserves original reason and created_at
+        # Duplicate create_tombstone preserves original reason and created_at.
         tomb1 = await repo.create_tombstone(
             s,
             scope_type="resource_group",
@@ -1196,11 +1576,8 @@ async def test_messaging_mirror_fts_and_full_stage3_purge(pg_database: Database)
             await repo.append_channel_message(
                 s,
                 channel_id=ch1.channel_id,
-                message_kind="chat",
                 from_kind="user",
                 from_id="u_1",
-                to_kind="channel",
-                to_id=ch1.channel_id,
                 body_text="Should fail",
             )
         assert tomb_err.value.code == "tombstoned"
@@ -1215,9 +1592,9 @@ async def test_messaging_mirror_fts_and_full_stage3_purge(pg_database: Database)
         assert counts["channels"] == 1
         assert counts["threads"] == 1
         assert counts["machines"] == 1
-        assert counts["channel_messages"] == 2
+        assert counts["channel_messages"] == 1
         assert counts["inbox_deliveries"] == 1
-        # Both ch1's own member row AND th1's cross-channel external_sender row on ch2 deleted!
+        # Deletes BOTH (ch1, th1) and cross-RG (ch2, th1) while preserving (ch2, th2).
         assert counts["channel_members"] == 2
         await s.commit()
 
@@ -1234,52 +1611,76 @@ async def test_messaging_mirror_fts_and_full_stage3_purge(pg_database: Database)
                 select(InboxDelivery).where(col(InboxDelivery.target_thread_id) == th1.thread_id)
             )
         ).scalars().all() == []
-        # Cross-channel external_sender row for purged th1 on surviving ch2 is gone!
         dangling_members = (
             (
                 await verify.execute(
-                    select(ChannelMember).where(
-                        col(ChannelMember.actor_kind) == "thread",
-                        col(ChannelMember.actor_id) == th1.thread_id,
-                    )
+                    select(ChannelMember).where(col(ChannelMember.thread_id) == th1.thread_id)
                 )
             )
             .scalars()
             .all()
         )
         assert dangling_members == []
+        ch2_remaining = await repo.list_channel_members(verify, ch2.channel_id)
+        assert [(m.actor_kind, m.actor_id) for m in ch2_remaining] == [("thread", th2.thread_id)]
 
-        # External thread th2's machine_local checkpoint referencing purged m_rg1 was invalidated
+        # External thread th2's machine_local checkpoint referencing purged m_rg1 was invalidated.
         th2_chk = await repo.get_latest_checkpoint(verify, th2.thread_id)
         assert th2_chk is not None
         assert th2_chk.state == "invalidated"
         assert th2_chk.invalidated_reason == "host_machine_purged"
         assert th2_chk.host_machine_id is None
 
-        # Tombstone records purged_at timestamp
+        # Tombstone records purged_at timestamp.
         tomb_after = await verify.get(Tombstone, ("resource_group", rg1.resource_group_id))
         assert tomb_after is not None
         assert tomb_after.purged_at == t_tomb + timedelta(minutes=10)
 
-        # Unrelated RG in another namespace remains untouched
+        # Unrelated RG in another namespace remains untouched.
         assert await verify.get(ResourceGroup, rg_other.resource_group_id) is not None
 
 
-async def test_pending_action_dedup_inbox_control_and_namespace_purge(
+async def test_inbox_fifo_control_and_namespace_purge(
     pg_database: Database,
 ) -> None:
+    t0 = datetime(2026, 12, 16, 15, 0, 0, tzinfo=UTC)
     async with pg_database.session() as s:
-        rg = await repo.create_resource_group(s, namespace="ns_purge_all")
-        th = await repo.create_thread(s, resource_group_id=rg.resource_group_id)
+        rg = await repo.create_resource_group(s, namespace="ns_purge_all", now=t0)
+        ch = await repo.create_channel(s, resource_group_id=rg.resource_group_id, now=t0)
+        th = await repo.create_thread(s, resource_group_id=rg.resource_group_id, now=t0)
+        m1 = await repo.append_channel_message(
+            s, channel_id=ch.channel_id, from_kind="user", from_id="u_1", body_text="m1", now=t0
+        )
+        m2 = await repo.append_channel_message(
+            s, channel_id=ch.channel_id, from_kind="user", from_id="u_1", body_text="m2", now=t0
+        )
+        m3 = await repo.append_channel_message(
+            s, channel_id=ch.channel_id, from_kind="user", from_id="u_1", body_text="m3", now=t0
+        )
+        m4 = await repo.append_channel_message(
+            s, channel_id=ch.channel_id, from_kind="user", from_id="u_1", body_text="m4", now=t0
+        )
 
         await repo.enqueue_inbox_delivery(
-            s, target_thread_id=th.thread_id, input_id="in_withdraw", priority=1
+            s,
+            target_thread_id=th.thread_id,
+            channel_message_id=m1.message.message_id,
+            input_id="in_withdraw",
+            now=t0,
         )
-        dlv_low = await repo.enqueue_inbox_delivery(
-            s, target_thread_id=th.thread_id, input_id="in_low", priority=1
+        dlv_first = await repo.enqueue_inbox_delivery(
+            s,
+            target_thread_id=th.thread_id,
+            channel_message_id=m2.message.message_id,
+            input_id="in_first",
+            now=t0 + timedelta(seconds=1),
         )
-        dlv_high = await repo.enqueue_inbox_delivery(
-            s, target_thread_id=th.thread_id, input_id="in_high", priority=10
+        dlv_second = await repo.enqueue_inbox_delivery(
+            s,
+            target_thread_id=th.thread_id,
+            channel_message_id=m3.message.message_id,
+            input_id="in_second",
+            now=t0 + timedelta(seconds=2),
         )
         assert (
             await repo.withdraw_inbox_delivery(
@@ -1288,16 +1689,22 @@ async def test_pending_action_dedup_inbox_control_and_namespace_purge(
             == 1
         )
 
-        claimed = await repo.claim_pending_threads(s, worker_id="w-1", batch_size=5)
+        claimed = await repo.claim_pending_threads(s, worker_id="w-1", batch_size=5, now=t0)
         token = claimed[0].fencing_token
 
         consumed = await repo.consume_inbox_deliveries(
             s, thread_id=th.thread_id, expected_token=token
         )
-        # Higher priority consumed first (priority DESC, created_at ASC)
-        assert [d.delivery_id for d in consumed] == [dlv_high.delivery_id, dlv_low.delivery_id]
+        # Strictly FIFO ordered by created_at ASC.
+        assert [d.delivery_id for d in consumed] == [dlv_first.delivery_id, dlv_second.delivery_id]
 
-        await repo.enqueue_inbox_delivery(s, target_thread_id=th.thread_id, input_id="in_drop")
+        await repo.enqueue_inbox_delivery(
+            s,
+            target_thread_id=th.thread_id,
+            channel_message_id=m4.message.message_id,
+            input_id="in_drop",
+            now=t0 + timedelta(seconds=3),
+        )
         dropped = await repo.drop_pending_deliveries(
             s,
             thread_id=th.thread_id,
@@ -1316,38 +1723,6 @@ async def test_pending_action_dedup_inbox_control_and_namespace_purge(
         )
         assert len(sigs) == 1 and sigs[0].status == "consumed"
 
-        act1, created1 = await repo.create_or_get_pending_action(
-            s,
-            thread_id=th.thread_id,
-            expected_token=token,
-            tool_name="delete_db",
-            args_hash="sha256:same",
-            validated_args={"db": "prod"},
-        )
-        act2, created2 = await repo.create_or_get_pending_action(
-            s,
-            thread_id=th.thread_id,
-            expected_token=token,
-            tool_name="delete_db",
-            args_hash="sha256:same",
-            validated_args={"db": "prod"},
-        )
-        assert created1 is True and created2 is False
-        assert act2.action_id == act1.action_id
-
-        resolved = await repo.resolve_pending_action(
-            s,
-            action_id=act1.action_id,
-            status="approved",
-            override_args={"db": "staging"},
-            answered_by="admin_1",
-            expected_token=token,
-        )
-        assert resolved.status == "approved"
-        assert resolved.override_args == {"db": "staging"}
-        assert resolved.answered_by == "admin_1"
-        assert resolved.resolved_at is not None
-
         await repo.create_tombstone(
             s, scope_type="namespace", scope_id="ns_purge_all", reason="tenant_deleted"
         )
@@ -1359,7 +1734,6 @@ async def test_pending_action_dedup_inbox_control_and_namespace_purge(
         )
         assert purge_counts["resource_groups"] == 1
         assert purge_counts["threads"] == 1
-        assert purge_counts["pending_actions"] == 1
         assert purge_counts["control_signals"] == 1
         assert purge_counts["inbox_deliveries"] == 4
         await s.commit()

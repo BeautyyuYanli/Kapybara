@@ -76,7 +76,6 @@ const createSourceSnapshotId = ref("");
 const createSourceMachineId = ref("");
 const createSourceFidelity = ref<RequestedForkFidelity>("auto");
 const createAccessMode = ref<MachineAccessMode>("concurrent");
-const createAllowCrossGroup = ref(false);
 const createKeepAwake = ref("");
 const creatingMachine = ref(false);
 const createError = ref<string | null>(null);
@@ -375,7 +374,6 @@ function openCreateModal(): void {
   createBackendTouched.value = false;
   selectedProfileId.value = machineProfiles.value[0]?.id ?? "";
   createAccessMode.value = "concurrent";
-  createAllowCrossGroup.value = false;
   createKeepAwake.value = "";
   createSourceMachineId.value = "";
   createSourceFidelity.value = "auto";
@@ -455,7 +453,6 @@ async function submitCreateMachine(): Promise<void> {
       ownership_mode: createOwnershipMode.value,
       ...(source ? { source } : {}),
       access_mode: createAccessMode.value,
-      allow_cross_group_mount: createAllowCrossGroup.value,
       ...(keepAwakeVal !== null ? { keep_awake_seconds: keepAwakeVal } : {}),
       ...(createOptions ? { options: createOptions } : {}),
     });
@@ -700,9 +697,6 @@ async function confirmRetireMachine(): Promise<void> {
               <span class="badge">{{ machine.backend_type }}</span>
               <span class="badge badge-info">{{ machine.ownership_mode }}</span>
               <span class="badge">{{ machine.access_mode }}</span>
-              <span v-if="machine.allow_cross_group_mount" class="badge badge-info">
-                cross-group
-              </span>
             </div>
             <div class="bookmark-meta">
               sleep={{ machine.capabilities?.sleep_behavior ?? "never" }} · fork={{
@@ -812,10 +806,8 @@ async function confirmRetireMachine(): Promise<void> {
                 <code class="mono">{{ selectedMachine.base_snapshot_id ?? "(none)" }}</code>
               </div>
               <div>
-                <span class="muted">access_mode / cross_group:</span>
-                <code class="mono">
-                  {{ selectedMachine.access_mode }} / {{ String(selectedMachine.allow_cross_group_mount) }}
-                </code>
+                <span class="muted">access_mode:</span>
+                <code class="mono">{{ selectedMachine.access_mode }}</code>
               </div>
               <div>
                 <span class="muted">awake_until:</span>
@@ -1279,11 +1271,6 @@ async function confirmRetireMachine(): Promise<void> {
           />
         </div>
       </div>
-
-      <label class="checkbox-row">
-        <input v-model="createAllowCrossGroup" type="checkbox" />
-        allow_cross_group_mount (explicit same-namespace sharing)
-      </label>
 
       <div v-if="createError" class="error-text">{{ createError }}</div>
 

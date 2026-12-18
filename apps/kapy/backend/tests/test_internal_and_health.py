@@ -283,6 +283,19 @@ def test_wake_admission_full_decision_matrix(
         assert admit_nokey.status_code == 200
         assert admit_nokey.json()["ephemeral_credentials"]["api_key"] is None
 
+        # Removed legacy purpose="approved_action" -> 422 validation error.
+        r_legacy_purpose = client.post(
+            "/internal/kaly/wake-admission",
+            json={
+                "resource_group_id": "rg_1",
+                "thread_id": "th_1",
+                "profile_id": agent["id"],
+                "purpose": "approved_action",
+            },
+            headers=internal_headers,
+        )
+        assert r_legacy_purpose.status_code == 422
+
         # Archived agent -> 403 agent_archived.
         client.patch(f"/api/agents/{agent['id']}", json={"status": "archived"})
         r_archived = client.post(
@@ -291,7 +304,7 @@ def test_wake_admission_full_decision_matrix(
                 "resource_group_id": "rg_1",
                 "thread_id": "th_1",
                 "profile_id": agent["id"],
-                "purpose": "approved_action",
+                "purpose": "renew",
             },
             headers=internal_headers,
         )

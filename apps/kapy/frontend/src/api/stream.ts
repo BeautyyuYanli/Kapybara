@@ -26,7 +26,6 @@ import { reactive, ref, type Ref } from "vue";
 import { getWebToken, requireAuth } from "./auth";
 import type {
   ClientStreamFrame,
-  MessageKind,
   ServerStreamFrame,
   StreamEphemeralDeltaFrame,
   StreamErrorFrame,
@@ -82,8 +81,6 @@ export interface SubscribeOptions {
   includeEphemeral?: boolean;
   /** Subscribe to per-turn attached thread execution steps (defaults to `true`). */
   includeExecutionSteps?: boolean;
-  /** Optional `message_kinds` filter forwarded on `subscribe` when non-empty. */
-  messageKinds?: MessageKind[];
 }
 
 /**
@@ -184,7 +181,6 @@ function extractDeltaText(delta: string | Record<string, unknown>): string {
 interface InternalSubscription {
   includeEphemeral: boolean;
   includeExecutionSteps: boolean;
-  messageKinds?: MessageKind[];
   eventsBySeq: Map<number, StreamDurableRecord>;
   stepsByKey: Map<string, ExecutionStepRecord>;
   draftsByKey: Map<string, EphemeralDraft>;
@@ -341,7 +337,6 @@ export class KapyStreamClient {
     const entry: InternalSubscription = {
       includeEphemeral: options.includeEphemeral ?? true,
       includeExecutionSteps: options.includeExecutionSteps ?? true,
-      messageKinds: options.messageKinds ? [...options.messageKinds] : undefined,
       eventsBySeq: new Map(),
       stepsByKey: new Map(),
       draftsByKey: new Map(),
@@ -467,9 +462,6 @@ export class KapyStreamClient {
       after_seq: entry.state.lastSeq,
       include_ephemeral: entry.includeEphemeral,
       include_execution_steps: entry.includeExecutionSteps,
-      ...(entry.messageKinds && entry.messageKinds.length > 0
-        ? { message_kinds: entry.messageKinds }
-        : {}),
     };
     this.sendFrame(frame);
   }

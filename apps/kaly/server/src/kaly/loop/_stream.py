@@ -5,45 +5,49 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from kaly.egress.gate import EgressGate, FirstLineFilterState, TurnStreamFilter
-from kaly.egress.router import ActorRef
+from kaly.egress.router import publish_notifications_best_effort
 from kaly.spi.protocols import TelemetrySink
 from kaly.storage import repositories
 from kaly.storage.db import Database
 from kaly.storage.errors import ConflictError, FencingError
-from kaly.storage.models import Machine
-from kaly.storage.redis import RedisClient, channel_stream_key, thread_events_key
+from kaly.storage.models import Machine, Thread
+from kaly.storage.redis import RedisClient, thread_events_key
+
+from .checkpoint import ingest_inbox_deliveries
 
 logger = logging.getLogger(__name__)
 
 
 class DeltaCoalescer:
-    """Coalesce authorized text deltas before emitting via ``EgressGate.emit_text_delta``."""
+    """Coalesce authorized text deltas and resolve the target Channel dynamically on flush."""
 
     def __init__(
         self,
         *,
         egress_gate: EgressGate,
-        channel_id: str,
+        channel_id_resolver: Callable[[], str | None],
         thread_id: str,
         turn_id: str,
         flush_interval_seconds: float = 0.08,
         flush_max_chars: int = 4096,
     ) -> None:
         self._egress_gate = egress_gate
-        self._channel_id = channel_id
+        self._channel_id_resolver = channel_id_resolver
         self._thread_id = thread_id
         self._turn_id = turn_id
         self._interval = max(0.01, flush_interval_seconds)
         self._max_chars = max(1, flush_max_chars)
         self._buf: list[str] = []
         self._buffered_chars = 0
-        self._last_flush = time.monotonic()
+        # Start at 0.0 so the first authorized text delta flushes immediately (0ms TTFT
+        # and instant Channel registration in EgressGate before any rapid abort_turn).
+        self._last_flush = 0.0
         self._emitted_any = False
 
     @property
@@ -75,13 +79,16 @@ class DeltaCoalescer:
             and (now - self._last_flush) < self._interval
         ):
             return
+        channel_id = self._channel_id_resolver()
         joined = "".join(self._buf)
         self._buf.clear()
         self._buffered_chars = 0
         self._last_flush = now
+        if not channel_id:
+            return
         self._emitted_any = True
         await self._egress_gate.emit_text_delta(
-            self._channel_id,
+            channel_id,
             self._thread_id,
             self._turn_id,
             joined,
@@ -101,7 +108,7 @@ async def publish_thinking_delta(
     text: str,
     part_index: int = 0,
 ) -> None:
-    """Publish an ephemeral ``thinking_delta`` onto ``thread_events_key(thread_id)``."""
+    """Publish an ephemeral ``thinking_delta`` strictly onto ``thread_events_key(thread_id)``."""
     if not text or redis is None:
         return
     with contextlib.suppress(Exception):
@@ -113,32 +120,6 @@ async def publish_thinking_delta(
                 "turn_id": turn_id,
                 "part_index": part_index,
                 "delta": {"kind": "thinking_delta", "text": text},
-            },
-        )
-
-
-async def publish_draft_reset(
-    redis: RedisClient | None,
-    *,
-    channel_id: str,
-    thread_id: str,
-    turn_id: str,
-    reason: str,
-    part_index: int = 0,
-) -> None:
-    """Signal live Channel subscribers to discard uncommitted streamed text for ``turn_id``."""
-    if redis is None:
-        return
-    with contextlib.suppress(Exception):
-        await redis.publish_json(
-            channel_stream_key(channel_id),
-            {
-                "type": "ephemeral_delta",
-                "channel_id": channel_id,
-                "thread_id": thread_id,
-                "turn_id": turn_id,
-                "part_index": part_index,
-                "delta": {"kind": "draft_reset", "reason": reason},
             },
         )
 
@@ -171,14 +152,12 @@ async def finalize_turn_stream_filter(
     database: Database,
     egress_gate: EgressGate,
     stream_filter: TurnStreamFilter,
-    channel_id: str,
     thread_id: str,
     fencing_token: int,
     turn_id: str,
-    default_target: ActorRef | None,
     causation_message_id: str | None = None,
     coalescer: DeltaCoalescer | None = None,
-    authorized_target_keys: Sequence[str] | None = None,
+    authorized_channel_ids: Sequence[str] | None = None,
 ) -> EgressFinalizationResult:
     """Flush ``stream_filter``, commit authorized text, suppress ``DONE``, or stage a draft."""
     tail = stream_filter.finish()
@@ -186,22 +165,22 @@ async def finalize_turn_stream_filter(
         if tail:
             await coalescer.append(tail)
         await coalescer.flush(force=True)
-    elif tail:
-        await egress_gate.emit_text_delta(channel_id, thread_id, turn_id, tail)
+    elif tail and stream_filter.target_channel_id is not None:
+        await egress_gate.emit_text_delta(
+            stream_filter.target_channel_id, thread_id, turn_id, tail
+        )
 
     if stream_filter.state == FirstLineFilterState.STREAMING_AUTHORIZED:
-        target = stream_filter.target or default_target
-        assert target is not None
+        target_channel_id = stream_filter.target_channel_id
+        assert target_channel_id is not None
         async with database.session() as session:
             commit_res = await egress_gate.commit_chat_message(
                 session,
-                channel_id=channel_id,
+                target_channel_id=target_channel_id,
                 thread_id=thread_id,
                 turn_id=turn_id,
-                content=stream_filter.body,
-                to_kind=target.kind,
-                to_id=target.id,
                 expected_token=fencing_token,
+                content=stream_filter.body,
                 causation_id=causation_message_id,
                 auto_commit=True,
             )
@@ -213,7 +192,6 @@ async def finalize_turn_stream_filter(
     if stream_filter.state == FirstLineFilterState.SILENT_SUPPRESS:
         return EgressFinalizationResult(action="suppressed")
 
-    # VIOLATION_HOLD: capture reason BEFORE callers reset stream_filter.
     violation_reason = stream_filter.violation_reason
     staged = egress_gate.stage_draft(
         turn_id,
@@ -232,12 +210,12 @@ async def finalize_turn_stream_filter(
             f"Your previous response lacked a valid addressing header "
             f"(reason: {effective_reason}). "
             f"It was staged as draft_id={staged.draft_id} and NOT delivered. "
-            f"Call deliver_draft(draft_id='{staged.draft_id}', to='<target>') "
+            f"Call deliver_draft(draft_id='{staged.draft_id}', to='channel:<id>') "
             f"or discard_draft(draft_id='{staged.draft_id}') and finish with DONE."
         ),
     ]
-    if authorized_target_keys:
-        targets_hint = ", ".join(sorted(authorized_target_keys)[:10])
+    if authorized_channel_ids:
+        targets_hint = ", ".join(f"channel:{cid}" for cid in sorted(authorized_channel_ids)[:10])
         recovery_lines.append(f"Authorized targets: {targets_hint}")
     return EgressFinalizationResult(
         action="violation",
@@ -251,12 +229,12 @@ async def emit_execution_step_committed(
     *,
     database: Database,
     egress_gate: EgressGate,
-    channel_id: str,
     thread_id: str,
     fencing_token: int,
     turn_id: str,
     event_type: str,
     payload: Mapping[str, Any] | None = None,
+    origin_channel_id: str | None = None,
     causation_message_id: str | None = None,
     suppress_errors: bool = False,
 ) -> None:
@@ -265,12 +243,12 @@ async def emit_execution_step_committed(
         async with database.session() as session:
             await egress_gate.emit_execution_step(
                 session,
-                channel_id=channel_id,
                 thread_id=thread_id,
                 expected_token=fencing_token,
                 turn_id=turn_id,
                 event_type=event_type,
                 payload=payload,
+                origin_channel_id=origin_channel_id,
                 causation_message_id=causation_message_id,
                 auto_commit=True,
             )
@@ -285,7 +263,6 @@ async def report_machine_lost(
     egress_gate: EgressGate,
     telemetry: TelemetrySink | None,
     thread_id: str,
-    channel_id: str | None,
     resource_group_id: str,
     namespace: str,
     fencing_token: int,
@@ -293,9 +270,15 @@ async def report_machine_lost(
     machine: Machine,
     alias: str | None,
     exc: Exception,
+    origin_channel_id: str | None = None,
     causation_message_id: str | None = None,
 ) -> None:
-    """Record ``machine_lost`` telemetry and emit a ``machine_lost`` ``ThreadEvent``."""
+    """Record ``machine_lost`` telemetry and always persist a ``machine_lost`` ``ThreadEvent``.
+
+    Always publishes ``live_event`` to ``thread_events_key(thread_id)``, fanning out
+    ``execution_step`` to ``channel_stream_key(origin_channel_id)`` only when
+    ``origin_channel_id is not None``.
+    """
     if telemetry is not None:
         try:
             await telemetry.record_usage(
@@ -312,13 +295,10 @@ async def report_machine_lost(
         except Exception:
             logger.warning("Failed to emit machine_lost telemetry", exc_info=True)
 
-    if not channel_id:
-        return
     try:
         async with database.session() as session:
             await egress_gate.emit_execution_step(
                 session,
-                channel_id=channel_id,
                 thread_id=thread_id,
                 expected_token=fencing_token,
                 turn_id=turn_id,
@@ -329,6 +309,7 @@ async def report_machine_lost(
                     "backend_type": machine.backend_type,
                     "message": str(exc),
                 },
+                origin_channel_id=origin_channel_id,
                 causation_message_id=causation_message_id,
                 auto_commit=True,
             )
@@ -336,12 +317,39 @@ async def report_machine_lost(
         logger.warning("Failed to record machine_lost ThreadEvent", exc_info=True)
 
 
+async def drain_mid_turn_inbox(
+    *,
+    database: Database,
+    redis: RedisClient | None,
+    thread: Thread,
+    fencing_token: int,
+    turn_id: str,
+    include_interrupt: bool = True,
+) -> list[str]:
+    """Drain mid-turn ``now`` (and optionally ``interrupt``) deliveries via shared ingestion."""
+    mode: Literal["mid_turn_now_interrupt", "mid_turn_now"] = (
+        "mid_turn_now_interrupt" if include_interrupt else "mid_turn_now"
+    )
+    async with database.session() as session:
+        ingest_res = await ingest_inbox_deliveries(
+            session,
+            thread=thread,
+            expected_token=fencing_token,
+            turn_id=turn_id,
+            mode=mode,
+        )
+        await session.commit()
+    if ingest_res.post_commit_events:
+        await publish_notifications_best_effort(redis, ingest_res.post_commit_events)
+    return list(ingest_res.inbound_blocks)
+
+
 __all__ = [
     "DeltaCoalescer",
     "EgressFinalizationResult",
+    "drain_mid_turn_inbox",
     "emit_execution_step_committed",
     "finalize_turn_stream_filter",
-    "publish_draft_reset",
     "publish_thinking_delta",
     "report_machine_lost",
     "touch_machine_last_used",

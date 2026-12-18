@@ -549,7 +549,6 @@ async def test_streaming_proxies_map_pre_header_errors_and_reraise_mid_stream_er
 @pytest.mark.asyncio
 async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_executor() -> None:
     invoked: list[tuple[str, dict[str, Any]]] = []
-    approval_requests: list[tuple[str, dict[str, Any]]] = []
 
     async def handle_list_machines(ctx: TunnelContext, args: Mapping[str, Any]) -> dict[str, Any]:
         invoked.append(("list_attached_machines", dict(args)))
@@ -562,27 +561,19 @@ async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_execu
     async def handle_broken(ctx: TunnelContext, args: Mapping[str, Any]) -> dict[str, Any]:
         raise RuntimeError("backend explosion")
 
-    async def handle_approval(
-        ctx: TunnelContext, tool_name: str, args: Mapping[str, Any]
-    ) -> str:
-        approval_requests.append((tool_name, dict(args)))
-        return "act_019abc"
-
     executor = DefaultRuntimeToolExecutor(
         handlers={
             "list_attached_machines": handle_list_machines,
             "create_machine": handle_create_machine,
             "machine_keep_awake": handle_broken,
         },
-        approval_handler=handle_approval,
     )
     mcp_app = RuntimeMcpApp(executor=executor, sse_keepalive_seconds=0.02)
 
     ctx_a = _sample_ctx(
         tunnel_id="tun_a",
         tool_policies={
-            "create_machine": "require_approval",
-            "send_to_channel": "allow",
+            "create_machine": "allow",
             "deliver_draft": "deny",
         },
     )
@@ -646,9 +637,9 @@ async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_execu
     )
     assert st_notif == 202
 
-    # 3. tools/list reflects exact 7 standard + 8 policy-gated catalog + overrides.
+    # 3. tools/list reflects exact 7 standard + 6 policy-gated catalog + overrides.
     assert len(STANDARD_RUNTIME_TOOLS) == 7
-    assert len(POLICY_GATED_RUNTIME_TOOLS) == 8
+    assert len(POLICY_GATED_RUNTIME_TOOLS) == 6
     assert STANDARD_RUNTIME_TOOLS.isdisjoint(POLICY_GATED_RUNTIME_TOOLS)
     st_list, _, body_list = await _call_asgi(
         mcp_app,
@@ -661,8 +652,8 @@ async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_execu
     assert st_list == 200
     listed_names = {t["name"] for t in json.loads(body_list)["result"]["tools"]}
     assert "list_attached_machines" in listed_names
+    assert "list_joined_channels" in listed_names
     assert "create_machine" in listed_names
-    assert "send_to_channel" in listed_names
     assert "deliver_draft" not in listed_names
     assert "retire_machine" not in listed_names
 
@@ -717,7 +708,7 @@ async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_execu
     assert hdr_post_sse["content-type"] == "text/event-stream"
     assert b"event: message\ndata: " in body_post_sse
 
-    # 5. Policy deny + require_approval + missing approval fail-closed.
+    # 5. Policy deny + policy-allowed create_machine invocation.
     _, _, body_deny = await _call_asgi(
         mcp_app,
         method="POST",
@@ -738,7 +729,7 @@ async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_execu
         "tool_name": "retire_machine",
     }
 
-    _, _, body_app = await _call_asgi(
+    _, _, body_allow = await _call_asgi(
         mcp_app,
         method="POST",
         path="/mcp/runtime",
@@ -753,32 +744,10 @@ async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_execu
         ).encode(),
         tunnel_ctx=ctx_a,
     )
-    assert json.loads(json.loads(body_app)["result"]["content"][0]["text"]) == {
-        "status": "pending_approval",
-        "action_id": "act_019abc",
-        "tool_name": "create_machine",
+    assert json.loads(json.loads(body_allow)["result"]["content"][0]["text"]) == {
+        "machine_id": "m_new",
     }
-    assert approval_requests == [("create_machine", {"alias": "gpu"})]
-    assert all(name != "create_machine" for name, _ in invoked)
-
-    mcp_no_approval = RuntimeMcpApp(executor=DefaultRuntimeToolExecutor())
-    _, _, body_no_app = await _call_asgi(
-        mcp_no_approval,
-        method="POST",
-        path="/mcp/runtime",
-        body=json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": 6,
-                "method": "tools/call",
-                "params": {"name": "create_machine", "arguments": {}},
-            }
-        ).encode(),
-        tunnel_ctx=ctx_a,
-    )
-    assert json.loads(json.loads(body_no_app)["result"]["content"][0]["text"])["error"] == (
-        "approval_handler_unavailable"
-    )
+    assert ("create_machine", {"alias": "gpu"}) in invoked
 
     # 6. GET SSE keepalive + clear_tunnel_sessions + DELETE cleanup.
     st_sse, hdr_sse, body_sse = await _call_asgi(

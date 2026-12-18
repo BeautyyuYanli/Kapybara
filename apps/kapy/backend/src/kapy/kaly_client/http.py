@@ -14,7 +14,6 @@ from urllib.parse import quote
 
 import httpx
 
-ActionDecision = Literal["approve", "deny", "cancel"]
 MachineFileOp = Literal["list", "read", "write"]
 
 
@@ -231,6 +230,16 @@ class KalyHTTPClient:
     async def get_resource_group(self, group_id: str) -> Any:
         return await self._request_json("GET", f"/v3/resource-groups/{_seg(group_id)}")
 
+    async def list_resource_group_channels(self, group_id: str) -> Any:
+        return await self._request_json(
+            "GET", f"/v3/resource-groups/{_seg(group_id)}/channels"
+        )
+
+    async def list_resource_group_threads(self, group_id: str) -> Any:
+        return await self._request_json(
+            "GET", f"/v3/resource-groups/{_seg(group_id)}/threads"
+        )
+
     async def update_resource_group_credits(
         self, group_id: str, payload: Mapping[str, Any]
     ) -> Any:
@@ -266,16 +275,9 @@ class KalyHTTPClient:
             json_body=payload,
         )
 
-    async def add_channel_member(self, channel_id: str, payload: Mapping[str, Any]) -> Any:
+    async def upsert_channel_member(self, channel_id: str, payload: Mapping[str, Any]) -> Any:
         return await self._request_json(
             "POST",
-            f"/v3/channels/{_seg(channel_id)}/members",
-            json_body=payload,
-        )
-
-    async def patch_channel_member(self, channel_id: str, payload: Mapping[str, Any]) -> Any:
-        return await self._request_json(
-            "PATCH",
             f"/v3/channels/{_seg(channel_id)}/members",
             json_body=payload,
         )
@@ -283,15 +285,14 @@ class KalyHTTPClient:
     async def delete_channel_member(
         self,
         channel_id: str,
-        payload: Mapping[str, Any] | None = None,
         *,
-        params: httpx.QueryParams | Sequence[tuple[str, str]] | None = None,
+        actor_kind: str,
+        actor_id: str,
     ) -> Any:
         return await self._request_json(
             "DELETE",
             f"/v3/channels/{_seg(channel_id)}/members",
-            json_body=payload,
-            params=params,
+            params=[("actor_kind", actor_kind), ("actor_id", actor_id)],
         )
 
     async def deliver_channel_message(self, channel_id: str, payload: Mapping[str, Any]) -> Any:
@@ -307,21 +308,16 @@ class KalyHTTPClient:
         *,
         after_seq: int | None = None,
         limit: int | None = None,
-        message_kinds: Sequence[str] | None = None,
+        mentioned_actor: str | None = None,
     ) -> Any:
-        """Fetch committed channel messages by monotonic ``seq``.
-
-        Encodes ``message_kinds`` as repeated query parameters
-        (``?message_kinds=chat&message_kinds=action_card``).
-        """
+        """Fetch committed channel messages by monotonic ``seq`` with optional mention filter."""
         params: list[tuple[str, str]] = []
         if after_seq is not None:
             params.append(("after_seq", str(after_seq)))
         if limit is not None:
             params.append(("limit", str(limit)))
-        if message_kinds:
-            for kind in message_kinds:
-                params.append(("message_kinds", kind))
+        if mentioned_actor:
+            params.append(("mentioned_actor", mentioned_actor))
         return await self._request_json(
             "GET",
             f"/v3/channels/{_seg(channel_id)}/messages",
@@ -331,13 +327,10 @@ class KalyHTTPClient:
     async def search_messages(self, payload: Mapping[str, Any]) -> Any:
         return await self._request_json("POST", "/v3/messages/search", json_body=payload)
 
-    async def archive_channel(
-        self, channel_id: str, payload: Mapping[str, Any] | None = None
-    ) -> Any:
+    async def archive_channel(self, channel_id: str) -> Any:
         return await self._request_json(
             "POST",
             f"/v3/channels/{_seg(channel_id)}/archive",
-            json_body=payload,
         )
 
     # ------------------------------------------------------------------
@@ -356,12 +349,16 @@ class KalyHTTPClient:
         *,
         after_seq: int | None = None,
         limit: int | None = None,
+        event_types: Sequence[str] | None = None,
     ) -> Any:
         params: list[tuple[str, str]] = []
         if after_seq is not None:
             params.append(("after_seq", str(after_seq)))
         if limit is not None:
             params.append(("limit", str(limit)))
+        if event_types:
+            for event_type in event_types:
+                params.append(("event_types", event_type))
         return await self._request_json(
             "GET",
             f"/v3/threads/{_seg(thread_id)}/events",
@@ -412,19 +409,6 @@ class KalyHTTPClient:
         return await self._request_json(
             "POST",
             f"/v3/threads/{_seg(thread_id)}/rebuild-context",
-            json_body=payload,
-        )
-
-    async def resolve_thread_action(
-        self,
-        thread_id: str,
-        action_id: str,
-        decision: ActionDecision,
-        payload: Mapping[str, Any] | None = None,
-    ) -> Any:
-        return await self._request_json(
-            "POST",
-            f"/v3/threads/{_seg(thread_id)}/actions/{_seg(action_id)}/{decision}",
             json_body=payload,
         )
 

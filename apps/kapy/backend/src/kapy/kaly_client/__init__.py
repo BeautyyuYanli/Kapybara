@@ -7,7 +7,6 @@ PostgreSQL/Redis.
 from __future__ import annotations
 
 from .http import (
-    ActionDecision,
     KalyError,
     KalyHTTPClient,
     KalyHTTPStatusError,
@@ -18,7 +17,6 @@ from .http import (
 from .ws import FORWARDABLE_CLOSE_CODES, KalyStreamRelay, build_kaly_ws_url
 
 __all__ = [
-    "ActionDecision",
     "FORWARDABLE_CLOSE_CODES",
     "MachineFileOp",
     "KalyError",

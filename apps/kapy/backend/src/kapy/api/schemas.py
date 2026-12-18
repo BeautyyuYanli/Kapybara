@@ -23,7 +23,7 @@ OwnershipMode = Literal["managed", "attached"]
 DaemonDialMode = Literal["none", "local_uds", "direct_http", "opensol_expose", "ssh_forward"]
 AgentHarness = Literal["pydantic_ai", "oar"]
 AgentStatus = Literal["active", "archived"]
-AdmissionPurpose = Literal["wake", "approved_action", "renew"]
+AdmissionPurpose = Literal["wake", "renew"]
 
 
 class DaemonDialConfigSchema(BaseModel):

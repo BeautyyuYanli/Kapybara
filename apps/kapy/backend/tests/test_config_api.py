@@ -263,7 +263,7 @@ def test_machine_profiles_agents_and_bookmarks_crud(tmp_path: Path) -> None:
                 "harness": "pydantic_ai",
                 "machine_profile_id": mp_body["id"],
                 "system_prompt": "You are thorough.",
-                "tool_policies_json": {"shell": "require_approval"},
+                "tool_policies_json": {"shell": "deny"},
                 "mcp_servers_json": [{"id": "docs", "url": "http://docs.mcp"}],
             },
         )
