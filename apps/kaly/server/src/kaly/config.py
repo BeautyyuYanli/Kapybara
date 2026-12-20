@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 RuntimeMode = Literal["gateway", "worker", "all"]
@@ -124,3 +124,81 @@ class KalySettings(BaseSettings):
             "'kapy daemon')."
         ),
     )
+
+    # Channel Member Plane, webhook callbacks, and anti-loop settings.
+    member_signing_secret: str | None = Field(
+        default=None,
+        description=(
+            "HMAC-SHA256 signing secret for stateless kmt_v1 Member tokens "
+            "(falls back to domain-separated HMAC(api_token) or ephemeral process secret)."
+        ),
+    )
+    member_token_max_ttl_seconds: int = Field(
+        default=86400,
+        ge=1,
+        description="Maximum allowed TTL in seconds for POST /v3/member-tokens.",
+    )
+    member_webhook_secret: str | None = Field(
+        default=None,
+        description=(
+            "In-memory Worker HMAC-SHA256 signing secret for outbound Member webhook callbacks "
+            "(never persisted in PostgreSQL or Redis)."
+        ),
+    )
+    member_callback_allowed_hosts: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional host allowlist for Member webhook target URLs (CSV string or JSON array)."
+        ),
+    )
+    max_wake_hops: int = Field(
+        default=16,
+        ge=1,
+        description="Maximum causal hop_count before automated Channel wakes are capped.",
+    )
+    auto_wake_idle_reset_seconds: int = Field(
+        default=300,
+        ge=0,
+        description=(
+            "Channel quiet period in seconds after which a hop_count=0 root event "
+            "recharges non-paused ResourceGroup auto-wake credit pools."
+        ),
+    )
+    member_ws_writable_cache_ttl_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description=(
+            "Per-connection TTL in seconds for WS /v3/member/stream publish_delta "
+            "writable-channel authorization cache."
+        ),
+    )
+
+    @field_validator("member_signing_secret", "member_webhook_secret", mode="before")
+    @classmethod
+    def _normalize_optional_secret(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return str(value)
+
+    @field_validator("member_callback_allowed_hosts", mode="before")
+    @classmethod
+    def _parse_allowed_hosts(cls, value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            trimmed = value.strip()
+            if not trimmed:
+                return None
+            if trimmed.startswith("["):
+                import json
+
+                parsed = json.loads(trimmed)
+                if isinstance(parsed, list):
+                    return [str(h).strip() for h in parsed if str(h).strip()]
+            return [h.strip() for h in trimmed.split(",") if h.strip()]
+        if isinstance(value, (list, tuple, set)):
+            return [str(h).strip() for h in value if str(h).strip()]
+        return value

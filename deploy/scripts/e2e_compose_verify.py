@@ -31,11 +31,20 @@ invariants via `docker inspect` / `docker exec`:
      files write/list/read/upload/download, keep-awake, live fork with parent/child
      isolation, logical snapshot create + unified `source` restore, cross-container
      HMAC blob download through `kaly-gateway`, and snapshot delete + 404 verification.
-   - Live Agent Turn E2E across all containers: deliver -> Worker `SKIP LOCKED` claim ->
-     Kapy `/internal/kaly/wake-admission` -> authenticated mock LLM SSE ->
-     `ephemeral_delta` & committed `live_event` over `WS /api/stream` -> verify non-target
-     `thread_b` stays idle -> reconnect `after_seq` lossless replay -> FTS search ->
-     credits `auto_wake_paused` toggle/restore -> `PATCH /api/agents/{id}` `config_changed`.
+   - Live Agent Turn E2E across all containers: structured ``user:chat_user`` delivery
+     via ``kapy-backend`` -> ``kaly_member`` -> Worker ``SKIP LOCKED`` claim ->
+     Kapy ``/internal/kaly/wake-admission`` -> authenticated mock LLM SSE ->
+     pure ``ephemeral_delta`` (``from`` + ``stream_id``) & committed ``live_event``
+     over ``WS /api/stream`` -> verify non-target ``thread_b`` stays idle ->
+     reconnect ``after_seq`` lossless replay -> FTS search (``target_member``) ->
+     credits ``auto_wake_paused`` toggle/restore -> ``PATCH /api/agents/{id}``
+     ``config_changed``.
+   - External Member Plane Bot E2E (``bot:e2e_bot``): mint stateless ``kmt_v1.*``
+     token -> ephemeral ``kaly_member.MemberClient`` bot container on ``app-edge``
+     + ``worker-egress`` -> zero-delay signed webhook (``X-Kaly-Message-Id``,
+     ``X-Kaly-Signature`` when configured) from ``kaly-worker`` deduplicated against
+     ``WS /v3/member/stream`` -> upstream ``publish_delta`` streaming -> committed
+     ``reply_to`` response observed on ``WS /api/stream``.
    - Stage 2 `retire` (`409 channel_retired` + Worker Leader GC `retired -> destroyed` +
      no lingering `kapy daemon` process) and Stage 3 `tombstones`
      (`artifacts_purged=True` + `410 tombstoned` + automatic Kapy bookmark cleanup).
@@ -225,6 +234,160 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
     server.serve_forever()
+"""
+
+
+MOCK_MEMBER_BOT_CODE = r"""
+import asyncio
+import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from kaly_member import KalyMemberHTTPError, MemberClient, MemberCredentials
+
+GATEWAY_URL = os.environ["GATEWAY_URL"]
+MEMBER_TOKEN = os.environ["MEMBER_TOKEN"]
+CHANNEL_ID = os.environ["CHANNEL_ID"]
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
+SSRF_PROBE_URL = (
+    os.environ.get("SSRF_PROBE_URL", "").strip()
+    or "http://169.254.169.254/latest/meta-data"
+)
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip() or None
+EXPECTED_MARKER = os.environ["EXPECTED_MARKER"]
+
+
+async def _main() -> None:
+    loop = asyncio.get_running_loop()
+    state = {
+        "ready": False,
+        "callback_registered": False,
+        "ssrf_rejected": False,
+        "webhook_hits": 0,
+        "webhook_duplicates": 0,
+        "webhook_message_ids": [],
+        "webhook_signed": False,
+        "handler_invocations": 0,
+        "replied_message_id": None,
+        "reply_stream_id": None,
+        "errors": [],
+    }
+    stop_event = asyncio.Event()
+
+    async with MemberClient(
+        base_url=GATEWAY_URL,
+        credentials=MemberCredentials.from_token(MEMBER_TOKEN),
+    ) as client:
+        @client.on_wake
+        async def handle_wake(ctx) -> None:
+            text = (ctx.message.content.text or "") if hasattr(ctx.message.content, "text") else ""
+            if EXPECTED_MARKER not in text:
+                return
+            state["handler_invocations"] += 1
+            async with ctx.stream_reply(to=["user:chat_user"]) as stream:
+                state["reply_stream_id"] = stream.stream_id
+                await stream.write(f"BotStreamPart1({EXPECTED_MARKER}) ")
+                await asyncio.sleep(0.12)
+                await stream.write("BotStreamPart2")
+            if stream.result is not None:
+                state["replied_message_id"] = stream.result.message_id
+
+        # Always verify SSRF / allowlist negative guard explicitly (HTTP 400 invalid_callback_url).
+        try:
+            await client.set_callback(SSRF_PROBE_URL, mode="wake")
+        except KalyMemberHTTPError as exc:
+            if exc.status_code == 400 and exc.code == "invalid_callback_url":
+                state["ssrf_rejected"] = True
+            else:
+                state["errors"].append(f"unexpected_ssrf_error:{exc.status_code}:{exc.code}")
+
+        if WEBHOOK_URL:
+            await client.set_callback(
+                WEBHOOK_URL,
+                mode="wake",
+                channel_ids=[CHANNEL_ID],
+            )
+            state["callback_registered"] = True
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return None
+
+            def _send_json(self, status_code: int, payload: dict) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/healthz":
+                    self._send_json(200, {"status": "ok", "ready": state["ready"]})
+                    return
+                if self.path == "/status":
+                    self._send_json(200, state)
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+            def do_POST(self):
+                if self.path != "/webhook":
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                headers = {k: v for k, v in self.headers.items()}
+                msg_id = headers.get("X-Kaly-Message-Id") or headers.get("x-kaly-message-id")
+                if msg_id:
+                    state["webhook_message_ids"].append(msg_id)
+                if headers.get("X-Kaly-Signature") or headers.get("x-kaly-signature"):
+                    state["webhook_signed"] = True
+                state["webhook_hits"] += 1
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(
+                        client.dispatch_webhook(
+                            headers=headers,
+                            raw_body=raw,
+                            webhook_secret=WEBHOOK_SECRET,
+                            auto_ack=False,
+                        ),
+                        loop,
+                    )
+                    res = fut.result(timeout=15.0)
+                    if res.duplicate:
+                        state["webhook_duplicates"] += 1
+                    self._send_json(
+                        200,
+                        {"ok": True, "duplicate": res.duplicate, "message_id": res.message_id},
+                    )
+                except Exception as exc:
+                    state["errors"].append(f"webhook_error:{type(exc).__name__}:{exc}")
+                    self._send_json(500, {"error": str(exc)})
+
+        server = ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            stream_task = asyncio.create_task(
+                client.run_stream(
+                    channel_ids=[CHANNEL_ID],
+                    woken_only=True,
+                    auto_ack=True,
+                    stop_event=stop_event,
+                )
+            )
+            await asyncio.sleep(0.5)
+            state["ready"] = True
+            await stream_task
+        finally:
+            stop_event.set()
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    asyncio.run(_main())
 """
 
 
@@ -501,10 +664,11 @@ def verify_topology_and_isolation(
         "0 LISTEN sockets, opensol + kapy_integration + kapy daemon (no kaly-machine bin) OK",
     )
 
-    # 5. kapy-backend isolation: verify both find_spec is None AND direct ModuleNotFoundError.name.
+    # 5. kapy-backend isolation: kaly_member importable; kaly, kapy_integration & opensol absent.
     backend_cid = containers["kapy-backend"]
     isolation_script = (
         "import importlib, importlib.util\n"
+        "import kaly_member\n"
         "for mod in ('kaly', 'kapy_integration', 'opensol'):\n"
         "    if importlib.util.find_spec(mod) is not None:\n"
         "        raise SystemExit(f'Forbidden module spec present in kapy-backend: {mod}')\n"
@@ -515,11 +679,14 @@ def verify_topology_and_isolation(
         "            raise SystemExit(f'Missing transitive module {exc.name!r} for {mod!r}')\n"
         "    else:\n"
         "        raise SystemExit(f'Forbidden module importable in kapy-backend: {mod}')\n"
-        "print('ISOLATED')\n"
+        "print('ISOLATED:' + kaly_member.__name__)\n"
     )
     iso_out = docker_exec(backend_cid, ["python", "-c", isolation_script]).stdout.strip()
-    check(iso_out == "ISOLATED", f"Unexpected backend isolation output: {iso_out!r}")
-    tracker.ok("topology.kapy_backend_isolation", "kaly, kapy_integration & opensol absent")
+    check(iso_out == "ISOLATED:kaly_member", f"Unexpected backend isolation output: {iso_out!r}")
+    tracker.ok(
+        "topology.kapy_backend_isolation",
+        "kaly_member present; kaly, kapy_integration & opensol absent",
+    )
 
     return containers
 
@@ -581,6 +748,145 @@ def mock_openai_container(
                 logs = run_cmd(["docker", "logs", container_name], check_rc=False)
                 raise RuntimeError(
                     f"Mock OpenAI container failed to become ready:\n{logs.stdout}\n{logs.stderr}"
+                )
+            time.sleep(0.3)
+        yield container_name
+    finally:
+        if started:
+            run_cmd(["docker", "rm", "-f", container_name], check_rc=False)
+
+
+def _container_env(container_id: str) -> dict[str, str]:
+    """Read environment KEY=VALUE pairs from ``docker inspect`` for a running container."""
+    entry = inspect_containers([container_id])[container_id]
+    env_map: dict[str, str] = {}
+    for item in entry.get("Config", {}).get("Env") or []:
+        key, sep, val = item.partition("=")
+        if sep:
+            env_map[key] = val
+    return env_map
+
+
+def _mint_member_token_in_gateway(
+    gateway_cid: str,
+    *,
+    namespace: str,
+    actor_kind: str,
+    actor_id: str,
+    display_name: str,
+) -> str:
+    """Mint a stateless ``kmt_v1.*`` member token via ``POST /v3/member-tokens`` in gateway."""
+    script = (
+        "import json, os, sys, urllib.request\n"
+        "ns, kind, aid, dname = sys.argv[1:5]\n"
+        "token = os.environ.get('KALY_API_TOKEN', '')\n"
+        "body = json.dumps({'namespace': ns, 'actor_kind': kind, 'actor_id': aid, "
+        "'display_name': dname, 'ttl_seconds': 600}).encode('utf-8')\n"
+        "headers = {'Content-Type': 'application/json'}\n"
+        "if token:\n"
+        "    headers['Authorization'] = f'Bearer {token}'\n"
+        "req = urllib.request.Request('http://127.0.0.1:8000/v3/member-tokens', "
+        "data=body, headers=headers, method='POST')\n"
+        "with urllib.request.urlopen(req, timeout=5) as resp:\n"
+        "    if resp.status != 201:\n"
+        "        raise SystemExit(f'Expected 201 from /v3/member-tokens, got {resp.status}')\n"
+        "    data = json.loads(resp.read().decode('utf-8'))\n"
+        "print(data['token'])\n"
+    )
+    out = docker_exec(
+        gateway_cid,
+        ["python", "-c", script, namespace, actor_kind, actor_id, display_name],
+    ).stdout.strip()
+    check(out.startswith("kmt_v1."), f"Unexpected minted member token: {out!r}")
+    return out
+
+
+@contextlib.contextmanager
+def mock_member_bot_container(
+    *,
+    project: str,
+    run_id: str,
+    backend_image: str,
+    member_token: str,
+    channel_id: str,
+    webhook_url: str,
+    ssrf_probe_url: str,
+    webhook_secret: str,
+    expected_marker: str,
+    timeout_seconds: float,
+) -> Iterator[str]:
+    """Run an ephemeral ``kaly_member`` bot container on ``app-edge`` + ``worker-egress``."""
+    app_edge_net = f"{project}_app-edge"
+    worker_egress_net = f"{project}_worker-egress"
+    container_name = f"{project}-e2e-bot-{run_id}"
+    started = False
+    try:
+        run_cmd(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                container_name,
+                "--network",
+                app_edge_net,
+                "--network-alias",
+                "e2e-bot",
+                "-e",
+                "GATEWAY_URL=http://kaly-gateway:8000",
+                "-e",
+                f"MEMBER_TOKEN={member_token}",
+                "-e",
+                f"CHANNEL_ID={channel_id}",
+                "-e",
+                f"WEBHOOK_URL={webhook_url}",
+                "-e",
+                f"SSRF_PROBE_URL={ssrf_probe_url}",
+                "-e",
+                f"WEBHOOK_SECRET={webhook_secret}",
+                "-e",
+                f"EXPECTED_MARKER={expected_marker}",
+                backend_image,
+                "python",
+                "-u",
+                "-c",
+                MOCK_MEMBER_BOT_CODE,
+            ]
+        )
+        started = True
+        run_cmd(
+            [
+                "docker",
+                "network",
+                "connect",
+                "--alias",
+                "e2e-bot",
+                worker_egress_net,
+                container_name,
+            ]
+        )
+        deadline = time.monotonic() + min(timeout_seconds, 20.0)
+        while True:
+            probe = docker_exec(
+                container_name,
+                [
+                    "python",
+                    "-c",
+                    (
+                        "import json, urllib.request; "
+                        "r = urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2); "
+                        "d = json.loads(r.read().decode('utf-8')); "
+                        "raise SystemExit(0 if r.status == 200 and d.get('ready') else 1)"
+                    ),
+                ],
+                check_rc=False,
+            )
+            if probe.returncode == 0:
+                break
+            if time.monotonic() >= deadline:
+                logs = run_cmd(["docker", "logs", container_name], check_rc=False)
+                raise RuntimeError(
+                    f"e2e-bot container failed to become ready:\n{logs.stdout}\n{logs.stderr}"
                 )
             time.sleep(0.3)
         yield container_name
@@ -1160,13 +1466,18 @@ async def verify_live_agent_turn_and_governance(
     r_deliv1 = await client.post(
         f"/api/channels/{channel_id}/deliver",
         json={
-            "from": "user:e2e_user",
-            "mentions": [f"thread:{thread_a_id}"],
-            "content": f"Hello Agent A, please echo {search_token} now.",
+            "from": {"kind": "user", "id": "chat_user", "display_name": "chat_user"},
+            "to": [f"thread:{thread_a_id}"],
+            "content": {"text": f"Hello Agent A, please echo {search_token} now."},
         },
     )
     check(r_deliv1.status_code in (200, 201), f"deliver turn 1 failed: {r_deliv1.text}")
-    user_msg_seq = int(r_deliv1.json()["seq"])
+    deliv1_body = r_deliv1.json()
+    user_msg_seq = int(deliv1_body["seq"])
+    check(
+        f"thread:{thread_a_id}" in (deliv1_body.get("woken_members") or []),
+        f"Expected thread:{thread_a_id} in woken_members: {deliv1_body}",
+    )
 
     ephemeral_deltas: list[dict[str, Any]] = []
     assistant_live_event: dict[str, Any] | None = None
@@ -1176,8 +1487,18 @@ async def verify_live_agent_turn_and_governance(
                 raw = await ws_live.recv()
                 frame = json.loads(raw)
                 ftype = frame.get("type")
-                if ftype == "ephemeral_delta" and frame.get("thread_id") == thread_a_id:
-                    ephemeral_deltas.append(frame)
+                if ftype == "ephemeral_delta":
+                    sender = frame.get("from") or {}
+                    if sender.get("kind") == "thread" and sender.get("id") == thread_a_id:
+                        check(
+                            isinstance(frame.get("stream_id"), str) and bool(frame["stream_id"]),
+                            f"Channel ephemeral_delta missing stream_id: {frame}",
+                        )
+                        check(
+                            "thread_id" not in frame and "turn_id" not in frame,
+                            f"Channel ephemeral_delta leaked white-box fields: {frame}",
+                        )
+                        ephemeral_deltas.append(frame)
                 elif ftype == "live_event":
                     ev = frame.get("event") or {}
                     if ev.get("from", {}).get("id") == thread_a_id:
@@ -1203,7 +1524,7 @@ async def verify_live_agent_turn_and_governance(
         f"deltas={len(ephemeral_deltas)}, assistant_seq={assistant_msg_seq}",
     )
 
-    # Confirm mention_only routing to thread_a did not spuriously wake agent-b / thread_b.
+    # Confirm targeted routing to thread_a did not spuriously wake agent-b / thread_b.
     r_th_b = await client.get(f"/api/threads/{thread_b_id}")
     check(r_th_b.status_code == 200, f"GET thread_b failed: {r_th_b.text}")
     check(r_th_b.json().get("status") == "idle", f"thread_b unexpectedly active: {r_th_b.json()}")
@@ -1243,28 +1564,32 @@ async def verify_live_agent_turn_and_governance(
         f"after_seq={user_msg_seq} -> replayed={replayed_seqs}",
     )
 
-    # Scoped FTS search (with mentioned_actor filter verification).
+    # Scoped FTS search (with target_member filter verification).
     r_search = await client.post(
         "/api/messages/search",
         json={
             "query": search_token,
             "resource_group_ids": [rg_id],
             "channel_ids": [channel_id],
-            "mentioned_actor": f"thread:{thread_a_id}",
+            "target_member": f"thread:{thread_a_id}",
         },
     )
     check(r_search.status_code == 200, f"FTS search failed: {r_search.text}")
     search_body = r_search.json()
     check(search_body.get("count", 0) >= 1, f"FTS search returned 0 hits: {search_body}")
     search_msgs = search_body.get("messages", [])
+    target_addr = f"thread:{thread_a_id}"
     check(
-        all(f"thread:{thread_a_id}" in m.get("mentions", []) for m in search_msgs),
-        f"FTS search returned messages not mentioning thread:{thread_a_id}: {search_body}",
+        all(
+            target_addr in (m.get("to") or []) or target_addr in (m.get("woken_members") or [])
+            for m in search_msgs
+        ),
+        f"FTS search returned messages not targeting {target_addr}: {search_body}",
     )
     if assistant_msg_id is not None:
         check(
             all(m.get("message_id") != assistant_msg_id for m in search_msgs),
-            "FTS search with mentioned_actor leaked unmentioned assistant echo "
+            "FTS search with target_member leaked untargeted assistant echo "
             f"{assistant_msg_id}: {search_body}",
         )
     check(
@@ -1321,9 +1646,9 @@ async def verify_live_agent_turn_and_governance(
     r_deliv2 = await client.post(
         f"/api/channels/{channel_id}/deliver",
         json={
-            "from": "user:e2e_user",
-            "mentions": [f"thread:{thread_a_id}"],
-            "content": f"Second turn verifying config change {token2}.",
+            "from": {"kind": "user", "id": "chat_user", "display_name": "chat_user"},
+            "to": [f"thread:{thread_a_id}"],
+            "content": {"text": f"Second turn verifying config change {token2}."},
         },
     )
     check(r_deliv2.status_code in (200, 201), f"deliver turn 2 failed: {r_deliv2.text}")
@@ -1353,6 +1678,186 @@ async def verify_live_agent_turn_and_governance(
     )
 
 
+async def verify_member_plane_bot_e2e(
+    client: httpx.AsyncClient,
+    *,
+    project: str,
+    containers: dict[str, str],
+    ws_live: Any,
+    namespace: str,
+    channel_id: str,
+    run_id: str,
+    timeout_seconds: float,
+    tracker: CheckTracker,
+) -> None:
+    """Verify external ``kmt_v1.*`` ``bot:e2e_bot`` streaming, reply_to, and signed webhook."""
+    r_add_bot = await client.post(
+        f"/api/channels/{channel_id}/members",
+        json={
+            "actor_kind": "bot",
+            "actor_id": "e2e_bot",
+            "role": "member",
+            "auto_wake": True,
+        },
+    )
+    check(r_add_bot.status_code in (200, 201), f"attach bot:e2e_bot failed: {r_add_bot.text}")
+
+    member_token = _mint_member_token_in_gateway(
+        containers["kaly-gateway"],
+        namespace=namespace,
+        actor_kind="bot",
+        actor_id="e2e_bot",
+        display_name="E2E Bot",
+    )
+
+    gateway_env = _container_env(containers["kaly-gateway"])
+    worker_env = _container_env(containers["kaly-worker"])
+    gw_hosts = {
+        h.strip().lower()
+        for h in gateway_env.get("KALY_MEMBER_CALLBACK_ALLOWED_HOSTS", "").split(",")
+        if h.strip()
+    }
+    wk_hosts = {
+        h.strip().lower()
+        for h in worker_env.get("KALY_MEMBER_CALLBACK_ALLOWED_HOSTS", "").split(",")
+        if h.strip()
+    }
+    gw_allowed = not gw_hosts or "e2e-bot" in gw_hosts or "e2e-bot:8080" in gw_hosts
+    wk_allowed = not wk_hosts or "e2e-bot" in wk_hosts or "e2e-bot:8080" in wk_hosts
+    webhook_enabled = gw_allowed and wk_allowed
+    webhook_url = "http://e2e-bot:8080/webhook" if webhook_enabled else ""
+    ssrf_probe_url = (
+        "http://169.254.169.254/latest/meta-data"
+        if webhook_enabled
+        else "http://e2e-bot:8080/webhook"
+    )
+    webhook_secret = worker_env.get("KALY_MEMBER_WEBHOOK_SECRET", "")
+
+    backend_inspect = inspect_containers([containers["kapy-backend"]])[containers["kapy-backend"]]
+    backend_image = backend_inspect["Config"]["Image"]
+    bot_marker = f"BOT_E2E_{run_id}"
+
+    with mock_member_bot_container(
+        project=project,
+        run_id=run_id,
+        backend_image=backend_image,
+        member_token=member_token,
+        channel_id=channel_id,
+        webhook_url=webhook_url,
+        ssrf_probe_url=ssrf_probe_url,
+        webhook_secret=webhook_secret,
+        expected_marker=bot_marker,
+        timeout_seconds=timeout_seconds,
+    ) as bot_cid:
+        r_trigger = await client.post(
+            f"/api/channels/{channel_id}/deliver",
+            json={
+                "from": {"kind": "user", "id": "chat_user", "display_name": "chat_user"},
+                "to": ["bot:e2e_bot"],
+                "content": {"text": f"Wake external bot for {bot_marker}"},
+            },
+        )
+        check(
+            r_trigger.status_code in (200, 201),
+            f"deliver bot trigger failed: {r_trigger.text}",
+        )
+        trigger_body = r_trigger.json()
+        trigger_msg_id = trigger_body["message_id"]
+        check(
+            "bot:e2e_bot" in (trigger_body.get("woken_members") or []),
+            f"Expected bot:e2e_bot in woken_members: {trigger_body}",
+        )
+
+        bot_deltas: list[dict[str, Any]] = []
+        bot_reply_event: dict[str, Any] | None = None
+        async with asyncio.timeout(timeout_seconds):
+            while bot_reply_event is None:
+                raw = await ws_live.recv()
+                frame = json.loads(raw)
+                ftype = frame.get("type")
+                if ftype == "ephemeral_delta":
+                    sender = frame.get("from") or {}
+                    if sender.get("kind") == "bot" and sender.get("id") == "e2e_bot":
+                        bot_deltas.append(frame)
+                elif ftype == "live_event":
+                    ev = frame.get("event") or {}
+                    sender = ev.get("from") or {}
+                    if sender.get("kind") == "bot" and sender.get("id") == "e2e_bot":
+                        bot_reply_event = ev
+
+        check(bool(bot_deltas), "Expected upstream publish_delta frames from bot:e2e_bot")
+        check(bot_reply_event is not None, "Expected committed reply from bot:e2e_bot")
+        assert bot_reply_event is not None
+        check(
+            bot_reply_event.get("reply_to") == trigger_msg_id,
+            f"Expected bot reply_to={trigger_msg_id!r}, got {bot_reply_event}",
+        )
+        reply_text = (bot_reply_event.get("content") or {}).get("text", "")
+        check(
+            f"BotStreamPart1({bot_marker})" in reply_text and "BotStreamPart2" in reply_text,
+            f"Unexpected bot reply body: {reply_text!r}",
+        )
+        check(
+            bot_reply_event.get("stream_id") == bot_deltas[0].get("stream_id"),
+            f"Bot stream_id mismatch: delta={bot_deltas[0]} commit={bot_reply_event}",
+        )
+
+        # Poll bot /status so webhook + WS both settle and confirm handler ran exactly once.
+        async def _bot_settled() -> dict[str, Any] | None:
+            raw_status = docker_exec(
+                bot_cid,
+                [
+                    "python",
+                    "-c",
+                    (
+                        "import urllib.request; "
+                        "print(urllib.request.urlopen('http://127.0.0.1:8080/status', timeout=2)"
+                        ".read().decode('utf-8'))"
+                    ),
+                ],
+            ).stdout.strip()
+            st = json.loads(raw_status)
+            if webhook_enabled and st.get("webhook_hits", 0) < 1:
+                return None
+            return st if st.get("replied_message_id") else None
+
+        bot_status = await poll_until(
+            _bot_settled,
+            timeout_seconds=timeout_seconds,
+            interval_seconds=0.3,
+            description="bot:e2e_bot webhook + WS deduplication status",
+        )
+        check(not bot_status.get("errors"), f"bot:e2e_bot reported errors: {bot_status}")
+        check(
+            bot_status.get("ssrf_rejected") is True,
+            f"Expected SSRF/allowlist 400 invalid_callback_url rejection: {bot_status}",
+        )
+        check(
+            bot_status.get("handler_invocations") == 1,
+            f"Expected exactly 1 deduplicated handler invocation, got {bot_status}",
+        )
+        if webhook_enabled:
+            check(
+                trigger_msg_id in bot_status.get("webhook_message_ids", []),
+                f"Webhook missing X-Kaly-Message-Id={trigger_msg_id!r}: {bot_status}",
+            )
+            if webhook_secret:
+                check(
+                    bot_status.get("webhook_signed") is True,
+                    f"Expected signed webhook header with secret configured: {bot_status}",
+                )
+            detail = (
+                f"kmt_v1 + ssrf_guard=400 + signed_webhook={bot_status.get('webhook_signed')} + "
+                f"ws_dedup(invocations=1) + deltas={len(bot_deltas)} + reply_to OK"
+            )
+        else:
+            detail = (
+                f"kmt_v1 + allowlist_guard=400 + ws_stream(invocations=1) + "
+                f"deltas={len(bot_deltas)} + reply_to OK"
+            )
+        tracker.ok("member_plane.external_bot_stream_webhook_dedup", detail)
+
+
 async def verify_stage2_retire_and_stage3_tombstone(
     client: httpx.AsyncClient,
     *,
@@ -1373,9 +1878,9 @@ async def verify_stage2_retire_and_stage3_tombstone(
     r_deliver_retired = await client.post(
         f"/api/channels/{channel_id}/deliver",
         json={
-            "from": "user:e2e_user",
-            "mentions": [f"thread:{thread_a_id}"],
-            "content": "Should be rejected on retired resource group.",
+            "from": {"kind": "user", "id": "chat_user", "display_name": "chat_user"},
+            "to": [f"thread:{thread_a_id}"],
+            "content": {"text": "Should be rejected on retired resource group."},
         },
     )
     check(
@@ -1591,9 +2096,9 @@ async def run_live_e2e(
                 json={
                     "resource_group_id": rg_id,
                     "title": channel_title,
-                    "dispatch_policy": "mention_only",
+                    "dispatch_policy": "targeted",
                     "members": [
-                        {"actor_kind": "user", "actor_id": "e2e_user", "role": "member"}
+                        {"actor_kind": "user", "actor_id": "chat_user", "role": "member"}
                     ],
                 },
             )
@@ -1686,6 +2191,18 @@ async def run_live_e2e(
                     agent_a_hash_v1=agent_a_hash_v1,
                     thread_a_id=thread_a_id,
                     thread_b_id=thread_b_id,
+                    run_id=run_id,
+                    timeout_seconds=timeout_seconds,
+                    tracker=tracker,
+                )
+
+                await verify_member_plane_bot_e2e(
+                    client,
+                    project=project,
+                    containers=containers,
+                    ws_live=ws_live,
+                    namespace=namespace,
+                    channel_id=channel_id,
                     run_id=run_id,
                     timeout_seconds=timeout_seconds,
                     tracker=tracker,

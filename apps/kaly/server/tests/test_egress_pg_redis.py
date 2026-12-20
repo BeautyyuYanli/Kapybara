@@ -2,15 +2,18 @@
 
 Activated when ``KALY_TEST_DATABASE_URL`` and ``KALY_TEST_REDIS_URL``
 are configured. Exercises real PG transactions, uniform write gating,
-all-member ``@mention`` persistence, ``auto_wake`` routing, write-ahead
-isolation/rollback, anti-loop credits (``blocked_threads`` + ``auto_wake_blocked``
-ThreadEvent), ``transcript_output`` recording, and live Redis Pub/Sub.
+structured ``to`` + ``reply_to`` addressing, three-stage Channel dispatch
+(``targeted | moderator | broadcast``), write-ahead isolation/rollback,
+anti-loop ``hop_count`` caps, quiet-channel cooldown recharge, credit pools
+(``blocked_members`` + ``auto_wake_blocked`` ThreadEvent), ``transcript_output``
+recording, and live Redis Pub/Sub.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -26,7 +29,7 @@ from kaly.egress import (
 )
 from kaly.storage import repositories
 from kaly.storage.db import Database
-from kaly.storage.errors import ConflictError, FencingError, ForbiddenError
+from kaly.storage.errors import BadRequestError, ConflictError, FencingError, ForbiddenError
 from kaly.storage.models import Channel, ChannelMessage, ControlSignal, InboxDelivery
 from kaly.storage.redis import (
     WAKE_CHANNEL,
@@ -119,7 +122,7 @@ async def _collect_pubsub_messages(
     return task
 
 
-async def test_router_uniform_write_gate_policies_auto_wake_and_mentions(
+async def test_router_uniform_write_gate_policies_auto_wake_and_structured_addressing(
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
@@ -130,10 +133,13 @@ async def test_router_uniform_write_gate_policies_auto_wake_and_mentions(
         ch = await repositories.create_channel(
             session,
             resource_group_id=rg.resource_group_id,
-            dispatch_policy="mention_only",
+            dispatch_policy="targeted",
             initial_members=[
                 repositories.MemberSpec(actor_kind="user", actor_id="u_1", role="member"),
                 repositories.MemberSpec(actor_kind="user", actor_id="u_obs", role="observer"),
+                repositories.MemberSpec(
+                    actor_kind="bot", actor_id="reviewer", role="member", auto_wake=True
+                ),
             ],
         )
         t_member = await repositories.create_thread(
@@ -173,7 +179,7 @@ async def test_router_uniform_write_gate_policies_auto_wake_and_mentions(
             ],
         )
         await repositories.update_channel(
-            session, ch.channel_id, default_responder=t_member.thread_id
+            session, ch.channel_id, default_responder=f"thread:{t_member.thread_id}"
         )
         await session.commit()
 
@@ -196,7 +202,6 @@ async def test_router_uniform_write_gate_policies_auto_wake_and_mentions(
                         channel_id=ch.channel_id,
                         from_actor=bad_sender,
                         content=MessageContent(text="unauthorized"),
-                        origin="user",
                     ),
                 )
             assert exc_forb.value.code == "channel_write_forbidden"
@@ -206,68 +211,120 @@ async def test_router_uniform_write_gate_policies_auto_wake_and_mentions(
             )
         ).scalar_one() == seq_before
 
-        # 1. mention_only: human without mentions wakes default_responder only.
+        # 0b. Invalid `to` recipient and invalid `reply_to` fail closed with 400.
+        with pytest.raises(BadRequestError) as exc_bad_to:
+            await router.deliver(
+                session,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef("user", "u_1"),
+                    to=["bot:nonexistent"],
+                    content=MessageContent(text="bad target"),
+                ),
+            )
+        assert exc_bad_to.value.code == "invalid_recipient"
+
+        with pytest.raises(BadRequestError) as exc_bad_reply:
+            await router.deliver(
+                session,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef("user", "u_1"),
+                    reply_to="msg_does_not_exist",
+                    content=MessageContent(text="bad reply"),
+                ),
+            )
+        assert exc_bad_reply.value.code == "invalid_reply_target"
+
+        # 1. targeted: user without `to`/`reply_to` wakes default_responder only.
         res_default = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("user", "u_1"),
                 content=MessageContent(text="hello team"),
-                origin="user",
             ),
         )
         assert res_default.created is True
-        assert res_default.woken_thread_ids == (t_member.thread_id,)
+        assert res_default.woken_members == (f"thread:{t_member.thread_id}",)
+        assert res_default.message.hop_count == 0
 
-        # 2. mention_only: non-human without mentions wakes 0 threads.
+        # 2a. targeted: proactive hop_count==0 non-user post reaches default_responder.
+        res_proactive_root = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch.channel_id,
+                from_actor=ActorRef("bot", "reviewer"),
+                content=MessageContent(text="proactive incident alert"),
+            ),
+        )
+        assert res_proactive_root.message.hop_count == 0
+        assert res_proactive_root.woken_members == (f"thread:{t_member.thread_id}",)
+
+        # 2b. targeted: reactive hop_count>=1 non-user post without to/reply_to wakes 0 members
+        #     (even when body text includes @<thread_id>, since Markdown scanning is removed).
         res_non_human = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t_mod.thread_id),
-                content=MessageContent(text="just a status update"),
-                origin="automation",
+                content=MessageContent(text=f"status update mentioning @{t_member.thread_id}"),
+                min_hop_count=1,
             ),
         )
-        assert res_non_human.woken_thread_ids == ()
+        assert res_non_human.message.hop_count == 1
+        assert res_non_human.message.to_members == []
+        assert res_non_human.woken_members == ()
 
-        # 3a. Standalone @planner (profile_id only, non-user origin so default_responder does not
-        #     fire): proves profile_id NEVER participates in @mention resolution or waking.
-        res_profile_only = await router.deliver(
+        # 3a. targeted: `reply_to` with empty `to` wakes parent author automatically (bot:reviewer).
+        res_bot_msg = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch.channel_id,
+                from_actor=ActorRef("bot", "reviewer"),
+                content=MessageContent(text="Found a lint issue"),
+            ),
+        )
+        res_reply_to_bot = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch.channel_id,
+                from_actor=ActorRef("user", "u_1"),
+                reply_to=res_bot_msg.message.message_id,
+                content=MessageContent(text="Can you fix it?"),
+            ),
+        )
+        assert res_reply_to_bot.woken_members == ("bot:reviewer",)
+        assert res_reply_to_bot.message.reply_to == res_bot_msg.message.message_id
+
+        # 3b. targeted: explicit structured `to` persists all valid recipients while waking
+        #     only auto_wake=True non-self writable members (including non-thread bots!).
+        res_targeted = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t_mod.thread_id),
-                content=MessageContent(text="hey @planner please check"),
-                origin="automation",
+                to=[
+                    f"thread:{t_member.thread_id}",
+                    f"thread:{t_mod.thread_id}",
+                    f"thread:{t_muted.thread_id}",
+                    "user:u_1",
+                    "bot:reviewer",
+                ],
+                content=MessageContent(text="Structured handoff"),
             ),
         )
-        assert res_profile_only.message.mentions == []
-        assert res_profile_only.woken_thread_ids == ()
-
-        # 3b. mention_only: mentions resolve compact + unique bare actor_id (NEVER profile_id!),
-        #     and persist all member kinds while waking only auto_wake=True non-self Threads.
-        res_mention = await router.deliver(
-            session,
-            DeliverInput(
-                channel_id=ch.channel_id,
-                from_actor=ActorRef("thread", t_mod.thread_id),
-                content=MessageContent(
-                    text=(
-                        f"ping @{t_member.thread_id} @planner @{t_mod.thread_id} "
-                        f"@{t_muted.thread_id} @u_1"
-                    )
-                ),
-                origin="automation",
-            ),
-        )
-        assert set(res_mention.message.mentions) == {
+        assert set(res_targeted.message.to_members) == {
             f"thread:{t_member.thread_id}",
             f"thread:{t_mod.thread_id}",
             f"thread:{t_muted.thread_id}",
             "user:u_1",
+            "bot:reviewer",
         }
-        assert res_mention.woken_thread_ids == (t_member.thread_id,)
+        assert set(res_targeted.woken_members) == {
+            f"thread:{t_member.thread_id}",
+            "bot:reviewer",
+        }
 
         # 4. broadcast: wakes all active member|moderator with auto_wake=True except self.
         await repositories.update_channel(session, ch.channel_id, dispatch_policy="broadcast")
@@ -277,35 +334,37 @@ async def test_router_uniform_write_gate_policies_auto_wake_and_mentions(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t_member.thread_id),
                 content=MessageContent(text="everyone listen"),
-                origin="automation",
             ),
         )
-        assert res_bcast.woken_thread_ids == (t_mod.thread_id,)
+        assert set(res_bcast.woken_members) == {f"thread:{t_mod.thread_id}", "bot:reviewer"}
 
-        # 5. moderator policy: wakes eligible moderators PLUS mentioned eligible members!
+        # 5. moderator policy: wakes eligible moderators PLUS explicitly addressed eligible members.
         await repositories.update_channel(session, ch.channel_id, dispatch_policy="moderator")
         res_mod_plus_member = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("user", "u_1"),
-                content=MessageContent(text=f"hey @{t_member.thread_id}"),
-                origin="user",
+                to=[f"thread:{t_member.thread_id}"],
+                content=MessageContent(text="Coordinate with lead"),
             ),
         )
-        assert set(res_mod_plus_member.woken_thread_ids) == {t_mod.thread_id, t_member.thread_id}
+        assert set(res_mod_plus_member.woken_members) == {
+            f"thread:{t_mod.thread_id}",
+            f"thread:{t_member.thread_id}",
+        }
 
         res_mod_dispatch = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t_mod.thread_id),
-                content=MessageContent(text=f"@{t_member.thread_id} take this"),
-                origin="automation",
+                to=[f"thread:{t_member.thread_id}"],
+                content=MessageContent(text="Take this task"),
                 idempotency_key="idem_mod_1",
             ),
         )
-        assert res_mod_dispatch.woken_thread_ids == (t_member.thread_id,)
+        assert res_mod_dispatch.woken_members == (f"thread:{t_member.thread_id}",)
         await session.commit()
 
     # Verify idempotency replay returns original message with zero side effects.
@@ -315,22 +374,22 @@ async def test_router_uniform_write_gate_policies_auto_wake_and_mentions(
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t_mod.thread_id),
-                content=MessageContent(text=f"@{t_member.thread_id} take this"),
-                origin="automation",
+                to=[f"thread:{t_member.thread_id}"],
+                content=MessageContent(text="Take this task"),
                 idempotency_key="idem_mod_1",
             ),
         )
         assert res_replay.created is False
         assert res_replay.message.message_id == res_mod_dispatch.message.message_id
-        assert res_replay.woken_thread_ids == ()
+        assert res_replay.woken_members == res_mod_dispatch.woken_members
         assert res_replay.post_commit_events == ()
 
 
-async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
+async def test_router_anti_loop_credits_hop_cap_paused_and_live_pubsub(
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
-    router = MessageRouter(redis_client)
+    router = MessageRouter(redis_client, max_wake_hops=3)
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(
@@ -339,7 +398,7 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
         ch = await repositories.create_channel(
             session,
             resource_group_id=rg.resource_group_id,
-            dispatch_policy="mention_only",
+            dispatch_policy="targeted",
             initial_members=[
                 repositories.MemberSpec(actor_kind="user", actor_id="u_human", role="member")
             ],
@@ -356,60 +415,59 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
         )
         await session.commit()
 
-    # 1. when="now" -> publishes live_event + WAKE_CHANNEL + steer on thread_control_key.
+    # 1. Waking thread publishes live_event + WAKE_CHANNEL + steer on thread_control_key.
     now_listener = await _collect_pubsub_messages(
         redis_client,
         [channel_stream_key(ch.channel_id), WAKE_CHANNEL, thread_control_key(t2.thread_id)],
         expected_count=3,
     )
     async with pg_database.session() as session:
-        res_now = await router.deliver(
+        res_1 = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t1.thread_id),
-                mentions=[f"thread:{t2.thread_id}"],
-                content=MessageContent(text="steer step"),
-                origin="automation",
-                when="now",
+                to=[f"thread:{t2.thread_id}"],
+                content=MessageContent(text="hop 1 step"),
+                min_hop_count=1,
             ),
         )
-        assert res_now.woken_thread_ids == (t2.thread_id,)
-        assert res_now.budget_hints == {t2.thread_id: 2}
+        assert res_1.woken_members == (f"thread:{t2.thread_id}",)
+        assert res_1.message.hop_count == 1
         await session.commit()
-    await router.publish_notifications(res_now)
+    await router.publish_notifications(res_1)
     now_events = await now_listener
-    assert (thread_control_key(t2.thread_id), "steer") in [
-        (topic, payload["type"]) for topic, payload in now_events
-    ]
+    now_topics = [(topic, payload["type"]) for topic, payload in now_events]
+    assert (channel_stream_key(ch.channel_id), "live_event") in now_topics
+    assert (WAKE_CHANNEL, "wake") in now_topics
+    assert (thread_control_key(t2.thread_id), "steer") in now_topics
 
-    # 2. when="interrupt" -> live_event + WAKE + interrupt control nudge; ZERO cancel signals.
-    int_listener = await _collect_pubsub_messages(
-        redis_client,
-        [channel_stream_key(ch.channel_id), WAKE_CHANNEL, thread_control_key(t2.thread_id)],
-        expected_count=3,
-    )
+    # 2. Second & third deliveries exhaust the 3-credit pool (keeping hop_count < max_wake_hops).
     async with pg_database.session() as session:
-        res_int = await router.deliver(
+        res_2 = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t1.thread_id),
-                mentions=[f"thread:{t2.thread_id}"],
-                content=MessageContent(text="interrupting step"),
-                origin="automation",
-                when="interrupt",
+                to=[f"thread:{t2.thread_id}"],
+                content=MessageContent(text="credit 2"),
+                min_hop_count=1,
             ),
         )
-        assert res_int.woken_thread_ids == (t2.thread_id,)
-        assert res_int.budget_hints == {t2.thread_id: 1}
+        assert res_2.woken_members == (f"thread:{t2.thread_id}",)
+
+        res_3 = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch.channel_id,
+                from_actor=ActorRef("thread", t1.thread_id),
+                to=[f"thread:{t2.thread_id}"],
+                content=MessageContent(text="last credit"),
+                min_hop_count=1,
+            ),
+        )
+        assert res_3.woken_members == (f"thread:{t2.thread_id}",)
         await session.commit()
-    await router.publish_notifications(res_int)
-    int_events = await int_listener
-    int_topics = [(topic, payload["type"]) for topic, payload in int_events]
-    assert (channel_stream_key(ch.channel_id), "live_event") in int_topics
-    assert (WAKE_CHANNEL, "wake") in int_topics
-    assert (thread_control_key(t2.thread_id), "interrupt") in int_topics
 
     async with pg_database.session() as verify_session:
         deliveries = (
@@ -423,7 +481,7 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
             .scalars()
             .all()
         )
-        assert [d.when for d in deliveries] == ["now", "interrupt"]
+        assert len(deliveries) == 3
         signals = (
             (
                 await verify_session.execute(
@@ -435,27 +493,7 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
         )
         assert signals == []
 
-    # 3. when="after_turn" -> WAKE_CHANNEL only (no thread_control_key nudge!).
-    async with pg_database.session() as session:
-        res_after = await router.deliver(
-            session,
-            DeliverInput(
-                channel_id=ch.channel_id,
-                from_actor=ActorRef("thread", t1.thread_id),
-                mentions=[f"thread:{t2.thread_id}"],
-                content=MessageContent(text="last credit"),
-                origin="automation",
-                when="after_turn",
-            ),
-        )
-        assert res_after.woken_thread_ids == (t2.thread_id,)
-        assert res_after.budget_hints == {t2.thread_id: 0}
-        assert all(
-            note.topic != thread_control_key(t2.thread_id) for note in res_after.post_commit_events
-        )
-        await session.commit()
-
-    # 4. Exhausted credits -> message persisted, 0 wakes, blocked_threads set, ZERO system msg!
+    # 3. Exhausted credits -> message persisted, 0 wakes, blocked_members set, ZERO system msg!
     chan_listener = await _collect_pubsub_messages(
         redis_client,
         [channel_stream_key(ch.channel_id)],
@@ -467,23 +505,23 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t1.thread_id),
-                mentions=[f"thread:{t2.thread_id}"],
+                to=[f"thread:{t2.thread_id}"],
                 content=MessageContent(text="should not wake"),
-                origin="automation",
+                min_hop_count=1,
             ),
         )
-        assert res_exh.woken_thread_ids == ()
-        assert len(res_exh.blocked_threads) == 1
-        assert res_exh.blocked_threads[0].thread_id == t2.thread_id
-        assert res_exh.blocked_threads[0].reason == "auto_wake_exhausted"
-        assert res_exh.blocked_threads[0].remaining_credits == 0
+        assert res_exh.woken_members == ()
+        assert len(res_exh.blocked_members) == 1
+        assert res_exh.blocked_members[0].member == f"thread:{t2.thread_id}"
+        assert res_exh.blocked_members[0].reason == "auto_wake_exhausted"
+        assert res_exh.blocked_members[0].remaining_credits == 0
         await session.commit()
     await router.publish_notifications(res_exh)
     received = await chan_listener
     assert len(received) == 1
     assert "message_kind" not in received[0][1]
 
-    # 5. Cross-RG human ingress resets BOTH the Channel's RG pool AND cross-RG woken Thread's pool.
+    # 4. Cross-RG human ingress resets BOTH Channel's RG pool AND cross-RG woken Thread's pool.
     async with pg_database.session() as session:
         rg_ext = await repositories.create_resource_group(
             session, namespace="ns_credits", auto_wake_credit_limit=2
@@ -498,27 +536,29 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t1.thread_id),
-                mentions=[f"thread:{t_ext.thread_id}"],
+                to=[f"thread:{t_ext.thread_id}"],
                 content=MessageContent(text="decrement external RG pool"),
-                origin="automation",
+                min_hop_count=1,
             ),
         )
-        assert res_ext_auto.woken_thread_ids == (t_ext.thread_id,)
-        assert (
-            await repositories.get_resource_group(session, rg_ext.resource_group_id)
-        ).auto_wake_credits == 1  # type: ignore[union-attr]
+        assert res_ext_auto.woken_members == (f"thread:{t_ext.thread_id}",)
+        rg_ext_row = await repositories.get_resource_group(session, rg_ext.resource_group_id)
+        assert rg_ext_row is not None
+        assert rg_ext_row.auto_wake_credits == 1
 
         res_human = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("user", "u_human"),
-                mentions=[f"thread:{t2.thread_id}", f"thread:{t_ext.thread_id}"],
+                to=[f"thread:{t2.thread_id}", f"thread:{t_ext.thread_id}"],
                 content=MessageContent(text="continue please"),
-                origin="user",
             ),
         )
-        assert set(res_human.woken_thread_ids) == {t2.thread_id, t_ext.thread_id}
+        assert set(res_human.woken_members) == {
+            f"thread:{t2.thread_id}",
+            f"thread:{t_ext.thread_id}",
+        }
         await session.commit()
 
     async with pg_database.session() as verify_session:
@@ -529,7 +569,25 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
         assert rg_reloaded is not None and rg_reloaded.auto_wake_credits == 3
         assert rg_ext_reloaded is not None and rg_ext_reloaded.auto_wake_credits == 2
 
-    # 6. auto_wake_paused circuit breaker blocks non-human wake via blocked_threads.
+    # 5. Chain hop_count reaching max_wake_hops blocks auto-wake without burning credits.
+    async with pg_database.session() as session:
+        res_hop_cap = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch.channel_id,
+                from_actor=ActorRef("thread", t1.thread_id),
+                to=[f"thread:{t2.thread_id}"],
+                content=MessageContent(text="too deep"),
+                min_hop_count=3,
+            ),
+        )
+        assert res_hop_cap.woken_members == ()
+        assert res_hop_cap.message.hop_count == 3
+        assert len(res_hop_cap.blocked_members) == 1
+        assert res_hop_cap.blocked_members[0].reason == "max_wake_hops_exceeded"
+        await session.commit()
+
+    # 6. auto_wake_paused circuit breaker blocks non-human wake via blocked_members.
     async with pg_database.session() as session:
         await repositories.update_resource_group_credits(
             session, rg.resource_group_id, auto_wake_paused=True
@@ -539,14 +597,14 @@ async def test_router_anti_loop_credits_paused_when_modes_and_live_pubsub(
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("thread", t1.thread_id),
-                mentions=[f"thread:{t2.thread_id}"],
+                to=[f"thread:{t2.thread_id}"],
                 content=MessageContent(text="blocked by pause switch"),
-                origin="automation",
+                min_hop_count=1,
             ),
         )
-        assert res_paused.woken_thread_ids == ()
-        assert len(res_paused.blocked_threads) == 1
-        assert res_paused.blocked_threads[0].reason == "auto_wake_paused"
+        assert res_paused.woken_members == ()
+        assert len(res_paused.blocked_members) == 1
+        assert res_paused.blocked_members[0].reason == "auto_wake_paused"
         await session.commit()
 
 
@@ -595,9 +653,8 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef("user", "u_wal"),
-                    mentions=[f"thread:{t1.thread_id}"],
+                    to=[f"thread:{t1.thread_id}"],
                     content=MessageContent(text="rolled back message"),
-                    origin="user",
                 ),
             )
             assert len(uncommitted.post_commit_events) >= 1
@@ -783,7 +840,7 @@ async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
                 content="unauthorized ping",
                 auto_commit=False,
             )
-        assert exc_unjoined.value.code == "channel_write_forbidden"
+        assert exc_unjoined.value.code == "channel_access_forbidden"
 
     # Join ch2 across RG boundary -> reply_to commits directly, records transcript_output AND
     # auto_wake_blocked (since rg2 has credit limit 0), fanning out auto_wake_blocked to ch2 + t1.
@@ -814,10 +871,10 @@ async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
             auto_commit=True,
         )
         assert cross_res.message.channel_id == ch2.channel_id
-        assert cross_res.woken_thread_ids == ()
-        assert len(cross_res.blocked_threads) == 1
-        assert cross_res.blocked_threads[0].thread_id == t2.thread_id
-        assert cross_res.blocked_threads[0].reason == "auto_wake_exhausted"
+        assert cross_res.woken_members == ()
+        assert len(cross_res.blocked_members) == 1
+        assert cross_res.blocked_members[0].member == f"thread:{t2.thread_id}"
+        assert cross_res.blocked_members[0].reason == "auto_wake_exhausted"
 
     blocked_frames = await blocked_listener
     assert (channel_stream_key(ch2.channel_id), "execution_step") in [
@@ -830,7 +887,7 @@ async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
         assert "auto_wake_blocked" in ev_types
         awb = next(e for e in events if e.event_type == "auto_wake_blocked")
         assert awb.payload_json["channel_id"] == ch2.channel_id
-        assert awb.payload_json["blocked_threads"][0]["thread_id"] == t2.thread_id
+        assert awb.payload_json["blocked_members"][0]["member"] == f"thread:{t2.thread_id}"
 
     # 3. deliver_draft: staged draft promotion + direct content + max_drafts_per_turn limit.
     staged = gate.stage_draft("turn_a", "recovered draft body")
@@ -845,7 +902,7 @@ async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
             auto_commit=True,
         )
         assert d1.message.body_text == "recovered draft body"
-        assert d1.message.metadata_json["turn_id"] == "turn_a"
+        assert d1.message.stream_id == "turn_a"
         assert gate.get_staged_draft("turn_a", staged.draft_id) is None
 
         d2 = await gate.deliver_draft(
@@ -874,7 +931,7 @@ async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
             )
         assert exc_cap.value.code == "draft_limit_exceeded"
 
-    # 4. commit_chat_message persists with turn_id, publishes live_event with turn_id, sets FLUSHED.
+    # 4. commit_chat_message persists with stream_id=turn_a, user-only auto reply_to, sets FLUSHED.
     commit_listener = await _collect_pubsub_messages(
         redis_client,
         [channel_stream_key(ch1.channel_id)],
@@ -888,13 +945,17 @@ async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
             turn_id="turn_a",
             expected_token=token,
             content="final answer",
+            trigger_message=seed.message,
             auto_commit=True,
         )
-        assert commit_res.message.metadata_json["turn_id"] == "turn_a"
+        assert commit_res.message.stream_id == "turn_a"
+        assert commit_res.message.reply_to == seed.message.message_id
         assert gate.get_turn_state("turn_a") == TurnEgressState.FLUSHED
     commit_events = await commit_listener
     assert commit_events[0][1]["type"] == "live_event"
-    assert commit_events[0][1]["turn_id"] == "turn_a"
+    assert commit_events[0][1]["event"]["stream_id"] == "turn_a"
+    assert "turn_id" not in commit_events[0][1]
+    assert "turn_id" not in commit_events[0][1]["event"]
 
     # Already-flushed turn rejects abort and further commits.
     with pytest.raises(ConflictError) as exc_abort:
@@ -927,7 +988,7 @@ async def test_router_and_gate_stale_fencing_rejects_zero_persist_and_archived_d
         ch = await repositories.create_channel(
             session,
             resource_group_id=rg.resource_group_id,
-            dispatch_policy="mention_only",
+            dispatch_policy="targeted",
             initial_members=[
                 repositories.MemberSpec(actor_kind="user", actor_id="u_1", role="member")
             ],
@@ -943,7 +1004,7 @@ async def test_router_and_gate_stale_fencing_rejects_zero_persist_and_archived_d
             channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch.channel_id)],
         )
         await repositories.update_channel(
-            session, ch.channel_id, default_responder=t_default.thread_id
+            session, ch.channel_id, default_responder=f"thread:{t_default.thread_id}"
         )
         stale_token = t_sender.fencing_token
         # Bump fencing_token via enqueue + claim so stale_token is outdated.
@@ -952,9 +1013,8 @@ async def test_router_and_gate_stale_fencing_rejects_zero_persist_and_archived_d
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("user", "u_1"),
-                mentions=[f"thread:{t_sender.thread_id}"],
+                to=[f"thread:{t_sender.thread_id}"],
                 content=MessageContent(text="seed"),
-                origin="user",
             ),
         )
         await session.commit()
@@ -975,7 +1035,6 @@ async def test_router_and_gate_stale_fencing_rejects_zero_persist_and_archived_d
                     channel_id=ch.channel_id,
                     from_actor=ActorRef("thread", t_sender.thread_id),
                     content=MessageContent(text="should not persist via router"),
-                    origin="automation",
                     expected_thread_fencing=(t_sender.thread_id, stale_token),
                 ),
             )
@@ -999,7 +1058,7 @@ async def test_router_and_gate_stale_fencing_rejects_zero_persist_and_archived_d
         msgs = await repositories.list_channel_messages(verify, ch.channel_id)
         assert [m.message_id for m in msgs] == [seed_msg.message.message_id]
 
-    # 3. Archiving default_responder preserves unmentioned human deliveries with 0 wakes.
+    # 3. Archiving default_responder preserves untargeted user deliveries with 0 wakes.
     async with pg_database.session() as session:
         await repositories.archive_thread(session, t_default.thread_id)
         res_after_arch = await router.deliver(
@@ -1008,10 +1067,208 @@ async def test_router_and_gate_stale_fencing_rejects_zero_persist_and_archived_d
                 channel_id=ch.channel_id,
                 from_actor=ActorRef("user", "u_1"),
                 content=MessageContent(text="anyone still around?"),
-                origin="user",
             ),
         )
         assert res_after_arch.created is True
         assert res_after_arch.message.body_text == "anyone still around?"
-        assert res_after_arch.woken_thread_ids == ()
+        assert res_after_arch.woken_members == ()
+        await session.commit()
+
+
+async def test_unacked_wake_hop_floor_cross_channel_reply_idempotency_zero_limit_and_gate_trigger(
+    pg_database: Database,
+    redis_client: RedisClient,
+) -> None:
+    """Verify P1-5/P2-1/P2-3 router and EgressGate anti-loop & addressing invariants."""
+    t0 = datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)
+    router = MessageRouter(redis_client, max_wake_hops=10, auto_wake_idle_reset_seconds=60)
+    gate = EgressGate(router=router, redis=redis_client)
+
+    async with pg_database.session() as session:
+        rg = await repositories.create_resource_group(
+            session, namespace="ns_inv", auto_wake_credit_limit=10, now=t0
+        )
+        t_default = await repositories.create_thread(
+            session, resource_group_id=rg.resource_group_id, now=t0
+        )
+        ch1 = await repositories.create_channel(
+            session,
+            resource_group_id=rg.resource_group_id,
+            dispatch_policy="targeted",
+            initial_members=[
+                repositories.MemberSpec("user", "alice", role="member", auto_wake=False),
+                repositories.MemberSpec("bot", "worker_bot", role="member", auto_wake=True),
+                repositories.MemberSpec(
+                    "thread", t_default.thread_id, role="member", auto_wake=True
+                ),
+            ],
+            now=t0,
+        )
+        ch2 = await repositories.create_channel(
+            session,
+            resource_group_id=rg.resource_group_id,
+            dispatch_policy="targeted",
+            initial_members=[
+                repositories.MemberSpec("user", "alice", role="member", auto_wake=False),
+                repositories.MemberSpec(
+                    "thread", t_default.thread_id, role="member", auto_wake=True
+                ),
+            ],
+            now=t0,
+        )
+        await repositories.update_channel(
+            session,
+            ch1.channel_id,
+            default_responder=f"thread:{t_default.thread_id}",
+            now=t0,
+        )
+
+        # 1. Idempotent replay preserves top-level woken_members (P2-1).
+        first = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch1.channel_id,
+                from_actor=ActorRef("user", "alice"),
+                to=["bot:worker_bot"],
+                content=MessageContent(text="idempotent wake"),
+                idempotency_key="idem_woken_parity",
+            ),
+            now=t0,
+        )
+        assert first.created is True
+        assert first.woken_members == ("bot:worker_bot",)
+
+        replay = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch1.channel_id,
+                from_actor=ActorRef("user", "alice"),
+                to=["bot:worker_bot"],
+                content=MessageContent(text="idempotent wake"),
+                idempotency_key="idem_woken_parity",
+            ),
+            now=t0,
+        )
+        assert replay.created is False
+        assert replay.message.message_id == first.message.message_id
+        assert replay.woken_members == ("bot:worker_bot",)
+
+        # 2. Cross-channel reply_to fails closed with 400 invalid_reply_target (P1-5 #4).
+        ch2_user_msg = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch2.channel_id,
+                from_actor=ActorRef("user", "alice"),
+                content=MessageContent(text="message on ch2"),
+            ),
+            now=t0,
+        )
+        with pytest.raises(BadRequestError) as err_xch:
+            await router.deliver(
+                session,
+                DeliverInput(
+                    channel_id=ch1.channel_id,
+                    from_actor=ActorRef("user", "alice"),
+                    reply_to=ch2_user_msg.message.message_id,
+                    content=MessageContent(text="cross channel reply"),
+                ),
+                now=t0,
+            )
+        assert err_xch.value.code == "invalid_reply_target"
+
+        # 3. Unacked-wake hop_count floor prevents hop reset & default_responder fallback (P1-5 #1).
+        # bot:worker_bot was woken by `first` (seq=1, hop_count=0) and has last_consumed_seq=0.
+        unacked_post = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch1.channel_id,
+                from_actor=ActorRef("bot", "worker_bot"),
+                content=MessageContent(text="posting without reply_to while wake is unacked"),
+            ),
+            now=t0 + timedelta(seconds=1),
+        )
+        assert unacked_post.message.hop_count == 1
+        assert unacked_post.woken_members == ()  # hop_count=1 does NOT fall back to default!
+
+        # Advancing bot:worker_bot's watermark past seq=1 restores hop_count=0 on proactive post.
+        await repositories.advance_member_watermark(
+            session,
+            channel_id=ch1.channel_id,
+            actor_kind="bot",
+            actor_id="worker_bot",
+            last_consumed_seq=first.message.seq,
+        )
+        proactive_post = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch1.channel_id,
+                from_actor=ActorRef("bot", "worker_bot"),
+                content=MessageContent(text="proactive alert after ack"),
+            ),
+            now=t0 + timedelta(seconds=2),
+        )
+        assert proactive_post.message.hop_count == 0
+        assert proactive_post.woken_members == (f"thread:{t_default.thread_id}",)
+
+        # 4. EgressGate.commit_chat_message leaves reply_to=None for non-user OR cross-channel
+        #    trigger_message (P1-5 #2).
+        claimed = await repositories.claim_pending_threads(
+            session, worker_id="wk_gate_trig", batch_size=1, lease_ttl_seconds=30
+        )
+        token = claimed[0].fencing_token
+        res_non_user_trig = await gate.commit_chat_message(
+            session,
+            target_channel_id=ch1.channel_id,
+            thread_id=t_default.thread_id,
+            turn_id="turn_non_user_trig",
+            expected_token=token,
+            content="reply to bot trigger",
+            trigger_message=proactive_post.message,
+            auto_commit=False,
+        )
+        assert res_non_user_trig.message.reply_to is None
+
+        res_xch_user_trig = await gate.commit_chat_message(
+            session,
+            target_channel_id=ch1.channel_id,
+            thread_id=t_default.thread_id,
+            turn_id="turn_xch_user_trig",
+            expected_token=token,
+            content="reply with cross-channel user trigger",
+            trigger_message=ch2_user_msg.message,
+            auto_commit=False,
+        )
+        assert res_xch_user_trig.message.reply_to is None
+
+        # 5. Quiet-channel cooldown recharge honors auto_wake_credit_limit == 0 (P2-3).
+        rg_zero = await repositories.create_resource_group(
+            session, namespace="ns_zero", auto_wake_credit_limit=0, now=t0
+        )
+        ch_zero = await repositories.create_channel(
+            session,
+            resource_group_id=rg_zero.resource_group_id,
+            dispatch_policy="targeted",
+            initial_members=[
+                repositories.MemberSpec("workflow", "cron", role="member", auto_wake=False),
+                repositories.MemberSpec("bot", "responder", role="member", auto_wake=True),
+            ],
+            now=t0,
+        )
+        await repositories.update_channel(
+            session, ch_zero.channel_id, default_responder="bot:responder", now=t0
+        )
+        res_zero = await router.deliver(
+            session,
+            DeliverInput(
+                channel_id=ch_zero.channel_id,
+                from_actor=ActorRef("workflow", "cron"),
+                content=MessageContent(text="root alert after quiet window on zero-limit RG"),
+            ),
+            now=t0 + timedelta(seconds=120),
+        )
+        assert res_zero.woken_members == ()
+        assert len(res_zero.blocked_members) == 1
+        assert res_zero.blocked_members[0].member == "bot:responder"
+        assert res_zero.blocked_members[0].reason == "auto_wake_exhausted"
+        assert res_zero.blocked_members[0].remaining_credits == 0
         await session.commit()

@@ -6,7 +6,7 @@
 
 ## 1. 技术栈与模块分层
 
-`apps/kapy/backend/` 使用 **Python + FastAPI + SQLModel + Alembic + `uv` + `pyrefly`**，且**严禁导入任何 `kaly.*` 或 `kapy_integration.*` 模块**，确保 Kapy 与 Kaly 之间只有纯净的 HTTP（`/v3/*`） / WebSocket（`WS /v3/stream`）外部服务契约：
+`apps/kapy/backend/` 使用 **Python + FastAPI + SQLModel + Alembic + `uv` + `pyrefly`**，仅依赖独立零内核依赖的 Member SDK **`kaly-member`**（`packages/kaly_member`，随 `deploy/docker/kapy-backend.Dockerfile` 打包），且**严禁导入或安装任何 `kaly.*`、`kapy_integration.*` 或 `opensol.*` 模块**，确保 Kapy 与 Kaly 之间只有纯净的 HTTP（控制面 `/v3/*` + 成员面 `/v3/member/*`） / WebSocket（`WS /v3/stream`）外部服务契约：
 
 ```text
 apps/kapy/backend/
@@ -26,13 +26,15 @@ apps/kapy/backend/
 
 ## 2. 外部 Kaly 服务客户端（`src/kapy/kaly_client/`）
 
-`kapy-backend` 将 `apps/kaly/server` 视为完全黑盒的外部服务（调用其 **v3** HTTP/WS API）：
-- **HTTP 客户端**：基于 `httpx.AsyncClient(base_url=settings.kaly_base_url)`，每请求携带 `Authorization: Bearer <KAPY_KALY_API_TOKEN>`，封装 `/v3/*` 全部控制端点：
+`kapy-backend` 将 `apps/kaly/server` 视为完全黑盒的外部服务（调用其 **v3** 控制面与成员面 HTTP/WS API）：
+- **控制面 HTTP 客户端（`KalyHttpClient`）**：基于共享连接池 `httpx.AsyncClient(base_url=settings.kaly_base_url)`，每请求携带 `Authorization: Bearer <KAPY_KALY_API_TOKEN>`，封装 `/v3/*` 控制端点：
   - `ResourceGroup`：`create` / `get` / `list_channels` / `list_threads` / `update_credits` / `retire`
-  - `Channel`：`create` / `get` / `patch` / `upsert_member` / `delete_member` / `deliver` / `list_messages`（支持 `mentioned_actor`）/ `search_messages`（支持 `mentioned_actor`）/ `archive`
-  - `Thread`：`create`（纯透传，不写书签）/ `get` / `events`（支持 `event_types`）/ `mount_machine` / `unmount_machine` / `cancel` / `withdraw` / `compact` / `rebuild_context` / `archive`
+  - `Channel`：`create`（`dispatch_policy: targeted | moderator | broadcast`，无内建成员） / `get` / `patch`（更新 `dispatch_policy` 或规范 `"kind:id"` `default_responder`） / `upsert_member` / `delete_member` / `list_messages`（支持 `target_member`）/ `search_messages`（支持 `target_member`）/ `archive`（控制面已移除 `deliver_channel_message`）
+  - `Thread`：`create`（纯透传，不写书签）/ `get` / `events`（支持 `event_types`）/ `mount_machine` / `unmount_machine` / `cancel` / `withdraw`（按 `{"message_id": str}` 撤回）/ `compact` / `rebuild_context` / `archive`
   - `Machine`：`create`（统一 `source`）/ `list` / `get`（含静态 `capabilities`）/ `fork` / `exec` / `keep_awake` / `files/{list,read,write,upload,download}` / `create_snapshot` / `delete_snapshot` / `retire`
   - `Governance`：`tombstones` / `revocations` / `healthz`
+- **成员面 OBO 代理（`kaly_member.MemberClient`）**：
+  - `POST /api/channels/{channel_id}/deliver` 复用共享 `httpx.AsyncClient`，通过 `kaly_member.MemberClient` + `MemberCredentials.on_behalf_of(api_token=settings.kaly_api_token, actor_kind=..., actor_id=..., display_name=...)` 调用 `POST /v3/member/channels/{channel_id}/messages`（携带 `X-Kaly-Member` / `X-Kaly-Namespace` / `X-Kaly-Display-Name` 头），发送纯结构化 `{content, to, reply_to, idempotency_key, metadata}` 并透传 `{message, message_id, channel_id, seq, created, woken_members}`。
 - **WebSocket 转发（`/api/stream` -> 外部 `WS /v3/stream`）**：
   - Vue 前端连接 `kapy-backend` 的 `WS /api/stream`（不直接暴露 `KAPY_KALY_API_TOKEN` 给浏览器）；
   - `kapy-backend` 将客户端订阅帧透传到外部 `kaly-gateway` 的 `WS /v3/stream`（使用请求头 `Authorization: Bearer <KAPY_KALY_API_TOKEN>`，满足 **LD-1**）；

@@ -1,6 +1,7 @@
-"""HTTP API v3 routes for FTS search, revocations, tombstones, local artifact blobs, and ops.
+"""HTTP API v3 routes for FTS search, member tokens, revocations, tombstones, blobs, and ops.
 
 Protected endpoints (require Bearer auth when configured):
+- ``POST /v3/member-tokens`` (mint stateless ``kmt_v1.*`` member tokens)
 - ``POST /v3/messages/search`` (fail-closed scoped FTS)
 - ``POST /v3/revocations``
 - ``POST /v3/tombstones`` (Stage 3 deletion fence + RG retirement + artifact purge + WS revoke)
@@ -26,6 +27,7 @@ from fastapi.responses import JSONResponse
 from sqlmodel import col, select
 
 from kaly.egress.router import serialize_channel_message
+from kaly.member.tokens import mint_member_token
 from kaly.spi.plumbing import render_prometheus_metrics
 from kaly.spi.standalone import LocalFsArtifactStore
 from kaly.storage import repositories
@@ -49,7 +51,12 @@ from .deps import (
     safe_publish_json,
 )
 from .errors import GatewayHTTPError
-from .schemas import CreateRevocationsRequest, CreateTombstoneRequest, SearchMessagesRequest
+from .schemas import (
+    CreateRevocationsRequest,
+    CreateTombstoneRequest,
+    MintMemberTokenRequest,
+    SearchMessagesRequest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +81,33 @@ def _sanitize_disposition_filename(filename: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+@protected_router.post("/member-tokens", status_code=201)
+async def create_member_token(
+    body: MintMemberTokenRequest,
+    session: DbSessionDep,
+    deps: GatewayDepsDep,
+) -> dict[str, Any]:
+    """Mint a stateless HMAC-SHA256 ``kmt_v1.*`` token for an external Channel member."""
+    await repositories.assert_not_tombstoned(session, namespace=body.namespace)
+    token, expires_at = mint_member_token(
+        signing_key=deps.member_signing_key,
+        namespace=body.namespace,
+        actor_kind=body.actor_kind,
+        actor_id=body.actor_id,
+        display_name=body.display_name,
+        ttl_seconds=body.ttl_seconds,
+        max_ttl_seconds=deps.member_token_max_ttl_seconds,
+    )
+    return {
+        "token": token,
+        "namespace": body.namespace.strip(),
+        "actor_kind": body.actor_kind.strip(),
+        "actor_id": body.actor_id.strip(),
+        "display_name": body.display_name.strip() if body.display_name else None,
+        "expires_at": expires_at.isoformat(),
+    }
+
+
 @protected_router.post("/messages/search")
 async def search_messages(
     body: SearchMessagesRequest,
@@ -85,7 +119,7 @@ async def search_messages(
         query=body.query,
         resource_group_ids=body.resource_group_ids,
         channel_ids=body.channel_ids,
-        mentioned_actor=body.mentioned_actor,
+        target_member=body.target_member,
         limit=body.limit,
         offset=body.offset,
     )

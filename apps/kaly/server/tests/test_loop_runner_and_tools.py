@@ -12,8 +12,7 @@ Channel/Thread invariants against live PostgreSQL + Redis:
    corrupted-checkpoint self-healing.
 3. Policy ``deny`` enforcement, multi-channel M:N addressing, ``auto_wake_blocked``
    sender events, and fail-closed membership/observer gating.
-4. Deferred deliveries (``when="when_idle"`` & mid-turn ``when="after_turn"`` never
-   leaked prematurely or double-injected), low-budget auto-wake convergence hint,
+4. Multi-message FIFO batch ingestion, mid-turn steering & low-budget auto-wake hint,
    dual-mode ``cooperative`` (including grace degradation & pending-work preservation)
    & ``force`` cancel (with deterministic pub/sub readiness & telemetry/callbacks),
    mid-turn ``steer``/``interrupt`` (with draft reset + preserved ``reply_to``),
@@ -271,10 +270,8 @@ async def _deliver_text(
     channel_id: str,
     thread_id: str,
     content: str,
-    when: str = "now",
-    input_id: str | None = None,
     from_actor: ActorRef | None = None,
-    origin: str = "user",
+    min_hop_count: int = 0,
 ) -> str:
     async with db.session() as session:
         res = await router.deliver(
@@ -282,11 +279,9 @@ async def _deliver_text(
             DeliverInput(
                 channel_id=channel_id,
                 from_actor=from_actor or ActorRef(kind="user", id="user_1"),
-                mentions=(f"thread:{thread_id}",),
+                to=(f"thread:{thread_id}",),
                 content=MessageContent(text=content),
-                when=when,  # type: ignore[arg-type]
-                input_id=input_id,
-                origin=origin,  # type: ignore[arg-type]
+                min_hop_count=min_hop_count,
             ),
         )
         await session.commit()
@@ -301,8 +296,6 @@ async def _deliver_and_claim(
     channel_id: str,
     thread_id: str,
     content: str,
-    when: str = "now",
-    input_id: str | None = None,
 ) -> tuple[str, int]:
     msg_id = await _deliver_text(
         db,
@@ -310,8 +303,6 @@ async def _deliver_and_claim(
         channel_id=channel_id,
         thread_id=thread_id,
         content=content,
-        when=when,
-        input_id=input_id,
     )
     async with db.session() as session:
         claimed = await repositories.claim_pending_threads(
@@ -522,18 +513,29 @@ async def test_full_turn_lifecycle_streaming_tool_effect_and_commit(
 
 
 # ---------------------------------------------------------------------------
-# 2. Deferred Deliveries (when_idle & mid-turn after_turn) & Low-Budget Hint
+# 2. FIFO Batch Ingestion, Mid-Turn Steer & Low-Budget Hint
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_deferred_deliveries_when_idle_and_after_turn_no_leak_or_double_inject(
+async def test_fifo_batch_ingest_mid_turn_steer_and_low_budget_hint(
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
     rg_id, ch_id, th_id = await _setup_thread(pg_database, auto_wake_credit_limit=2)
+    async with pg_database.session() as session:
+        await repositories.upsert_channel_member(
+            session,
+            channel_id=ch_id,
+            actor_kind="bot",
+            actor_id="ci_bot",
+            role="member",
+            auto_wake=False,
+        )
+        await session.commit()
 
-    # Case 1: when_idle (seq 1) alongside when="now" (seq 2).
+    # Case 1: Multiple pending deliveries on the same channel are consumed in FIFO order
+    # in a single turn with zero double injection on subsequent turns.
     runner1, router, _, gw1, _, _ = _build_runner(
         pg_database,
         redis_client,
@@ -542,23 +544,21 @@ async def test_deferred_deliveries_when_idle_and_after_turn_no_leak_or_double_in
             runtime_config={"provider": {"type": "openai", "model": "gpt-4o-mini"}},
             ephemeral_credentials={"api_key": "sk-d"},
         ),
-        steps=[_text_step("Handled now first.")],
+        steps=[_text_step("Handled both messages in FIFO order.")],
     )
     await _deliver_text(
         pg_database,
         router,
         channel_id=ch_id,
         thread_id=th_id,
-        content="DEFERRED_IDLE_MSG",
-        when="when_idle",
+        content="FIFO_MSG_1",
     )
     await _deliver_text(
         pg_database,
         router,
         channel_id=ch_id,
         thread_id=th_id,
-        content="IMMEDIATE_NOW_MSG",
-        when="now",
+        content="FIFO_MSG_2",
     )
     async with pg_database.session() as s:
         c1 = await repositories.claim_pending_threads(
@@ -568,39 +568,16 @@ async def test_deferred_deliveries_when_idle_and_after_turn_no_leak_or_double_in
     out1 = await runner1.run_turn(th_id, c1[0].fencing_token)
     assert out1.status == "completed"
     turn1_payload = json.dumps(gw1.calls[0]["payload"])
-    assert "IMMEDIATE_NOW_MSG" in turn1_payload
-    assert "DEFERRED_IDLE_MSG" not in turn1_payload
+    assert "FIFO_MSG_1" in turn1_payload
+    assert "FIFO_MSG_2" in turn1_payload
+    assert turn1_payload.index("FIFO_MSG_1") < turn1_payload.index("FIFO_MSG_2")
 
     async with pg_database.session() as s:
         th1 = await repositories.get_thread(s, th_id)
-        assert th1 is not None and th1.has_pending_work is True
+        assert th1 is not None and th1.has_pending_work is False
 
-    # Turn 2 consumes DEFERRED_IDLE_MSG once and must NOT re-inject IMMEDIATE_NOW_MSG!
-    runner2, _, _, gw2, _, _ = _build_runner(
-        pg_database,
-        redis_client,
-        admission_handler=lambda _r: AdmissionResult(
-            config_hash="cfg_def",
-            runtime_config={"provider": {"type": "openai", "model": "gpt-4o-mini"}},
-            ephemeral_credentials={"api_key": "sk-d"},
-        ),
-        steps=[_text_step("Handled idle message now.")],
-    )
-    async with pg_database.session() as s:
-        c2 = await repositories.claim_pending_threads(
-            s, worker_id="wk_def2", batch_size=1, lease_ttl_seconds=30
-        )
-        await s.commit()
-    out2 = await runner2.run_turn(th_id, c2[0].fencing_token)
-    assert out2.status == "completed"
-    # Check only the newly appended final user message in Turn 2!
-    last_user_msgs_2 = [
-        m["content"] for m in gw2.calls[0]["payload"]["messages"] if m["role"] == "user"
-    ]
-    assert "DEFERRED_IDLE_MSG" in last_user_msgs_2[-1]
-    assert "IMMEDIATE_NOW_MSG" not in last_user_msgs_2[-1]
-
-    # Case 2: Mid-turn after_turn + mid-turn now steer (plus low-budget hint on non-user message).
+    # Case 2: Mid-turn steer injects cleanly while a tool is running, and non-user wake
+    # decrements credit pool without duplicating earlier inputs.
     tool_entered = asyncio.Event()
     tool_release = asyncio.Event()
 
@@ -635,23 +612,14 @@ async def test_deferred_deliveries_when_idle_and_after_turn_no_leak_or_double_in
     task3 = asyncio.create_task(runner3.run_turn(th_id, tok3))
     await asyncio.wait_for(tool_entered.wait(), timeout=5.0)
 
-    # Deliver after_turn BEFORE steer_now so after_turn has LOWER seq than steer_now!
     await _deliver_text(
         pg_database,
         router3,
         channel_id=ch_id,
         thread_id=th_id,
-        content="MIDTURN_AFTER_TURN_MSG",
-        when="after_turn",
-        origin="automation",
-    )
-    await _deliver_text(
-        pg_database,
-        router3,
-        channel_id=ch_id,
-        thread_id=th_id,
-        content="MIDTURN_STEER_NOW_MSG",
-        when="now",
+        content="MIDTURN_STEER_BOT_MSG",
+        from_actor=ActorRef(kind="bot", id="ci_bot"),
+        min_hop_count=1,
     )
     tool_release.set()
     out3 = await asyncio.wait_for(task3, timeout=5.0)
@@ -660,35 +628,13 @@ async def test_deferred_deliveries_when_idle_and_after_turn_no_leak_or_double_in
     step2_user_msgs = [
         m["content"] for m in gw3.calls[1]["payload"]["messages"] if m["role"] == "user"
     ]
-    assert "MIDTURN_STEER_NOW_MSG" in step2_user_msgs[-1]
-    assert "MIDTURN_AFTER_TURN_MSG" not in json.dumps(gw3.calls[1]["payload"])
+    assert "MIDTURN_STEER_BOT_MSG" in step2_user_msgs[-1]
+    assert "FIFO_MSG_1" not in step2_user_msgs[-1]
 
-    # Turn 4 runs MIDTURN_AFTER_TURN_MSG once (with low-budget hint!) without duplicating steer!
-    runner4, _, _, gw4, _, _ = _build_runner(
-        pg_database,
-        redis_client,
-        admission_handler=lambda _r: AdmissionResult(
-            config_hash="cfg_def3",
-            runtime_config={"provider": {"type": "openai", "model": "gpt-4o-mini"}},
-            ephemeral_credentials={"api_key": "sk-d"},
-        ),
-        steps=[_text_step("Handled after_turn message.")],
-    )
     async with pg_database.session() as s:
         rg = await repositories.get_resource_group(s, rg_id)
-        assert rg is not None and rg.auto_wake_credits is not None and rg.auto_wake_credits <= 2
-        c4 = await repositories.claim_pending_threads(
-            s, worker_id="wk_def4", batch_size=1, lease_ttl_seconds=30
-        )
-        await s.commit()
-    out4 = await runner4.run_turn(th_id, c4[0].fencing_token)
-    assert out4.status == "completed"
-    last_user_4 = [
-        m["content"] for m in gw4.calls[0]["payload"]["messages"] if m["role"] == "user"
-    ][-1]
-    assert "MIDTURN_AFTER_TURN_MSG" in last_user_4
-    assert "MIDTURN_STEER_NOW_MSG" not in last_user_4
-    assert "[budget:" in last_user_4
+        assert rg is not None and rg.auto_wake_credits == 1
+    assert "[budget:" in step2_user_msgs[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -1222,20 +1168,27 @@ async def test_policy_deny_multichannel_addressing_and_auto_wake_blocked(
                 (
                     "tc_obs_fail",
                     "reply_to",
-                    {"to": f"channel:{ch_obs.channel_id}", "content": "Observer cannot write"},
+                    {"channel_id": ch_obs.channel_id, "content": "Observer cannot write"},
                 ),
                 (
                     "tc_cross",
                     "reply_to",
                     {
-                        "to": f"channel:{ch_b.channel_id}",
+                        "channel_id": ch_b.channel_id,
                         "content": "Posted cleanly to channel B!",
                     },
                 ),
+                (
+                    "tc_ping_blocked",
+                    "reply_to",
+                    {
+                        "channel_id": ch_a_id,
+                        "to": [f"thread:{peer_blocked.thread_id}"],
+                        "content": "Ping peer on channel A.",
+                    },
+                ),
             ),
-            _text_step(
-                f"@to: channel:{ch_a_id}\nPing @thread:{peer_blocked.thread_id} on channel A."
-            ),
+            _text_step("DONE"),
         ],
         custom_handlers={"forbidden_tool": forbidden_tool},
         custom_schemas=[
@@ -1267,7 +1220,7 @@ async def test_policy_deny_multichannel_addressing_and_auto_wake_blocked(
         ch_obs.channel_id: "observer",
     }
     assert tool_returns["tc_obs_fail"]["error"] == "tool_execution_error"
-    assert "not a writable member" in tool_returns["tc_obs_fail"]["message"]
+    assert "does not have write access" in tool_returns["tc_obs_fail"]["message"]
     assert ch_obs.channel_id in tool_returns["tc_obs_fail"]["message"]
 
     async with pg_database.session() as session:
@@ -1281,16 +1234,16 @@ async def test_policy_deny_multichannel_addressing_and_auto_wake_blocked(
         msgs_a = await repositories.list_channel_messages(session, ch_a_id, after_seq=0)
         assert not any("Posted cleanly to channel B!" in m.body_text for m in msgs_a)
         assert any(
-            m.from_id == th_id and f"thread:{peer_blocked.thread_id}" in m.mentions
+            m.from_id == th_id and f"thread:{peer_blocked.thread_id}" in m.to_members
             for m in msgs_a
         )
         # Sender th_id gets auto_wake_blocked ThreadEvent since RG credits == 0!
         evs = await repositories.list_thread_events(session, th_id, after_seq=0, limit=100)
         blocked_evs = [e for e in evs if e.event_type == "auto_wake_blocked"]
         assert len(blocked_evs) == 1
-        assert blocked_evs[0].payload_json["blocked_threads"] == [
+        assert blocked_evs[0].payload_json["blocked_members"] == [
             {
-                "thread_id": peer_blocked.thread_id,
+                "member": f"thread:{peer_blocked.thread_id}",
                 "reason": "auto_wake_exhausted",
                 "remaining_credits": 0,
             }
@@ -1347,14 +1300,13 @@ async def test_cooperative_and_force_cancel_with_grace_degradation(
     await asyncio.wait_for(tool_started.wait(), timeout=5.0)
     await _wait_for_control_listener(redis_client, th_id)
 
-    # Enqueue deferred delivery while running: coop cancel must keep has_pending_work=True.
+    # Enqueue delivery while running: coop cancel must keep has_pending_work=True.
     await _deliver_text(
         pg_database,
         router,
         channel_id=ch_id,
         thread_id=th_id,
         content="Queued after coop",
-        when="after_turn",
     )
     async with pg_database.session() as session:
         await repositories.create_control_signal(
@@ -1495,7 +1447,7 @@ async def test_cooperative_and_force_cancel_with_grace_degradation(
 
 
 @pytest.mark.asyncio
-async def test_mid_turn_steer_interrupt_draft_reset_withdraw_and_input_dropped(
+async def test_mid_turn_steer_interrupt_reset_withdraw_and_input_dropped(
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
@@ -1542,25 +1494,21 @@ async def test_mid_turn_steer_interrupt_draft_reset_withdraw_and_input_dropped(
             DeliverInput(
                 channel_id=ch_id,
                 from_actor=ActorRef(kind="user", id="user_1"),
-                mentions=(f"thread:{th_id}",),
+                to=(f"thread:{th_id}",),
                 content=MessageContent(text="STEER_NEW_DIRECTION"),
-                when="now",
-                input_id="inp_keep",
             ),
         )
-        await router.deliver(
+        drop_res = await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch_id,
                 from_actor=ActorRef(kind="user", id="user_1"),
-                mentions=(f"thread:{th_id}",),
+                to=(f"thread:{th_id}",),
                 content=MessageContent(text="SHOULD_BE_WITHDRAWN"),
-                when="now",
-                input_id="inp_drop",
             ),
         )
         withdrawn_count = await repositories.withdraw_inbox_delivery(
-            session, thread_id=th_id, input_id="inp_drop"
+            session, thread_id=th_id, message_id=drop_res.message.message_id
         )
         assert withdrawn_count == 1
         await session.commit()
@@ -1574,34 +1522,63 @@ async def test_mid_turn_steer_interrupt_draft_reset_withdraw_and_input_dropped(
     assert "STEER_NEW_DIRECTION" in step2_json
     assert "SHOULD_BE_WITHDRAWN" not in step2_json
 
-    # Test 2: Mid-turn interrupt preserves committed reply_to, discards uncommitted draft,
-    # emits draft_reset frame on channel_stream_key, and replans!
-    int_stream_started = asyncio.Event()
+    # Test 2: Text+tool step emits `reset` ephemeral_delta, and mid-turn steer escalates
+    # turn_min_hop_count on BOTH subsequent reply_to tool calls AND final plain-text commit!
+    async with pg_database.session() as session:
+        await repositories.upsert_channel_member(
+            session,
+            channel_id=ch_id,
+            actor_kind="bot",
+            actor_id="peer_bot",
+            role="member",
+            auto_wake=True,
+        )
+        await session.commit()
 
-    async def interruptible_stream(
+    hop_tool_entered = asyncio.Event()
+    hop_tool_proceed = asyncio.Event()
+
+    async def hop_barrier_tool(_ctx: TunnelContext, _args: Mapping[str, Any]) -> dict[str, Any]:
+        hop_tool_entered.set()
+        await asyncio.wait_for(hop_tool_proceed.wait(), timeout=5.0)
+        return {"ok": True}
+
+    async def text_then_tool_stream(
         _pc: Mapping[str, Any], _cred: Mapping[str, Any], _payload: Mapping[str, Any]
     ) -> AsyncIterator[ModelStreamChunk]:
         yield ModelStreamChunk(kind="text_delta", text="UNCOMMITTED_")
-        await asyncio.sleep(0.025)  # Exceed 0.01s coalescer window so next chunk flushes live!
+        await asyncio.sleep(0.025)
         yield ModelStreamChunk(kind="text_delta", text="OLD_PLAN_DRAFT")
-        int_stream_started.set()
-        await asyncio.sleep(30.0)
-        yield ModelStreamChunk(kind="done", finish_reason="stop")
+        yield ModelStreamChunk(
+            kind="tool_call_delta",
+            tool_call_index=0,
+            tool_call_id="tc_barrier",
+            tool_name="hop_barrier",
+            arguments_delta="{}",
+        )
+        yield ModelStreamChunk(kind="done", finish_reason="tool_calls")
 
     runner_int, router_int, _, gateway_int, _, _ = _build_runner(
         pg_database,
         redis_client,
         admission_handler=lambda _r: AdmissionResult(
             config_hash="cfg_int",
-            runtime_config={"provider": {"type": "openai", "model": "gpt-4o-mini"}},
+            runtime_config={
+                "provider": {"type": "openai", "model": "gpt-4o-mini"},
+                "tool_policies": {"hop_barrier": "allow"},
+            },
             ephemeral_credentials={"api_key": "sk-i"},
         ),
         steps=[
+            text_then_tool_stream,
             _tool_step(
-                ("tc_rt", "reply_to", {"to": f"channel:{ch_id}", "content": "COMMITTED_PROGRESS"})
+                ("tc_rt", "reply_to", {"channel_id": ch_id, "content": "COMMITTED_PROGRESS"})
             ),
-            interruptible_stream,
-            _text_step("Switched to urgent interrupt task!"),
+            _text_step("Final reply after escalated steer!"),
+        ],
+        custom_handlers={"hop_barrier": hop_barrier_tool},
+        custom_schemas=[
+            {"name": "hop_barrier", "description": "Barrier", "inputSchema": {"type": "object"}}
         ],
     )
 
@@ -1624,22 +1601,43 @@ async def test_mid_turn_steer_interrupt_draft_reset_withdraw_and_input_dropped(
     await sub_ready.wait()
 
     try:
-        _, token_int = await _deliver_and_claim(
-            pg_database, router_int, channel_id=ch_id, thread_id=th_id, content="Old plan"
-        )
-        task_int = asyncio.create_task(runner_int.run_turn(th_id, token_int))
-        await asyncio.wait_for(int_stream_started.wait(), timeout=5.0)
-        await _wait_for_control_listener(redis_client, th_id)
-        await asyncio.sleep(0.04)  # Let delta flush fire before interrupting.
+        # Initial wake from bot:peer_bot with min_hop_count=1 -> turn starts at min_hop=2.
+        async with pg_database.session() as session:
+            init_dlv = await router_int.deliver(
+                session,
+                DeliverInput(
+                    channel_id=ch_id,
+                    from_actor=ActorRef("bot", "peer_bot"),
+                    to=[f"thread:{th_id}"],
+                    content=MessageContent(text="Initial hop-1 task"),
+                    min_hop_count=1,
+                ),
+            )
+            await session.commit()
+        await router_int.publish_notifications(init_dlv)
+        async with pg_database.session() as session:
+            c_hop = await repositories.claim_pending_threads(
+                session, worker_id="wk_hop", batch_size=1, lease_ttl_seconds=30
+            )
+            await session.commit()
+        task_int = asyncio.create_task(runner_int.run_turn(th_id, c_hop[0].fencing_token))
+        await asyncio.wait_for(hop_tool_entered.wait(), timeout=5.0)
 
-        await _deliver_text(
-            pg_database,
-            router_int,
-            channel_id=ch_id,
-            thread_id=th_id,
-            content="URGENT_INTERRUPT_NOW",
-            when="interrupt",
-        )
+        # Mid-turn steer from bot:peer_bot with min_hop_count=4 -> escalates turn_min_hop to 5!
+        async with pg_database.session() as session:
+            steer_hop = await router_int.deliver(
+                session,
+                DeliverInput(
+                    channel_id=ch_id,
+                    from_actor=ActorRef("bot", "peer_bot"),
+                    to=[f"thread:{th_id}"],
+                    content=MessageContent(text="ESCALATED_STEER_HOP_4"),
+                    min_hop_count=4,
+                ),
+            )
+            await session.commit()
+        await router_int.publish_notifications(steer_hop)
+        hop_tool_proceed.set()
         out_int = await asyncio.wait_for(task_int, timeout=5.0)
         await asyncio.sleep(0.05)
     finally:
@@ -1649,17 +1647,20 @@ async def test_mid_turn_steer_interrupt_draft_reset_withdraw_and_input_dropped(
 
     assert out_int.status == "completed"
     assert len(gateway_int.calls) == 3
-    assert "URGENT_INTERRUPT_NOW" in json.dumps(gateway_int.calls[2]["payload"])
+    assert "ESCALATED_STEER_HOP_4" in json.dumps(gateway_int.calls[1]["payload"])
     assert any(
         f.get("type") == "ephemeral_delta"
         and isinstance(f.get("delta"), dict)
-        and f["delta"].get("kind") == "draft_reset"
+        and f["delta"].get("kind") == "reset"
         for f in ch_frames
     )
     async with pg_database.session() as session:
         msgs = await repositories.list_channel_messages(session, ch_id, after_seq=0, limit=50)
-        assert any(m.body_text == "COMMITTED_PROGRESS" for m in msgs)
-        assert any(m.body_text == "Switched to urgent interrupt task!" for m in msgs)
+        progress_msg = next(m for m in msgs if m.body_text == "COMMITTED_PROGRESS")
+        final_msg = next(m for m in msgs if m.body_text == "Final reply after escalated steer!")
+        assert progress_msg.hop_count == 5
+        assert final_msg.hop_count == 5
+        assert final_msg.reply_to is None
         assert not any("UNCOMMITTED_OLD_PLAN_DRAFT" in m.body_text for m in msgs)
 
     # Test 3: Pre-turn force cancel emits input_dropped for pending queued deliveries.
@@ -1778,7 +1779,7 @@ async def test_admission_egress_recovery_exhaustion_done_and_separate_guardrails
             tool_call_index=0,
             tool_call_id="tc_deliver_draft",
             tool_name="deliver_draft",
-            arguments_delta=json.dumps({"draft_id": draft_id, "to": f"channel:{ch_id}"}),
+            arguments_delta=json.dumps({"draft_id": draft_id, "channel_id": ch_id}),
         )
         yield ModelStreamChunk(kind="done", finish_reason="tool_calls")
 
@@ -1956,7 +1957,8 @@ async def test_runtime_tool_permissions_and_machine_lost_handling(
             channel_id=ch_id,
             from_kind="user",
             from_id="user_1",
-            mentions=(f"thread:{th_other.thread_id}",),
+            to_members=(f"thread:{th_other.thread_id}",),
+            woken_members=(f"thread:{th_other.thread_id}",),
             body_text="secret_mentioned_other_thread",
         )
         await repositories.append_channel_message(
@@ -1964,7 +1966,8 @@ async def test_runtime_tool_permissions_and_machine_lost_handling(
             channel_id=ch_id,
             from_kind="user",
             from_id="user_1",
-            mentions=(f"thread:{th_id}",),
+            to_members=(f"thread:{th_id}",),
+            woken_members=(f"thread:{th_id}",),
             body_text="visible_mentioned_this_thread",
         )
 
@@ -2062,7 +2065,8 @@ async def test_runtime_tool_permissions_and_machine_lost_handling(
             await repositories.advance_member_watermark(
                 session,
                 channel_id=ch_id,
-                thread_id=th_id,
+                actor_kind="thread",
+                actor_id=th_id,
                 expected_token=fencing_token,
                 last_consumed_seq=1,
             )
@@ -2080,28 +2084,28 @@ async def test_runtime_tool_permissions_and_machine_lost_handling(
             mem_after_read = await session.get(ChannelMember, (ch_id, "thread", th_id))
             assert mem_after_read is not None and mem_after_read.last_consumed_seq == 1
 
-        # Joined channel read with only_mentioned_me=True filters strictly by mentions!
-        read_mentioned = await executor.call_tool(
+        # Joined channel read with woken_only=True filters strictly by woken_members!
+        read_woken = await executor.call_tool(
             ctx,
             "read_channel_messages",
-            {"channel_id": ch_id, "after_seq": 0, "limit": 20, "only_mentioned_me": True},
+            {"channel_id": ch_id, "after_seq": 0, "limit": 20, "woken_only": True},
         )
-        assert [m["content"]["text"] for m in read_mentioned["messages"]] == [
+        assert [m["content"]["text"] for m in read_woken["messages"]] == [
             "visible_mentioned_this_thread"
         ]
 
-        # Negative AND positive controls for search_channel_messages(only_mentioned_me=True)!
+        # Negative AND positive controls for search_channel_messages(woken_only=True)!
         assert (
             await executor.call_tool(
                 ctx,
                 "search_channel_messages",
-                {"query": "secret", "channel_id": ch_id, "only_mentioned_me": True},
+                {"query": "secret", "channel_id": ch_id, "woken_only": True},
             )
         )["messages"] == []
         pos_search = await executor.call_tool(
             ctx,
             "search_channel_messages",
-            {"query": "visible_mentioned", "channel_id": ch_id, "only_mentioned_me": True},
+            {"query": "visible_mentioned", "channel_id": ch_id, "woken_only": True},
         )
         assert len(pos_search["messages"]) == 1
         assert pos_search["messages"][0]["content"]["text"] == "visible_mentioned_this_thread"
@@ -2410,14 +2414,14 @@ async def test_all_runtime_tools_end_to_end(
         assert any(m["actor_id"] == th_id for m in members_res["members"])
 
         rt = await executor.call_tool(
-            ctx, "reply_to", {"to": f"channel:{ch_id}", "content": "Direct reply_to body"}
+            ctx, "reply_to", {"channel_id": ch_id, "content": "Direct reply_to body"}
         )
         assert rt["delivered"] is True
 
         rt_ext = await executor.call_tool(
             ctx,
             "reply_to",
-            {"to": f"channel:{ch_ext.channel_id}", "content": "Second-channel hello"},
+            {"channel_id": ch_ext.channel_id, "content": "Second-channel hello"},
         )
         assert rt_ext["delivered"] is True and rt_ext["channel_id"] == ch_ext.channel_id
         # Pure orthogonal channels: zero outbound_mirror on ch_id!
@@ -2467,10 +2471,9 @@ async def test_rebuild_unresolved_tool_warning_no_double_inject_and_concurrent_m
 
     - Active rebuild keeps unresolved ToolEffect(status='started') warning in
       ``[system:context_rebuilt]`` and records non-empty ``repaired_effect_ids``.
-    - Active rebuild injects the triggering inbound message ONCE (never twice) and
-      does NOT leak a pending ``when_idle`` deferred delivery prematurely.
+    - Active rebuild injects the triggering inbound message ONCE (never twice) cleanly.
     - Committing an outbound reply does NOT advance ``highest_consumed_seq`` past
-      a concurrent non-mention channel message posted while Turn 1 was running.
+      a concurrent non-targeted channel message posted while Turn 1 was running.
     """
     _, ch_id, th_id = await _setup_thread(pg_database)
 
@@ -2490,8 +2493,7 @@ async def test_rebuild_unresolved_tool_warning_no_double_inject_and_concurrent_m
     )
     assert (await runner0.run_turn(th_id, tok0)).status == "completed"
 
-    # Seed a dangling started ToolEffect + a pending when_idle deferred message +
-    # a triggering `now` message + explicit rebuild_context signal.
+    # Seed a dangling started ToolEffect + a triggering message + explicit rebuild_context signal.
     async with pg_database.session() as session:
         th_row = await repositories.get_thread(session, th_id)
         assert th_row is not None
@@ -2515,26 +2517,15 @@ async def test_rebuild_unresolved_tool_warning_no_double_inject_and_concurrent_m
         )
         await session.commit()
 
-    # Queue deferred when_idle delivery BEFORE the triggering `now` delivery + rebuild signal.
+    # Queue triggering delivery alongside rebuild_context signal.
     async with pg_database.session() as session:
         await router.deliver(
             session,
             DeliverInput(
                 channel_id=ch_id,
                 from_actor=ActorRef(kind="user", id="user_1"),
-                mentions=(f"thread:{th_id}",),
-                content=MessageContent(text="DEFERRED_IDLE_ONLY_TURN2"),
-                when="when_idle",
-            ),
-        )
-        await router.deliver(
-            session,
-            DeliverInput(
-                channel_id=ch_id,
-                from_actor=ActorRef(kind="user", id="user_1"),
-                mentions=(f"thread:{th_id}",),
+                to=(f"thread:{th_id}",),
                 content=MessageContent(text="TRIGGER_REBUILD_ONCE_TOKEN"),
-                when="now",
             ),
         )
         await repositories.create_control_signal(
@@ -2554,7 +2545,7 @@ async def test_rebuild_unresolved_tool_warning_no_double_inject_and_concurrent_m
             runtime_config={"provider": {"type": "openai", "model": "gpt-4o-mini"}},
             ephemeral_credentials={"api_key": "sk-r2"},
         ),
-        steps=[_text_step("Rebuilt reply"), _text_step("Deferred turn reply")],
+        steps=[_text_step("Rebuilt reply"), _text_step("Follow-up reply")],
     )
     async with pg_database.session() as session:
         c_rb = await repositories.claim_pending_threads(
@@ -2568,9 +2559,8 @@ async def test_rebuild_unresolved_tool_warning_no_double_inject_and_concurrent_m
     # Finding #2: unresolved tool warning present & repaired_effect_ids persisted.
     assert "[system:context_rebuilt]" in sent1
     assert "tc_unres_rb" in sent1 and "deploy_release" in sent1
-    # Finding #4: triggering message appears EXACTLY ONCE; deferred when_idle NOT leaked!
+    # Finding #4: triggering message appears EXACTLY ONCE!
     assert sent1.count("TRIGGER_REBUILD_ONCE_TOKEN") == 1
-    assert "DEFERRED_IDLE_ONLY_TURN2" not in sent1
 
     async with pg_database.session() as session:
         evs = await repositories.list_thread_events(session, th_id, after_seq=0, limit=100)
@@ -2587,7 +2577,10 @@ async def test_rebuild_unresolved_tool_warning_no_double_inject_and_concurrent_m
             eff.tool_call_id == "tc_unres_rb" and eff.status == "interrupted" for eff in effects
         )
 
-    # Turn 2: Deferred `when_idle` delivery now arrives cleanly, without duplicating Turn 1.
+    # Turn 2: Follow-up delivery arrives cleanly without duplicating Turn 1.
+    await _deliver_text(
+        pg_database, router, channel_id=ch_id, thread_id=th_id, content="FOLLOWUP_TURN2_TOKEN"
+    )
     async with pg_database.session() as session:
         c_def = await repositories.claim_pending_threads(
             session, worker_id="wk_rb_r2", batch_size=1, lease_ttl_seconds=30
@@ -2597,7 +2590,7 @@ async def test_rebuild_unresolved_tool_warning_no_double_inject_and_concurrent_m
     out_rb2 = await runner_rb.run_turn(th_id, c_def[0].fencing_token)
     assert out_rb2.status == "completed"
     sent2 = json.dumps(gw_rb.calls[1]["payload"])
-    assert sent2.count("DEFERRED_IDLE_ONLY_TURN2") == 1
+    assert sent2.count("FOLLOWUP_TURN2_TOKEN") == 1
     assert sent2.count("TRIGGER_REBUILD_ONCE_TOKEN") == 1
 
     # Finding #3: Concurrent non-mention channel message posted while Turn A is executing
@@ -2785,7 +2778,7 @@ async def test_multiturn_frozen_tools_and_machine_state_update_delta_pg(
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="u1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text=text),
                 ),
             )
@@ -2974,7 +2967,6 @@ async def test_missing_checkpoint_rebuild_interrupted_recovery_and_unfolded_tran
             thread=th_row,
             expected_token=tok1,
             turn_id="turn_crashed_first",
-            mode="turn_start",
         )
         assert len(ing.ingested_messages) == 1
         await repositories.append_thread_event(

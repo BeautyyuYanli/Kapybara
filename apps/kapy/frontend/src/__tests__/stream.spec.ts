@@ -169,7 +169,7 @@ describe("KapyStreamClient state machine", () => {
     expect(sub.lastSeq).toBe(4);
   });
 
-  it("accumulates ephemeral_delta without advancing lastSeq and clears drafts by turn_id, thread fallback, replay_event, and disconnect", () => {
+  it("accumulates ephemeral_delta by (stream_id, part_index) without advancing lastSeq and clears drafts by stream_id, from fallback, reset/abort, replay_event, and disconnect", () => {
     const { client, sockets } = createStreamHarness();
     const sub = client.subscribe({
       subId: "s1",
@@ -179,57 +179,101 @@ describe("KapyStreamClient state machine", () => {
     sockets[0].triggerOpen();
     sockets[0].triggerMessage({ type: "auth_ok" });
 
-    // Multi-agent drafts: th_1 (turn_9) and th_2 (turn_10).
+    // Multi-member drafts: thread:th_1 (str_9) and bot:reviewer (str_10).
     sockets[0].triggerMessage({
       type: "ephemeral_delta",
       sub_id: "s1",
-      thread_id: "th_1",
-      turn_id: "turn_9",
+      from: { kind: "thread", id: "th_1" },
+      stream_id: "str_9",
       part_index: 0,
-      delta: { text: "Hello " },
+      delta: { kind: "text_delta", text: "Hello " },
     });
     sockets[0].triggerMessage({
       type: "ephemeral_delta",
       sub_id: "s1",
-      thread_id: "th_1",
-      turn_id: "turn_9",
+      from: { kind: "thread", id: "th_1" },
+      stream_id: "str_9",
       part_index: 0,
       delta: "world!",
     });
     sockets[0].triggerMessage({
       type: "ephemeral_delta",
       sub_id: "s1",
-      thread_id: "th_2",
-      turn_id: "turn_10",
+      from: { kind: "bot", id: "reviewer", display_name: "Reviewer" },
+      stream_id: "str_10",
       part_index: 0,
-      delta: "Sibling draft",
+      delta: { kind: "text_delta", text: "Bot sibling draft" },
     });
 
     expect(sub.lastSeq).toBe(10);
     expect(sub.ephemeralDrafts).toHaveLength(2);
     expect(sub.ephemeralDrafts[0].text).toBe("Hello world!");
+    expect(sub.ephemeralDrafts[0].key).toBe("str_9:0");
 
-    // Finalized live_event matching turn_9 clears ONLY th_1's draft.
+    // Finalized live_event matching str_9 clears ONLY thread:th_1's draft.
     sockets[0].triggerMessage({
       type: "live_event",
       sub_id: "s1",
       seq: 11,
-      event: { message_id: "m11", turn_id: "turn_9", content: { text: "Hello world!" } },
+      event: { message_id: "m11", stream_id: "str_9", content: { text: "Hello world!" } },
     });
     expect(sub.lastSeq).toBe(11);
     expect(sub.ephemeralDrafts).toHaveLength(1);
-    expect(sub.ephemeralDrafts[0].thread_id).toBe("th_2");
+    expect(sub.ephemeralDrafts[0].from).toEqual({
+      kind: "bot",
+      id: "reviewer",
+      display_name: "Reviewer",
+    });
 
-    // turn_id-less live_event with `from: { kind: "thread", id: "th_2" }` clears th_2 via fallback.
+    // stream_id-less live_event with `from: { kind: "bot", id: "reviewer" }` clears bot draft via fallback.
     sockets[0].triggerMessage({
       type: "live_event",
       sub_id: "s1",
       seq: 12,
       event: {
         message_id: "m12",
-        from: { kind: "thread", id: "th_2" },
-        content: { text: "Sibling done" },
+        from: { kind: "bot", id: "reviewer" },
+        content: { text: "Bot sibling done" },
       },
+    });
+    expect(sub.ephemeralDrafts).toHaveLength(0);
+
+    // reset & abort delta kinds discard matching stream_id drafts immediately.
+    sockets[0].triggerMessage({
+      type: "ephemeral_delta",
+      sub_id: "s1",
+      from: { kind: "bot", id: "reviewer" },
+      stream_id: "str_reset",
+      part_index: 0,
+      delta: { kind: "text_delta", text: "Draft to reset" },
+    });
+    expect(sub.ephemeralDrafts).toHaveLength(1);
+    sockets[0].triggerMessage({
+      type: "ephemeral_delta",
+      sub_id: "s1",
+      from: { kind: "bot", id: "reviewer" },
+      stream_id: "str_reset",
+      part_index: 0,
+      delta: { kind: "reset", reason: "retry" },
+    });
+    expect(sub.ephemeralDrafts).toHaveLength(0);
+
+    sockets[0].triggerMessage({
+      type: "ephemeral_delta",
+      sub_id: "s1",
+      from: { kind: "thread", id: "th_1" },
+      stream_id: "str_abort",
+      part_index: 0,
+      delta: { kind: "text_delta", text: "Partial before abort" },
+    });
+    expect(sub.ephemeralDrafts).toHaveLength(1);
+    sockets[0].triggerMessage({
+      type: "ephemeral_delta",
+      sub_id: "s1",
+      from: { kind: "thread", id: "th_1" },
+      stream_id: "str_abort",
+      part_index: 0,
+      delta: { kind: "abort", reason: "cancelled" },
     });
     expect(sub.ephemeralDrafts).toHaveLength(0);
 
@@ -237,17 +281,17 @@ describe("KapyStreamClient state machine", () => {
     sockets[0].triggerMessage({
       type: "ephemeral_delta",
       sub_id: "s1",
-      thread_id: "th_1",
-      turn_id: "turn_13",
+      from: { kind: "thread", id: "th_1" },
+      stream_id: "str_13",
       part_index: 0,
-      delta: "Replayed turn",
+      delta: { kind: "text_delta", text: "Replayed turn" },
     });
     expect(sub.ephemeralDrafts).toHaveLength(1);
     sockets[0].triggerMessage({
       type: "replay_event",
       sub_id: "s1",
       seq: 13,
-      event: { message_id: "m13", turn_id: "turn_13", content: { text: "Replayed turn" } },
+      event: { message_id: "m13", stream_id: "str_13", content: { text: "Replayed turn" } },
     });
     expect(sub.ephemeralDrafts).toHaveLength(0);
 
@@ -255,10 +299,10 @@ describe("KapyStreamClient state machine", () => {
     sockets[0].triggerMessage({
       type: "ephemeral_delta",
       sub_id: "s1",
-      thread_id: "th_1",
-      turn_id: "turn_14",
+      from: { kind: "thread", id: "th_1" },
+      stream_id: "str_14",
       part_index: 0,
-      delta: "In progress...",
+      delta: { kind: "text_delta", text: "In progress..." },
     });
     expect(sub.ephemeralDrafts).toHaveLength(1);
     sockets[0].triggerClose(1001, "going_away");

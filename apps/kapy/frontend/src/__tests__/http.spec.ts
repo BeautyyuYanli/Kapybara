@@ -338,7 +338,7 @@ describe("KapyHttpClient", () => {
       await client.listChannelMessages("ch_1", {
         afterSeq: 10,
         limit: 50,
-        mentionedActor: "thread:th_1",
+        targetMember: "thread:th_1",
       }),
     ).toHaveLength(1);
     expect(
@@ -355,7 +355,7 @@ describe("KapyHttpClient", () => {
       await client.searchMessages({
         query: "deploy",
         resource_group_ids: ["rg_1"],
-        mentioned_actor: "thread:th_1",
+        target_member: "thread:th_1",
       }),
     ).toHaveLength(1);
     expect((await client.listMachines("rg_1"))[0]?.machine_id).toBe("mc_1");
@@ -392,7 +392,7 @@ describe("KapyHttpClient", () => {
       },
       {
         method: "GET",
-        url: "/api/channels/ch_1/messages?after_seq=10&limit=50&mentioned_actor=thread%3Ath_1",
+        url: "/api/channels/ch_1/messages?after_seq=10&limit=50&target_member=thread%3Ath_1",
         body: undefined,
       },
       {
@@ -421,7 +421,7 @@ describe("KapyHttpClient", () => {
         body: {
           query: "deploy",
           resource_group_ids: ["rg_1"],
-          mentioned_actor: "thread:th_1",
+          target_member: "thread:th_1",
         },
       },
       {

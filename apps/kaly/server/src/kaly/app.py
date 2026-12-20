@@ -1,11 +1,14 @@
 """Application factory, Worker runtime assembly, and process entrypoint for apps/kaly/server.
 
-Supports all three deployment topologies defined in Design 01 §1 & Design 05 §1–3:
-- ``KALY_MODE=gateway``: Stateless HTTP ``/v3/*`` + ``WS /v3/stream`` gateway
-  forwarding Machine operations over Redis RPC (``RedisMachineCommandDispatcher``).
+Supports all three deployment topologies defined in Design 01 §1 & Design 05 §1–5:
+- ``KALY_MODE=gateway``: Stateless HTTP Control Plane (``/v3/*``), Member Plane
+  (``/v3/member/*``), multiplexed ``WS /v3/stream``, and full-duplex
+  ``WS /v3/member/stream`` gateway forwarding Machine operations over Redis RPC
+  (``RedisMachineCommandDispatcher``); never starts ``MemberCallbackWorker``.
 - ``KALY_MODE=worker``: Portless background runtime (``run_worker``) owning
-  ``WorkerPool``, ``LeaderMaintenanceRunner``, and ``MachineRpcWorker`` with zero
-  inbound TCP ports (``uvicorn`` is never imported in Worker mode).
+  ``WorkerPool``, ``LeaderMaintenanceRunner``, ``MachineRpcWorker``, and
+  ``MemberCallbackWorker`` with zero inbound TCP ports (``uvicorn`` is never
+  imported in Worker mode).
 - ``KALY_MODE=all``: Single-process composition running Gateway routes and an
   in-process ``WorkerRuntime`` sharing ``LocalMachineCommandDispatcher`` directly
   without an idle Redis Machine RPC ``BLPOP`` loop.
@@ -42,6 +45,7 @@ from .loop.tools import KalyRuntimeToolExecutor
 from .machine.keepalive import KeepAwakeManager
 from .machine.registry import MachineBackendRegistry, create_default_registry
 from .machine.snapshots import PortableSnapshotBackend
+from .member.service import ChannelMemberService
 from .spi.loader import load_integration
 from .spi.plumbing import AdmissionGuard, KalyMetrics
 from .spi.protocols import ArtifactStore, IntegrationAdapter
@@ -55,6 +59,7 @@ from .worker.machine_rpc import (
     apply_machine_revocation_event,
 )
 from .worker.maintenance import LeaderMaintenanceRunner
+from .worker.member_callbacks import MemberCallbackWorker
 from .worker.pool import WorkerPool
 
 logger = logging.getLogger(__name__)
@@ -187,6 +192,7 @@ class WorkerRuntime:
     keep_awake_manager: KeepAwakeManager
     snapshot_backend: PortableSnapshotBackend
     message_router: MessageRouter
+    member_service: ChannelMemberService
     egress_gate: EgressGate
     admission_guard: AdmissionGuard
     machine_dispatcher: LocalMachineCommandDispatcher
@@ -195,6 +201,7 @@ class WorkerRuntime:
     runner: ThreadLoopRunner
     pool: WorkerPool
     maintenance: LeaderMaintenanceRunner
+    member_callback_worker: MemberCallbackWorker
     machine_rpc_worker: MachineRpcWorker | None = None
     _redis: RedisClient | None = None
     _owned_infra: _RuntimeInfra | None = None
@@ -209,7 +216,7 @@ class WorkerRuntime:
         return self._stopped
 
     async def start(self) -> None:
-        """Start background Worker claim, maintenance, revocation, and Machine RPC loops."""
+        """Start background Worker claim, callback, maintenance, revocation, and RPC loops."""
         if self._started:
             return
         self._started = True
@@ -224,6 +231,7 @@ class WorkerRuntime:
             )
         if self.machine_rpc_worker is not None:
             self.machine_rpc_worker.start()
+        self.member_callback_worker.start()
         self.maintenance.start()
         self.pool.start()
 
@@ -261,7 +269,7 @@ class WorkerRuntime:
         except Exception:
             logger.warning("WorkerPool drain raised during shutdown", exc_info=True)
 
-        # 2. Stop background RPC, revocation listener, and leader maintenance loops.
+        # 2. Stop background RPC, MemberCallbackWorker, revocation listener, and maintenance loops.
         if self._revocation_task is not None and not self._revocation_task.done():
             self._revocation_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -273,6 +281,11 @@ class WorkerRuntime:
                 await self.machine_rpc_worker.stop()
             except Exception:
                 logger.warning("MachineRpcWorker stop raised during shutdown", exc_info=True)
+
+        try:
+            await self.member_callback_worker.stop()
+        except Exception:
+            logger.warning("MemberCallbackWorker stop raised during shutdown", exc_info=True)
 
         try:
             await self.maintenance.stop()
@@ -367,8 +380,21 @@ def create_worker_runtime(
         max_keep_awake_seconds=resolved.max_keep_awake_seconds,
     )
 
-    message_router = MessageRouter(resolved_infra.redis)
-    egress_gate = EgressGate(router=message_router, redis=resolved_infra.redis)
+    message_router = MessageRouter(
+        resolved_infra.redis,
+        max_wake_hops=resolved.max_wake_hops,
+        auto_wake_idle_reset_seconds=resolved.auto_wake_idle_reset_seconds,
+    )
+    member_service = ChannelMemberService(
+        router=message_router,
+        redis=resolved_infra.redis,
+        callback_allowed_hosts=resolved.member_callback_allowed_hosts,
+    )
+    egress_gate = EgressGate(
+        router=message_router,
+        member_service=member_service,
+        redis=resolved_infra.redis,
+    )
     admission_guard = AdmissionGuard(resolved_infra.integration.admission)
 
     machine_dispatcher = LocalMachineCommandDispatcher(
@@ -381,6 +407,7 @@ def create_worker_runtime(
     tool_executor = KalyRuntimeToolExecutor(
         database=resolved_infra.database,
         egress_gate=egress_gate,
+        member_service=member_service,
         machine_dispatcher=machine_dispatcher,
         artifact_store=effective_artifact_store,
         telemetry=resolved_infra.integration.telemetry,
@@ -430,6 +457,15 @@ def create_worker_runtime(
         requeue_reaped_threads=resolved.worker_requeue_reaped_threads,
         idle_stop_ttl_seconds=resolved.machine_idle_stop_ttl_seconds,
     )
+    member_callback_worker = MemberCallbackWorker(
+        database=resolved_infra.database,
+        redis=resolved_infra.redis,
+        webhook_secret=resolved.member_webhook_secret,
+        worker_id=f"{resolved.worker_id}-cbk" if resolved.worker_id else None,
+        concurrency=resolved.worker_concurrency,
+        lease_ttl_seconds=resolved.lease_ttl_seconds,
+        poll_interval_seconds=resolved.worker_poll_interval_seconds,
+    )
     machine_rpc_worker = (
         MachineRpcWorker(
             redis=resolved_infra.redis,
@@ -449,6 +485,7 @@ def create_worker_runtime(
         keep_awake_manager=keep_awake_manager,
         snapshot_backend=snapshot_backend,
         message_router=message_router,
+        member_service=member_service,
         egress_gate=egress_gate,
         admission_guard=admission_guard,
         machine_dispatcher=machine_dispatcher,
@@ -457,6 +494,7 @@ def create_worker_runtime(
         runner=runner,
         pool=pool,
         maintenance=maintenance,
+        member_callback_worker=member_callback_worker,
         machine_rpc_worker=machine_rpc_worker,
         _redis=resolved_infra.redis,
         _owned_infra=owned_infra,
@@ -565,6 +603,7 @@ def create_app(
     worker_runtime: WorkerRuntime | None = None
     machine_dispatcher: MachineCommandDispatcher
     message_router: MessageRouter
+    member_service: ChannelMemberService
 
     if resolved.mode == "all":
         worker_runtime = create_worker_runtime(
@@ -575,13 +614,24 @@ def create_app(
         )
         machine_dispatcher = worker_runtime.machine_dispatcher
         message_router = worker_runtime.message_router
+        member_service = worker_runtime.member_service
     else:
         machine_dispatcher = RedisMachineCommandDispatcher(infra.redis)
-        message_router = MessageRouter(infra.redis)
+        message_router = MessageRouter(
+            infra.redis,
+            max_wake_hops=resolved.max_wake_hops,
+            auto_wake_idle_reset_seconds=resolved.auto_wake_idle_reset_seconds,
+        )
+        member_service = ChannelMemberService(
+            router=message_router,
+            redis=infra.redis,
+            callback_allowed_hosts=resolved.member_callback_allowed_hosts,
+        )
 
     api_token = (
         resolved.api_token.get_secret_value() if resolved.api_token is not None else None
     )
+    member_signing_secret = resolved.member_signing_secret
     effective_artifact_store = _resolve_effective_artifact_store(infra.integration.artifact_store)
     async def _on_revocation(payload: Mapping[str, Any]) -> None:
         if worker_runtime is not None:
@@ -595,10 +645,15 @@ def create_app(
         infra.database,
         infra.redis,
         message_router=message_router,
+        member_service=member_service,
         machine_dispatcher=machine_dispatcher,
         artifact_store=effective_artifact_store,
         metrics=infra.metrics,
         api_token=api_token,
+        member_signing_secret=member_signing_secret,
+        member_token_max_ttl_seconds=resolved.member_token_max_ttl_seconds,
+        member_callback_allowed_hosts=resolved.member_callback_allowed_hosts,
+        member_ws_writable_cache_ttl_seconds=resolved.member_ws_writable_cache_ttl_seconds,
         mode=resolved.mode,
         integration=resolved.integration,
         max_keep_awake_seconds=resolved.max_keep_awake_seconds,

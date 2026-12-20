@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /**
  * Homogeneous channel message timeline displaying committed messages with
- * persisted `mentions` chips, inline collapsible `execution_step` traces, and
- * live `ephemeral_delta` draft bubbles.
+ * structured `to` recipient chips, `reply_to` quote references, `woken_members`
+ * badges, inline collapsible `execution_step` traces, and live `ephemeral_delta`
+ * draft bubbles from any member actor.
  *
  * Also renders structured lifecycle/error banners for `retired`, `revoked`,
  * and `cursor_expired` (with one-click history reload).
@@ -25,6 +26,7 @@ const props = withDefaults(
     streamError?: SubscriptionError | null;
     synced?: boolean;
     channelStatus?: ChannelStatus;
+    readOnly?: boolean;
     agentNamesByThreadId?: Record<string, string>;
   }>(),
   {
@@ -33,18 +35,21 @@ const props = withDefaults(
     streamError: null,
     synced: false,
     channelStatus: "active",
+    readOnly: false,
     agentNamesByThreadId: () => ({}),
   },
 );
 
 const emit = defineEmits<{
   "reload-history": [];
+  reply: [message: MessageEnvelope];
 }>();
 
 interface TimelineRow {
   key: string;
   msg: MessageEnvelope;
   bodyText: string;
+  replyTarget: MessageEnvelope | null;
   steps: ExecutionStepRecord[];
 }
 
@@ -54,6 +59,14 @@ function messageBodyText(message: MessageEnvelope): string {
   }
   return JSON.stringify(message.content ?? {}, null, 2);
 }
+
+const messagesById = computed(() => {
+  const map = new Map<string, MessageEnvelope>();
+  for (const msg of props.messages) {
+    map.set(msg.message_id, msg);
+  }
+  return map;
+});
 
 const stepAssignment = computed(() =>
   assignExecutionSteps(props.messages, props.executionSteps),
@@ -68,6 +81,7 @@ const timelineRows = computed<TimelineRow[]>(() =>
       key,
       msg,
       bodyText: messageBodyText(msg),
+      replyTarget: msg.reply_to ? (messagesById.value.get(msg.reply_to) ?? null) : null,
       steps: stepAssignment.value.byMessageKey.get(key) ?? [],
     };
   }),
@@ -91,15 +105,24 @@ function formatActor(
   return `${refObj.kind}:${refObj.id}`;
 }
 
-function formatMention(mention: string): string {
-  if (mention.startsWith("thread:")) {
-    const threadId = mention.slice("thread:".length);
+function formatMemberAddress(address: string): string {
+  if (address.startsWith("thread:")) {
+    const threadId = address.slice("thread:".length);
     const agentName = props.agentNamesByThreadId[threadId];
     if (agentName) {
-      return `@${agentName} (${mention})`;
+      return `${agentName} (${address})`;
     }
   }
-  return `@${mention}`;
+  return address;
+}
+
+function formatReplySnippet(target: MessageEnvelope | null, replyToId: string): string {
+  if (!target) {
+    return `reply_to=${replyToId}`;
+  }
+  const preview = messageBodyText(target).trim();
+  const truncated = preview.length > 72 ? `${preview.slice(0, 72)}...` : preview;
+  return `↳ #${target.seq} ${formatActor(target.from)}${truncated ? `: ${truncated}` : ""}`;
 }
 
 function formatTimestamp(iso?: string): string {
@@ -205,21 +228,46 @@ const otherStreamError = computed(() => {
       <div class="message-meta">
         <div class="row-wrap">
           <strong>{{ formatActor(row.msg.from) }}</strong>
-          <span v-if="row.msg.origin" class="badge">{{ row.msg.origin }}</span>
           <span
-            v-for="mention in row.msg.mentions"
-            :key="mention"
+            v-for="recipient in row.msg.to"
+            :key="`to:${recipient}`"
             class="badge badge-info"
-            data-testid="message-mention-chip"
+            data-testid="message-to-chip"
           >
-            {{ formatMention(mention) }}
+            to {{ formatMemberAddress(recipient) }}
+          </span>
+          <span
+            v-for="woken in row.msg.woken_members"
+            :key="`woken:${woken}`"
+            class="badge"
+            data-testid="message-woken-chip"
+          >
+            woken {{ formatMemberAddress(woken) }}
           </span>
         </div>
         <div class="row mono">
           <span>seq={{ row.msg.seq }}</span>
-          <span v-if="row.msg.turn_id">turn={{ row.msg.turn_id }}</span>
+          <span v-if="row.msg.stream_id">stream={{ row.msg.stream_id }}</span>
           <span v-if="row.msg.created_at">{{ formatTimestamp(row.msg.created_at) }}</span>
+          <button
+            v-if="!readOnly"
+            type="button"
+            class="btn btn-ghost btn-sm"
+            data-testid="message-reply-btn"
+            @click="emit('reply', row.msg)"
+          >
+            Reply
+          </button>
         </div>
+      </div>
+
+      <div
+        v-if="row.msg.reply_to"
+        class="muted mono"
+        style="font-size: 11.5px; margin-bottom: 4px"
+        data-testid="message-reply-ref"
+      >
+        {{ formatReplySnippet(row.replyTarget, row.msg.reply_to) }}
       </div>
 
       <div v-if="row.bodyText" class="message-body">
@@ -263,10 +311,10 @@ const otherStreamError = computed(() => {
         <div class="row-wrap">
           <span class="badge badge-accent">streaming draft</span>
           <strong>
-            {{ agentNamesByThreadId[draft.thread_id] || `thread:${draft.thread_id}` }}
+            {{ formatActor(draft.from) }}
           </strong>
         </div>
-        <span class="mono">turn={{ draft.turn_id }} · part={{ draft.part_index }}</span>
+        <span class="mono">stream={{ draft.stream_id }} · part={{ draft.part_index }}</span>
       </div>
       <div class="message-body">{{ draft.text || "..." }}</div>
     </article>

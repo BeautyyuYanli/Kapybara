@@ -22,8 +22,11 @@ Key enforced invariants:
   peer entities owned by other ResourceGroups.
 - Anti-loop credit deduction executes atomically against ``credit_pool_group_id``.
 - Full-text search requires an explicit authorized ``resource_group_ids`` /
-  ``channel_ids`` scope (fail-closed) and supports optional ``mentioned_actor``
-  GIN filtering.
+  ``channel_ids`` scope (fail-closed) and supports optional ``woken_member``
+  and ``target_member`` GIN filtering.
+- Member webhook registrations (``kaly_member_callbacks``) and zero-delay PG
+  outbox deliveries (``kaly_member_callback_deliveries``) are claimed via
+  ``FOR UPDATE SKIP LOCKED`` without ever persisting signing secrets in PG.
 """
 
 from __future__ import annotations
@@ -52,11 +55,12 @@ from .models import (
     VALID_CHECKPOINT_LOCALITIES,
     VALID_CHECKPOINT_STATES,
     VALID_CONTROL_SIGNAL_KINDS,
-    VALID_DELIVERY_WHEN,
     VALID_HARNESS_TYPES,
     VALID_MACHINE_ACCESS_MODES,
     VALID_MACHINE_OWNERSHIP_MODES,
-    VALID_MESSAGE_ORIGINS,
+    VALID_MEMBER_CALLBACK_DELIVERY_STATUSES,
+    VALID_MEMBER_CALLBACK_MODES,
+    VALID_MEMBER_CALLBACK_TRIGGERS,
     VALID_MOUNT_PERMISSIONS,
     VALID_SNAPSHOT_FIDELITIES,
     VALID_TOMBSTONE_SCOPE_TYPES,
@@ -71,14 +75,17 @@ from .models import (
     CheckpointState,
     ControlSignal,
     ControlSignalKind,
-    DeliveryWhen,
     HarnessType,
     InboxDelivery,
     Machine,
     MachineAccessMode,
     MachineOwnershipMode,
     MachineSnapshot,
-    MessageOrigin,
+    MemberCallback,
+    MemberCallbackDelivery,
+    MemberCallbackDeliveryStatus,
+    MemberCallbackMode,
+    MemberCallbackTrigger,
     MountPermissions,
     ResourceGroup,
     SnapshotFidelity,
@@ -220,7 +227,12 @@ async def _get_or_404[ModelT: SQLModel](
     id_field: str,
     for_update: bool = False,
 ) -> ModelT:
-    entity = await session.get(model, ident, with_for_update=for_update)
+    entity = await session.get(
+        model,
+        ident,
+        with_for_update=for_update,
+        populate_existing=for_update,
+    )
     if entity is None:
         raise NotFoundError(f"{label} '{ident}' not found", details={id_field: ident})
     return entity
@@ -488,10 +500,11 @@ async def purge_tombstoned_scope(
 
     Requires the tombstone to exist beforehand (raises ``NotFoundError``
     otherwise) so resurrection is fenced prior to physical deletion. Cleans up
-    all owned records, cross-channel ``kaly_channel_members`` entries
-    referencing purged Threads, and invalidates any external ``machine_local``
-    Checkpoints referencing purged Machines. Stamps ``tombstone.purged_at`` and
-    returns per-table deletion counts.
+    all owned records (including scoped ``kaly_member_callback_deliveries`` and,
+    for ``namespace`` tombstones, ``kaly_member_callbacks``), cross-channel
+    ``kaly_channel_members`` entries referencing purged Threads, and invalidates
+    any external ``machine_local`` Checkpoints referencing purged Machines.
+    Stamps ``tombstone.purged_at`` and returns per-table deletion counts.
     """
     _require_valid_choice(scope_type, VALID_TOMBSTONE_SCOPE_TYPES, "scope_type")
     tombstone = await _get_or_404(
@@ -524,6 +537,8 @@ async def purge_tombstoned_scope(
         "thread_events": 0,
         "control_signals": 0,
         "inbox_deliveries": 0,
+        "member_callback_deliveries": 0,
+        "member_callbacks": 0,
         "thread_machines": 0,
         "channel_messages": 0,
         "channel_members": 0,
@@ -608,6 +623,14 @@ async def purge_tombstoned_scope(
             )
             counts["inbox_deliveries"] += _rowcount(res_dlv)
 
+        if channel_ids:
+            res_mcbd_ch = await session.execute(
+                sa.delete(MemberCallbackDelivery)
+                .where(col(MemberCallbackDelivery.channel_id).in_(channel_ids))
+                .execution_options(synchronize_session="fetch")
+            )
+            counts["member_callback_deliveries"] += _rowcount(res_mcbd_ch)
+
         mount_predicates: list[Any] = []
         if thread_ids:
             mount_predicates.append(col(ThreadMachine.thread_id).in_(thread_ids))
@@ -673,6 +696,22 @@ async def purge_tombstoned_scope(
             .execution_options(synchronize_session="fetch")
         )
         counts["resource_groups"] += _rowcount(res_rg)
+
+    # Always purge namespace-scoped callbacks and residual callback deliveries even if rg_ids=[].
+    if scope_type == "namespace":
+        res_mcbd_ns = await session.execute(
+            sa.delete(MemberCallbackDelivery)
+            .where(col(MemberCallbackDelivery.namespace) == scope_id)
+            .execution_options(synchronize_session="fetch")
+        )
+        counts["member_callback_deliveries"] += _rowcount(res_mcbd_ns)
+
+        res_mcb = await session.execute(
+            sa.delete(MemberCallback)
+            .where(col(MemberCallback.namespace) == scope_id)
+            .execution_options(synchronize_session="fetch")
+        )
+        counts["member_callbacks"] += _rowcount(res_mcb)
 
     # Always purge logical Snapshots in the tombstoned scope even if RG rows were already gone.
     if scope_type == "namespace":
@@ -911,9 +950,14 @@ async def reset_auto_wake_credits(
     session: AsyncSession,
     resource_group_id: str,
     *,
+    respect_paused: bool = False,
     now: datetime | None = None,
 ) -> ResourceGroup:
-    """Restore ``auto_wake_credits`` to ``auto_wake_credit_limit`` on the group's credit pool."""
+    """Restore ``auto_wake_credits`` to ``auto_wake_credit_limit`` on the group's credit pool.
+
+    When ``respect_paused=True`` (used for quiet-channel automated root recharge),
+    paused groups or credit pools are left untouched.
+    """
     rg = await _get_or_404(
         session,
         ResourceGroup,
@@ -929,6 +973,8 @@ async def reset_auto_wake_credits(
         id_field="credit_pool_group_id",
         for_update=True,
     )
+    if respect_paused and (rg.auto_wake_paused or pool_rg.auto_wake_paused):
+        return pool_rg
     if pool_rg.auto_wake_credit_limit is not None:
         pool_rg.auto_wake_credits = pool_rg.auto_wake_credit_limit
         pool_rg.updated_at = _utcnow(now)
@@ -985,6 +1031,7 @@ async def retire_resource_group(
                 .where(col(Channel.resource_group_id) == resource_group_id)
                 .order_by(col(Channel.channel_id).asc())
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
         )
         .scalars()
@@ -1006,6 +1053,7 @@ async def retire_resource_group(
                 .where(col(Thread.resource_group_id) == resource_group_id)
                 .order_by(col(Thread.thread_id).asc())
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
         )
         .scalars()
@@ -1023,6 +1071,7 @@ async def retire_resource_group(
                 .where(col(Machine.resource_group_id) == resource_group_id)
                 .order_by(col(Machine.machine_id).asc())
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
         )
         .scalars()
@@ -1432,7 +1481,9 @@ async def get_snapshot_record(
 
 async def delete_snapshot_record(session: AsyncSession, snapshot_id: str) -> MachineSnapshot | None:
     """Delete and return a logical ``MachineSnapshot`` record if present, else ``None``."""
-    record = await session.get(MachineSnapshot, snapshot_id, with_for_update=True)
+    record = await session.get(
+        MachineSnapshot, snapshot_id, with_for_update=True, populate_existing=True
+    )
     if record is None:
         return None
     await session.delete(record)
@@ -1611,14 +1662,14 @@ async def create_channel(
     *,
     resource_group_id: str,
     channel_id: str | None = None,
-    dispatch_policy: ChannelDispatchPolicy = "mention_only",
+    dispatch_policy: ChannelDispatchPolicy = "targeted",
     initial_members: Sequence[MemberSpec] = (),
     now: datetime | None = None,
 ) -> Channel:
     """Create a pure homogeneous Channel inside an active ResourceGroup.
 
     Seeds zero built-in members; ``default_responder`` is configured via
-    ``update_channel`` after Threads join. Initial members are applied via
+    ``update_channel`` after writable members join. Initial members are applied via
     ``upsert_channel_member`` under canonical lock ordering
     (``ResourceGroup -> Channel -> referenced Threads asc``).
     """
@@ -1685,10 +1736,11 @@ async def update_channel(
 ) -> Channel:
     """Update dispatch policy or default responder on an active Channel.
 
-    When setting a non-null ``default_responder``, acquires locks in
-    ``Channel -> Thread`` order and verifies the Thread is active and holds a
-    ``member | moderator`` membership with ``auto_wake=True`` on ``channel_id``
-    (else raises ``ConflictError(code="invalid_state")``).
+    When setting a non-null ``default_responder``, requires canonical
+    ``"<actor_kind>:<actor_id>"`` matching an active ``member | moderator`` row
+    on ``channel_id`` with ``auto_wake=True`` (and non-``archived`` Thread in
+    ``Channel -> Thread`` lock order when ``actor_kind == "thread"``; else
+    raises ``ConflictError(code="invalid_state")``).
     """
     channel = await _get_or_404(
         session, Channel, channel_id, label="Channel", id_field="channel_id", for_update=True
@@ -1707,16 +1759,35 @@ async def update_channel(
         channel.dispatch_policy = dispatch_policy
     if not isinstance(default_responder, _UnsetType):
         if default_responder is not None:
-            thread = await session.get(Thread, default_responder, with_for_update=True)
-            if thread is None or thread.status == "archived":
+            if ":" not in default_responder:
                 raise ConflictError(
-                    f"default_responder '{default_responder}' must be an active Thread",
+                    f"default_responder '{default_responder}' must use canonical 'kind:id' format",
                     code="invalid_state",
                     details={"channel_id": channel_id, "default_responder": default_responder},
                 )
-            membership = await session.get(
-                ChannelMember, (channel_id, "thread", default_responder)
-            )
+            resp_kind, resp_id = default_responder.split(":", 1)
+            if (
+                not resp_kind
+                or not resp_id
+                or resp_kind != resp_kind.strip()
+                or resp_id != resp_id.strip()
+            ):
+                raise ConflictError(
+                    f"default_responder '{default_responder}' must use canonical 'kind:id' format",
+                    code="invalid_state",
+                    details={"channel_id": channel_id, "default_responder": default_responder},
+                )
+            if resp_kind == "thread":
+                thread = await session.get(
+                    Thread, resp_id, with_for_update=True, populate_existing=True
+                )
+                if thread is None or thread.status == "archived":
+                    raise ConflictError(
+                        f"default_responder '{default_responder}' must reference an active Thread",
+                        code="invalid_state",
+                        details={"channel_id": channel_id, "default_responder": default_responder},
+                    )
+            membership = await session.get(ChannelMember, (channel_id, resp_kind, resp_id))
             if (
                 membership is None
                 or membership.role not in ("member", "moderator")
@@ -1800,25 +1871,22 @@ async def upsert_channel_member(
     - For ``actor_kind != "thread"``: trusts host-supplied opaque identifiers
       without external auth (``thread_id = None``).
     - Validates explicit ``auto_wake=True`` against ``ck_kaly_cm_auto_wake``
-      (only ``actor_kind == "thread"`` with ``role IN ('member', 'moderator')``),
-      raising ``ValueError`` (mapped to HTTP 422) otherwise.
+      (``role IN ('member', 'moderator')``), raising ``ValueError`` (mapped to
+      HTTP 422) otherwise.
     - On insert: initializes ``last_consumed_seq = channel.last_seq`` (join-from-now)
-      and defaults ``auto_wake`` to ``True`` for ``member | moderator`` Threads and
-      ``False`` otherwise.
+      and defaults ``auto_wake`` to ``False`` for ``actor_kind == "user"`` or
+      ``role == "observer"``, and ``True`` for non-``user`` writable members.
     - On conflict: preserves ``last_consumed_seq``, updates ``role`` and
       ``auto_wake`` (forcing ``False`` on downgrade to ``observer``, defaulting to
-      ``True`` on Thread upgrade from ``observer`` to ``member | moderator``, and
-      preserving existing ``auto_wake`` otherwise when omitted).
-    - Clears ``channel.default_responder = None`` if a matching Thread becomes
-      ``observer`` or ``auto_wake=False``.
+      ``actor_kind != "user"`` on upgrade from ``observer`` to ``member | moderator``,
+      and preserving existing ``auto_wake`` otherwise when omitted).
+    - Clears ``channel.default_responder = None`` if the matching ``kind:id`` member
+      transitions to ``observer`` or ``auto_wake=False``.
     """
     _require_valid_choice(role, VALID_CHANNEL_MEMBER_ROLES, "role")
     is_thread = actor_kind == "thread"
-    if auto_wake is True and not (is_thread and role in ("member", "moderator")):
-        raise ValueError(
-            "auto_wake=True is only permitted when actor_kind='thread' and "
-            "role is 'member' or 'moderator'"
-        )
+    if auto_wake is True and role not in ("member", "moderator"):
+        raise ValueError("auto_wake=True is only permitted when role is 'member' or 'moderator'")
 
     channel = await _get_or_404(
         session, Channel, channel_id, label="Channel", id_field="channel_id", for_update=True
@@ -1866,7 +1934,7 @@ async def upsert_channel_member(
         resolved_auto_wake = (
             auto_wake
             if auto_wake is not None
-            else (is_thread and role in ("member", "moderator"))
+            else (actor_kind != "user" and role in ("member", "moderator"))
         )
         member = ChannelMember(
             channel_id=channel_id,
@@ -1883,10 +1951,10 @@ async def upsert_channel_member(
     else:
         if auto_wake is not None:
             resolved_auto_wake = auto_wake
-        elif not is_thread or role == "observer":
+        elif role == "observer":
             resolved_auto_wake = False
         elif existing.role == "observer" and role in ("member", "moderator"):
-            resolved_auto_wake = True
+            resolved_auto_wake = actor_kind != "user"
         else:
             resolved_auto_wake = existing.auto_wake
         existing.role = role
@@ -1894,10 +1962,9 @@ async def upsert_channel_member(
         existing.updated_at = ts
         member = existing
 
-    if (
-        is_thread
-        and channel.default_responder == actor_id
-        and (role == "observer" or not resolved_auto_wake)
+    member_compact = f"{actor_kind}:{actor_id}"
+    if channel.default_responder == member_compact and (
+        role == "observer" or not resolved_auto_wake
     ):
         channel.default_responder = None
         channel.updated_at = ts
@@ -1937,7 +2004,7 @@ async def remove_channel_member(
         .execution_options(synchronize_session="fetch")
     )
     removed = _rowcount(res) > 0
-    if actor_kind == "thread" and channel.default_responder == actor_id:
+    if channel.default_responder == f"{actor_kind}:{actor_id}":
         channel.default_responder = None
         channel.updated_at = _utcnow(now)
     await session.flush()
@@ -1968,15 +2035,17 @@ async def advance_member_watermark(
     session: AsyncSession,
     *,
     channel_id: str,
-    thread_id: str,
-    expected_token: int,
+    actor_kind: str,
+    actor_id: str,
     last_consumed_seq: int,
+    expected_token: int | None = None,
     now: datetime | None = None,
 ) -> ChannelMember | None:
-    """Advance ``kaly_channel_members.last_consumed_seq`` monotonically under fencing.
+    """Advance ``kaly_channel_members.last_consumed_seq`` monotonically up to ``channel.last_seq``.
 
-    Returns the updated ``ChannelMember`` row, or ``None`` if the membership was
-    concurrently detached.
+    Verifies ``expected_token`` on ``kaly_threads`` when ``actor_kind == "thread"``
+    and ``expected_token is not None``. Returns the updated ``ChannelMember`` row,
+    or ``None`` if the membership row is absent.
     """
     if last_consumed_seq < 0:
         raise ConflictError(
@@ -1984,18 +2053,25 @@ async def advance_member_watermark(
             code="invalid_state",
             details={"last_consumed_seq": last_consumed_seq},
         )
-    await _lock_and_verify_fencing(session, thread_id, expected_token)
+    if actor_kind == "thread" and expected_token is not None:
+        await _lock_and_verify_fencing(session, actor_id, expected_token)
     ts = _utcnow(now)
+    channel_last_seq_subq = (
+        select(col(Channel.last_seq))
+        .where(col(Channel.channel_id) == channel_id)
+        .scalar_subquery()
+    )
     update_stmt = (
         sa.update(ChannelMember)
         .where(
             col(ChannelMember.channel_id) == channel_id,
-            col(ChannelMember.actor_kind) == "thread",
-            col(ChannelMember.actor_id) == thread_id,
+            col(ChannelMember.actor_kind) == actor_kind,
+            col(ChannelMember.actor_id) == actor_id,
         )
         .values(
             last_consumed_seq=sa.func.greatest(
-                col(ChannelMember.last_consumed_seq), last_consumed_seq
+                col(ChannelMember.last_consumed_seq),
+                sa.func.least(last_consumed_seq, sa.func.coalesce(channel_last_seq_subq, 0)),
             ),
             updated_at=ts,
         )
@@ -2048,6 +2124,7 @@ async def create_thread(
                     .where(col(Channel.channel_id).in_(unique_channel_ids))
                     .order_by(col(Channel.channel_id).asc())
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             )
             .scalars()
@@ -2098,6 +2175,7 @@ async def create_thread(
                     .where(col(Machine.machine_id).in_(unique_machine_ids))
                     .order_by(col(Machine.machine_id).asc())
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             )
             .scalars()
@@ -2648,45 +2726,72 @@ async def list_tool_effects(
 # ---------------------------------------------------------------------------
 
 
+async def find_channel_message_by_idempotency_key(
+    session: AsyncSession,
+    *,
+    channel_id: str,
+    idempotency_key: str,
+) -> ChannelMessage | None:
+    """Resolve an existing message by ``idempotency_key`` on ``channel_id``.
+
+    Returns the existing ``ChannelMessage`` when it belongs to ``channel_id``,
+    ``None`` when unused, or raises ``ConflictError(code="duplicate")`` without
+    disclosing foreign channel identifiers when the key belongs to another
+    Channel.
+    """
+    existing = (
+        await session.execute(
+            select(ChannelMessage).where(col(ChannelMessage.idempotency_key) == idempotency_key)
+        )
+    ).scalar_one_or_none()
+    if existing is not None and existing.channel_id != channel_id:
+        raise ConflictError(
+            f"idempotency_key '{idempotency_key}' already exists on another Channel",
+            code="duplicate",
+            details={"idempotency_key": idempotency_key},
+        )
+    return existing
+
+
 async def prepare_channel_for_message_append(
     session: AsyncSession,
     *,
     channel_id: str,
     idempotency_key: str | None = None,
+    expected_namespace: str | None = None,
+    require_active: bool = True,
 ) -> tuple[Channel, ChannelMessage | None]:
-    """Lock ``channel_id`` for write, resolve idempotency deduplication, and verify active scope.
+    """Lock ``channel_id`` for write, verify namespace/tombstones, and optionally check idempotency.
 
     Returns ``(channel, existing_message)``. When ``existing_message`` is non-None,
     the caller should return it immediately with ``created=False`` without writing.
     """
+    if expected_namespace is not None:
+        await assert_not_tombstoned(session, namespace=expected_namespace)
+
     target_ch = await _get_or_404(
         session, Channel, channel_id, label="Channel", id_field="channel_id", for_update=True
     )
-
-    if idempotency_key is not None:
-        existing = (
-            await session.execute(
-                select(ChannelMessage).where(
-                    col(ChannelMessage.idempotency_key) == idempotency_key
-                )
-            )
-        ).scalar_one_or_none()
-        if existing is not None:
-            if existing.channel_id != channel_id:
-                raise ConflictError(
-                    f"idempotency_key '{idempotency_key}' already exists on another Channel",
-                    code="duplicate",
-                    details={
-                        "idempotency_key": idempotency_key,
-                        "existing_channel_id": existing.channel_id,
-                    },
-                )
-            return target_ch, existing
-
+    if expected_namespace is not None and target_ch.namespace != expected_namespace:
+        raise ForbiddenError(
+            f"Channel '{channel_id}' does not belong to namespace '{expected_namespace}'",
+            code="cross_namespace_forbidden",
+            details={"channel_id": channel_id},
+        )
     await assert_not_tombstoned(
         session, namespace=target_ch.namespace, resource_group_id=target_ch.resource_group_id
     )
-    if target_ch.status != "active":
+
+    if idempotency_key is not None:
+        existing = await find_channel_message_by_idempotency_key(
+            session,
+            channel_id=channel_id,
+            idempotency_key=idempotency_key,
+        )
+        if existing is not None:
+            return target_ch, existing
+
+    if require_active and target_ch.status != "active":
         raise ConflictError(
             f"Channel '{channel_id}' is archived",
             code="channel_retired",
@@ -2703,22 +2808,29 @@ async def insert_channel_message_locked(
     from_id: str,
     body_text: str = "",
     from_display_name: str | None = None,
-    origin: MessageOrigin = "user",
     idempotency_key: str | None = None,
-    causation_id: str | None = None,
-    correlation_id: str | None = None,
-    mentions: Sequence[str] = (),
+    to_members: Sequence[str] = (),
+    reply_to: str | None = None,
+    stream_id: str | None = None,
+    hop_count: int = 0,
+    woken_members: Sequence[str] = (),
     attachments_json: Sequence[Mapping[str, Any]] | None = None,
     metadata_json: Mapping[str, Any] | None = None,
     now: datetime | None = None,
 ) -> AppendChannelMessageResult:
     """Allocate monotonic ``seq`` and insert a ``ChannelMessage`` on an already-locked Channel."""
-    _require_valid_choice(origin, VALID_MESSAGE_ORIGINS, "origin")
+    if hop_count < 0:
+        raise ConflictError(
+            "hop_count must be >= 0",
+            code="invalid_state",
+            details={"hop_count": hop_count},
+        )
 
     ts = _utcnow(now)
     attachments = [dict(a) for a in attachments_json] if attachments_json is not None else []
     metadata = dict(metadata_json) if metadata_json is not None else {}
-    deduped_mentions = list(dict.fromkeys(m for m in mentions if m))
+    deduped_to = list(dict.fromkeys(m for m in to_members if m))
+    deduped_woken = list(dict.fromkeys(m for m in woken_members if m))
 
     channel.last_seq += 1
     channel.updated_at = ts
@@ -2730,10 +2842,11 @@ async def insert_channel_message_locked(
         from_kind=from_kind,
         from_id=from_id,
         from_display_name=from_display_name,
-        origin=origin,
-        causation_id=causation_id,
-        correlation_id=correlation_id,
-        mentions=deduped_mentions,
+        to_members=deduped_to,
+        reply_to=reply_to,
+        stream_id=stream_id,
+        hop_count=hop_count,
+        woken_members=deduped_woken,
         body_text=body_text,
         attachments_json=attachments,
         metadata_json=metadata,
@@ -2753,11 +2866,12 @@ async def append_channel_message(
     from_id: str,
     body_text: str = "",
     from_display_name: str | None = None,
-    origin: MessageOrigin = "user",
     idempotency_key: str | None = None,
-    causation_id: str | None = None,
-    correlation_id: str | None = None,
-    mentions: Sequence[str] = (),
+    to_members: Sequence[str] = (),
+    reply_to: str | None = None,
+    stream_id: str | None = None,
+    hop_count: int = 0,
+    woken_members: Sequence[str] = (),
     attachments_json: Sequence[Mapping[str, Any]] | None = None,
     metadata_json: Mapping[str, Any] | None = None,
     now: datetime | None = None,
@@ -2770,13 +2884,11 @@ async def append_channel_message(
       Channels raises ``ConflictError(..., code="duplicate")``.
     - Rejects writes to archived Channels (``ConflictError(..., code="channel_retired")``)
       or tombstoned scopes (``TombstonedError``).
-    - Persists canonical deduplicated ``mentions`` strings in ``TEXT[]`` backed
-      by GIN index ``ix_kaly_cmsg_mentions``.
+    - Persists canonical deduplicated ``to_members`` and ``woken_members`` arrays
+      backed by GIN indexes ``ix_kaly_cmsg_to`` and ``ix_kaly_cmsg_woken_members``.
     - Thread fencing validation is performed by ``MessageRouter.deliver`` in
       canonical ascending ``thread_id`` order alongside woken Thread locks.
     """
-    _require_valid_choice(origin, VALID_MESSAGE_ORIGINS, "origin")
-
     target_ch, existing = await prepare_channel_for_message_append(
         session,
         channel_id=channel_id,
@@ -2792,15 +2904,24 @@ async def append_channel_message(
         from_id=from_id,
         body_text=body_text,
         from_display_name=from_display_name,
-        origin=origin,
         idempotency_key=idempotency_key,
-        causation_id=causation_id,
-        correlation_id=correlation_id,
-        mentions=mentions,
+        to_members=to_members,
+        reply_to=reply_to,
+        stream_id=stream_id,
+        hop_count=hop_count,
+        woken_members=woken_members,
         attachments_json=attachments_json,
         metadata_json=metadata_json,
         now=now,
     )
+
+
+async def get_channel_message(
+    session: AsyncSession,
+    message_id: str,
+) -> ChannelMessage | None:
+    """Return the ``ChannelMessage`` matching ``message_id``, or ``None``."""
+    return await session.get(ChannelMessage, message_id)
 
 
 async def list_channel_messages(
@@ -2809,15 +2930,23 @@ async def list_channel_messages(
     *,
     after_seq: int = 0,
     limit: int = 100,
-    mentioned_actor: str | None = None,
+    woken_member: str | None = None,
+    target_member: str | None = None,
 ) -> list[ChannelMessage]:
-    """Read durable ChannelMessages after ``after_seq`` with optional ``mentioned_actor`` filter."""
+    """Read durable ChannelMessages after ``after_seq`` with optional woken/target filters."""
     stmt = select(ChannelMessage).where(
         col(ChannelMessage.channel_id) == channel_id,
         col(ChannelMessage.seq) > after_seq,
     )
-    if mentioned_actor:
-        stmt = stmt.where(col(ChannelMessage.mentions).contains([mentioned_actor]))
+    if woken_member:
+        stmt = stmt.where(col(ChannelMessage.woken_members).contains([woken_member]))
+    if target_member:
+        stmt = stmt.where(
+            sa.or_(
+                col(ChannelMessage.to_members).contains([target_member]),
+                col(ChannelMessage.woken_members).contains([target_member]),
+            )
+        )
     stmt = stmt.order_by(col(ChannelMessage.seq).asc()).limit(limit)
     return list((await session.execute(stmt)).scalars().all())
 
@@ -2828,7 +2957,8 @@ async def search_channel_messages(
     query: str,
     resource_group_ids: Sequence[str] | None = None,
     channel_ids: Sequence[str] | None = None,
-    mentioned_actor: str | None = None,
+    woken_member: str | None = None,
+    target_member: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> list[ChannelMessage]:
@@ -2836,7 +2966,7 @@ async def search_channel_messages(
 
     Fail-closed requirement: at least one non-empty authorization scope
     (``resource_group_ids`` or ``channel_ids``) MUST be supplied. Supports
-    optional ``mentioned_actor`` filtering backed by ``ix_kaly_cmsg_mentions``.
+    optional ``woken_member`` and ``target_member`` GIN filters.
     """
     if not resource_group_ids and not channel_ids:
         raise ForbiddenError(
@@ -2858,8 +2988,15 @@ async def search_channel_messages(
         stmt = stmt.where(col(Channel.resource_group_id).in_(list(resource_group_ids)))
     if channel_ids:
         stmt = stmt.where(col(ChannelMessage.channel_id).in_(list(channel_ids)))
-    if mentioned_actor:
-        stmt = stmt.where(col(ChannelMessage.mentions).contains([mentioned_actor]))
+    if woken_member:
+        stmt = stmt.where(col(ChannelMessage.woken_members).contains([woken_member]))
+    if target_member:
+        stmt = stmt.where(
+            sa.or_(
+                col(ChannelMessage.to_members).contains([target_member]),
+                col(ChannelMessage.woken_members).contains([target_member]),
+            )
+        )
     stmt = (
         stmt.order_by(rank.desc(), col(ChannelMessage.created_at).desc())
         .offset(offset)
@@ -2873,13 +3010,10 @@ async def enqueue_inbox_delivery_locked(
     *,
     thread: Thread,
     channel_message_id: str,
-    input_id: str | None = None,
-    when: DeliveryWhen = "now",
     check_tombstone: bool = True,
     now: datetime | None = None,
 ) -> InboxDelivery:
     """Insert an ``InboxDelivery`` on an already-locked ``Thread`` and mark pending work."""
-    _require_valid_choice(when, VALID_DELIVERY_WHEN, "when")
     if check_tombstone:
         await assert_not_tombstoned(
             session, namespace=thread.namespace, resource_group_id=thread.resource_group_id
@@ -2896,8 +3030,6 @@ async def enqueue_inbox_delivery_locked(
         delivery_id=new_id("dlv"),
         target_thread_id=thread.thread_id,
         channel_message_id=channel_message_id,
-        input_id=input_id,
-        when=when,
         status="pending",
         created_at=ts,
     )
@@ -2914,13 +3046,9 @@ async def enqueue_inbox_delivery(
     *,
     target_thread_id: str,
     channel_message_id: str,
-    input_id: str | None = None,
-    when: DeliveryWhen = "now",
     now: datetime | None = None,
 ) -> InboxDelivery:
     """Insert a ChannelMessage inbox pointer and mark the target Thread as having pending work."""
-    _require_valid_choice(when, VALID_DELIVERY_WHEN, "when")
-
     thread = await _get_or_404(
         session,
         Thread,
@@ -2933,8 +3061,6 @@ async def enqueue_inbox_delivery(
         session,
         thread=thread,
         channel_message_id=channel_message_id,
-        input_id=input_id,
-        when=when,
         check_tombstone=True,
         now=now,
     )
@@ -2944,14 +3070,14 @@ async def withdraw_inbox_delivery(
     session: AsyncSession,
     *,
     thread_id: str,
-    input_id: str,
+    message_id: str,
 ) -> int:
-    """Withdraw pending inbox items matching ``(thread_id, input_id)`` before consumption."""
+    """Withdraw pending inbox rows matching ``(thread_id, channel_message_id)``."""
     res = await session.execute(
         sa.update(InboxDelivery)
         .where(
             col(InboxDelivery.target_thread_id) == thread_id,
-            col(InboxDelivery.input_id) == input_id,
+            col(InboxDelivery.channel_message_id) == message_id,
             col(InboxDelivery.status) == "pending",
         )
         .values(status="withdrawn")
@@ -2999,7 +3125,6 @@ async def consume_inbox_deliveries(
     thread_id: str,
     expected_token: int,
     delivery_ids: Sequence[str] | None = None,
-    when_in: Sequence[DeliveryWhen] | None = None,
     now: datetime | None = None,
 ) -> list[InboxDelivery]:
     """Consume pending deliveries for a leased Thread in FIFO order (``created_at ASC``)."""
@@ -3012,13 +3137,13 @@ async def consume_inbox_deliveries(
         if not delivery_ids:
             return []
         stmt = stmt.where(col(InboxDelivery.delivery_id).in_(list(delivery_ids)))
-    if when_in is not None:
-        if not when_in:
-            return []
-        stmt = stmt.where(col(InboxDelivery.when).in_(list(when_in)))
-    stmt = stmt.order_by(
-        col(InboxDelivery.created_at).asc(), col(InboxDelivery.delivery_id).asc()
-    ).with_for_update()
+    stmt = (
+        stmt.order_by(
+            col(InboxDelivery.created_at).asc(), col(InboxDelivery.delivery_id).asc()
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
 
     items = list((await session.execute(stmt)).scalars().all())
     ts = _utcnow(now)
@@ -3027,6 +3152,230 @@ async def consume_inbox_deliveries(
         item.consumed_at = ts
     await session.flush()
     return items
+
+
+# ---------------------------------------------------------------------------
+# Member Callbacks & Zero-Delay Callback Deliveries
+# ---------------------------------------------------------------------------
+
+
+async def upsert_member_callback(
+    session: AsyncSession,
+    *,
+    namespace: str,
+    actor_kind: str,
+    actor_id: str,
+    target_url: str,
+    mode: MemberCallbackMode = "wake",
+    channel_ids: Sequence[str] | None = None,
+    now: datetime | None = None,
+) -> MemberCallback:
+    """Idempotently register or update a webhook callback for a non-``thread`` member."""
+    if actor_kind == "thread":
+        raise ForbiddenError(
+            "Internal 'thread' actors cannot register Member webhook callbacks",
+            code="thread_impersonation_forbidden",
+            details={"actor_kind": actor_kind, "actor_id": actor_id},
+        )
+    _require_valid_choice(mode, VALID_MEMBER_CALLBACK_MODES, "mode")
+    await assert_not_tombstoned(session, namespace=namespace)
+
+    ts = _utcnow(now)
+    normalized_channels: list[str] | None = (
+        list(dict.fromkeys(cid.strip() for cid in channel_ids if cid.strip()))
+        if channel_ids is not None
+        else None
+    )
+    insert_stmt = (
+        pg_insert(MemberCallback)
+        .values(
+            namespace=namespace,
+            actor_kind=actor_kind,
+            actor_id=actor_id,
+            target_url=target_url,
+            mode=mode,
+            channel_ids=normalized_channels,
+            created_at=ts,
+            updated_at=ts,
+        )
+        .on_conflict_do_update(
+            index_elements=["namespace", "actor_kind", "actor_id"],
+            set_={
+                "target_url": target_url,
+                "mode": mode,
+                "channel_ids": normalized_channels,
+                "updated_at": ts,
+            },
+        )
+        .returning(MemberCallback)
+    )
+    return (
+        await session.execute(
+            select(MemberCallback)
+            .from_statement(insert_stmt)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+
+
+async def get_member_callback(
+    session: AsyncSession,
+    *,
+    namespace: str,
+    actor_kind: str,
+    actor_id: str,
+) -> MemberCallback | None:
+    """Fetch a registered ``MemberCallback`` by composite key, or ``None``."""
+    return await session.get(MemberCallback, (namespace, actor_kind, actor_id))
+
+
+async def delete_member_callback(
+    session: AsyncSession,
+    *,
+    namespace: str,
+    actor_kind: str,
+    actor_id: str,
+) -> bool:
+    """Delete a registered ``MemberCallback``; returns ``True`` if a row was removed."""
+    res = await session.execute(
+        sa.delete(MemberCallback)
+        .where(
+            col(MemberCallback.namespace) == namespace,
+            col(MemberCallback.actor_kind) == actor_kind,
+            col(MemberCallback.actor_id) == actor_id,
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    await session.flush()
+    return _rowcount(res) > 0
+
+
+async def enqueue_member_callback_delivery(
+    session: AsyncSession,
+    *,
+    namespace: str,
+    actor_kind: str,
+    actor_id: str,
+    channel_id: str,
+    channel_message_id: str,
+    trigger: MemberCallbackTrigger,
+    next_attempt_at: datetime | None = None,
+    now: datetime | None = None,
+) -> MemberCallbackDelivery | None:
+    """Idempotently enqueue a zero-delay ``MemberCallbackDelivery`` row.
+
+    Enforces ``uq_kaly_mcbd_msg_actor`` via ``ON CONFLICT DO NOTHING`` and
+    returns the inserted row (or ``None`` if a delivery for the same
+    ``(channel_message_id, actor_kind, actor_id)`` already existed).
+    """
+    _require_valid_choice(trigger, VALID_MEMBER_CALLBACK_TRIGGERS, "trigger")
+    ts = _utcnow(now)
+    due_at = _utcnow(next_attempt_at) if next_attempt_at is not None else ts
+    insert_stmt = (
+        pg_insert(MemberCallbackDelivery)
+        .values(
+            delivery_id=new_id("cbk"),
+            namespace=namespace,
+            actor_kind=actor_kind,
+            actor_id=actor_id,
+            channel_id=channel_id,
+            channel_message_id=channel_message_id,
+            trigger=trigger,
+            status="pending",
+            attempts=0,
+            next_attempt_at=due_at,
+            lease_owner=None,
+            last_error=None,
+            created_at=ts,
+            updated_at=ts,
+        )
+        .on_conflict_do_nothing(
+            index_elements=["channel_message_id", "actor_kind", "actor_id"]
+        )
+        .returning(MemberCallbackDelivery)
+    )
+    return (
+        await session.execute(
+            select(MemberCallbackDelivery)
+            .from_statement(insert_stmt)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+
+
+async def claim_pending_member_callback_deliveries(
+    session: AsyncSession,
+    *,
+    worker_id: str,
+    batch_size: int = 10,
+    lease_ttl_seconds: int = 30,
+    now: datetime | None = None,
+) -> list[MemberCallbackDelivery]:
+    """Claim due pending or lease-expired callback deliveries via ``SKIP LOCKED``."""
+    if batch_size <= 0:
+        return []
+    ts = _utcnow(now)
+    lease_until = ts + timedelta(seconds=lease_ttl_seconds)
+    stmt = (
+        select(MemberCallbackDelivery)
+        .where(
+            col(MemberCallbackDelivery.status).in_(["pending", "delivering"]),
+            col(MemberCallbackDelivery.next_attempt_at) <= ts,
+        )
+        .order_by(col(MemberCallbackDelivery.next_attempt_at).asc())
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+        .limit(batch_size)
+    )
+    claimed = list((await session.execute(stmt)).scalars().all())
+    for row in claimed:
+        row.status = "delivering"
+        row.lease_owner = worker_id
+        row.next_attempt_at = lease_until
+        row.attempts += 1
+        row.updated_at = ts
+    await session.flush()
+    return claimed
+
+
+async def complete_member_callback_delivery(
+    session: AsyncSession,
+    *,
+    delivery_id: str,
+    lease_owner: str,
+    status: MemberCallbackDeliveryStatus,
+    next_attempt_at: datetime | None = None,
+    last_error: str | None = None,
+    now: datetime | None = None,
+) -> MemberCallbackDelivery | None:
+    """Finalize or reschedule a leased ``MemberCallbackDelivery`` row."""
+    _require_valid_choice(status, VALID_MEMBER_CALLBACK_DELIVERY_STATUSES, "status")
+    ts = _utcnow(now)
+    values: dict[str, Any] = {
+        "status": status,
+        "lease_owner": None,
+        "last_error": last_error,
+        "updated_at": ts,
+    }
+    if next_attempt_at is not None:
+        values["next_attempt_at"] = _utcnow(next_attempt_at)
+    update_stmt = (
+        sa.update(MemberCallbackDelivery)
+        .where(
+            col(MemberCallbackDelivery.delivery_id) == delivery_id,
+            col(MemberCallbackDelivery.lease_owner) == lease_owner,
+            col(MemberCallbackDelivery.status) == "delivering",
+        )
+        .values(**values)
+        .returning(MemberCallbackDelivery)
+    )
+    return (
+        await session.execute(
+            select(MemberCallbackDelivery)
+            .from_statement(update_stmt)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
 
 
 async def create_control_signal(
@@ -3079,7 +3428,11 @@ async def consume_control_signals(
         if not kinds:
             return []
         stmt = stmt.where(col(ControlSignal.kind).in_(list(kinds)))
-    stmt = stmt.order_by(col(ControlSignal.created_at).asc()).with_for_update()
+    stmt = (
+        stmt.order_by(col(ControlSignal.created_at).asc())
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     signals = list((await session.execute(stmt)).scalars().all())
     ts = _utcnow(now)
     for sig in signals:
@@ -3106,7 +3459,9 @@ __all__ = [
     "archive_channel",
     "archive_thread",
     "assert_not_tombstoned",
+    "claim_pending_member_callback_deliveries",
     "claim_pending_threads",
+    "complete_member_callback_delivery",
     "consume_control_signals",
     "consume_inbox_deliveries",
     "create_channel",
@@ -3117,14 +3472,18 @@ __all__ = [
     "create_thread",
     "create_tombstone",
     "decrement_auto_wake_credit",
+    "delete_member_callback",
     "delete_snapshot_record",
     "drop_pending_deliveries",
     "enqueue_inbox_delivery",
     "enqueue_inbox_delivery_locked",
+    "enqueue_member_callback_delivery",
     "find_tombstone",
     "get_channel",
+    "get_channel_message",
     "get_latest_checkpoint",
     "get_machine",
+    "get_member_callback",
     "get_resource_group",
     "get_snapshot_record",
     "get_thread",
@@ -3142,6 +3501,7 @@ __all__ = [
     "list_tool_effects",
     "mark_machine_destroyed",
     "mount_machine",
+    "find_channel_message_by_idempotency_key",
     "prepare_channel_for_message_append",
     "purge_tombstoned_scope",
     "reap_expired_leases",
@@ -3160,6 +3520,7 @@ __all__ = [
     "update_resource_group_credits",
     "update_thread",
     "upsert_channel_member",
+    "upsert_member_callback",
     "upsert_tool_effect",
     "withdraw_inbox_delivery",
 ]

@@ -129,8 +129,8 @@ function makeChannel(overrides: Partial<Channel> = {}): Channel {
     channel_id: "ch_1",
     resource_group_id: "rg_1",
     status: "active",
-    dispatch_policy: "mention_only",
-    default_responder: "th_1",
+    dispatch_policy: "targeted",
+    default_responder: "thread:th_1",
     members: [
       {
         actor_kind: "user",
@@ -584,14 +584,14 @@ describe("Kapy Vue components and views", () => {
   // -------------------------------------------------------------------------
 
   describe("assignExecutionSteps", () => {
-    it("keeps uncommitted turn_id steps inFlight despite committed causation_message_id, and matches turn_id-less steps only to causation_id replies", () => {
+    it("keeps uncommitted turn_id steps inFlight despite committed causation_message_id, and matches turn_id-less steps only to reply_to replies", () => {
       const userPrompt = {
         message_id: "msg_u1",
         seq: 1,
         channel_id: "ch_1",
         from: { kind: "user", id: "chat_user" },
-        mentions: ["thread:th_1"],
-        origin: "user" as const,
+        to: ["thread:th_1"],
+        woken_members: ["thread:th_1"],
         content: { text: "Run check" },
       };
       const agentReply = {
@@ -599,9 +599,10 @@ describe("Kapy Vue components and views", () => {
         seq: 2,
         channel_id: "ch_1",
         from: { kind: "thread", id: "th_1" },
-        mentions: ["user:chat_user"],
-        origin: "automation" as const,
-        causation_id: "msg_u1",
+        to: ["user:chat_user"],
+        reply_to: "msg_u1",
+        stream_id: "turn_committed",
+        woken_members: [],
         content: { text: "Done" },
       };
 
@@ -628,7 +629,7 @@ describe("Kapy Vue components and views", () => {
       expect(beforeReply.byMessageKey.size).toBe(0);
       expect(beforeReply.inFlight).toHaveLength(2);
 
-      // Once agentReply with causation_id="msg_u1" arrives: turn_id-less step attaches to reply,
+      // Once agentReply with reply_to="msg_u1" arrives: turn_id-less step attaches to reply,
       // while step with explicit uncommitted turn_id remains inFlight.
       const afterReply = assignExecutionSteps([userPrompt, agentReply], [
         stepWithUncommittedTurn,
@@ -720,7 +721,7 @@ describe("Kapy Vue components and views", () => {
       expect(unsubscribeSpy).toHaveBeenCalledWith("channel:ch_2");
     });
 
-    it("drives homogeneous MessageTimeline with mention chips & mention filter, turn-attached ExecutionSteps, multi-agent Cancel controls, and revoked banner from a real KapyStreamClient", async () => {
+    it("drives homogeneous MessageTimeline with structured to/reply_to chips & target_member filter, turn-attached ExecutionSteps, multi-agent Cancel controls, and revoked banner from a real KapyStreamClient", async () => {
       const sockets: FakeWebSocket[] = [];
       const realStream = new KapyStreamClient({
         url: "ws://localhost/api/stream",
@@ -790,7 +791,7 @@ describe("Kapy Vue components and views", () => {
       ws.triggerOpen();
       ws.triggerMessage({ type: "auth_ok" });
 
-      // 1. Replay homogeneous messages (with persisted mentions) + execution_step.
+      // 1. Replay homogeneous messages (with structured `to` + `stream_id`) + execution_step.
       ws.triggerMessage({
         type: "replay_event",
         sub_id: "channel:ch_1",
@@ -800,9 +801,9 @@ describe("Kapy Vue components and views", () => {
           seq: 1,
           channel_id: "ch_1",
           from: { kind: "thread", id: "th_1" },
-          mentions: ["user:chat_user"],
-          origin: "automation",
-          turn_id: "turn_1",
+          to: ["user:chat_user"],
+          woken_members: [],
+          stream_id: "turn_1",
           content: { text: "Checked logs" },
         },
       });
@@ -823,21 +824,21 @@ describe("Kapy Vue components and views", () => {
           seq: 2,
           channel_id: "ch_1",
           from: { kind: "thread", id: "th_2" },
-          mentions: ["thread:th_1"],
-          origin: "automation",
+          to: ["thread:th_1"],
+          woken_members: ["thread:th_1"],
           content: { text: "Handing over to BotA" },
         },
       });
       ws.triggerMessage({ type: "replay_end", sub_id: "channel:ch_1", last_seq: 2 });
       await flushPromises();
 
-      // ExecutionSteps renders INSIDE the matching timeline message, and mention chips render.
+      // ExecutionSteps renders INSIDE the matching timeline message, and structured `to` chips render.
       const messages = wrapper.findAll('[data-testid="timeline-message"]');
       expect(messages).toHaveLength(2);
-      expect(messages[0].find('[data-testid="message-mention-chip"]').text()).toContain(
-        "@user:chat_user",
+      expect(messages[0].find('[data-testid="message-to-chip"]').text()).toContain(
+        "user:chat_user",
       );
-      expect(messages[1].find('[data-testid="message-mention-chip"]').text()).toContain("BotA");
+      expect(messages[1].find('[data-testid="message-to-chip"]').text()).toContain("BotA");
       const attachedSteps = messages[0].find('[data-testid="execution-steps"]');
       expect(attachedSteps.exists()).toBe(true);
       await attachedSteps.find('[data-testid="execution-steps-toggle"]').trigger("click");
@@ -845,12 +846,12 @@ describe("Kapy Vue components and views", () => {
         "fetch_logs",
       );
 
-      // Timeline mentioned_actor filter narrows visible messages and clears cleanly.
+      // Timeline target_member filter narrows visible messages and clears cleanly.
       await wrapper
-        .find('[data-testid="timeline-mentioned-actor-select"]')
+        .find('[data-testid="timeline-target-member-select"]')
         .setValue("user:chat_user");
       expect(wrapper.findAll('[data-testid="timeline-message"]')).toHaveLength(1);
-      await wrapper.find('[data-testid="timeline-mentioned-actor-select"]').setValue("");
+      await wrapper.find('[data-testid="timeline-target-member-select"]').setValue("");
       expect(wrapper.findAll('[data-testid="timeline-message"]')).toHaveLength(2);
 
       // Multi-agent channel with idle activeThreads:
@@ -866,8 +867,8 @@ describe("Kapy Vue components and views", () => {
           seq: 3,
           channel_id: "ch_1",
           from: { kind: "user", id: "chat_user" },
-          mentions: ["thread:th_2"],
-          origin: "user",
+          to: ["thread:th_2"],
+          woken_members: ["thread:th_2"],
           content: { text: "Run the query" },
         },
       });
@@ -895,14 +896,14 @@ describe("Kapy Vue components and views", () => {
       expect(wrapper.find('[data-testid="cancel-cooperative-btn"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="cancel-force-btn"]').exists()).toBe(true);
 
-      // 2) Streaming ephemeral_delta renders live draft alongside in-flight tool steps.
+      // 2) Streaming ephemeral_delta renders live draft with pure `from` + `stream_id` (plus non-thread bot drafts).
       ws.triggerMessage({
         type: "ephemeral_delta",
         sub_id: "channel:ch_1",
-        thread_id: "th_2",
-        turn_id: "turn_live",
+        from: { kind: "thread", id: "th_2" },
+        stream_id: "turn_live",
         part_index: 0,
-        delta: "Streaming answer...",
+        delta: { kind: "text_delta", text: "Streaming answer..." },
       });
       await flushPromises();
       expect(wrapper.find('[data-testid="ephemeral-draft"]').text()).toContain(
@@ -919,10 +920,10 @@ describe("Kapy Vue components and views", () => {
           seq: 4,
           channel_id: "ch_1",
           from: { kind: "thread", id: "th_2" },
-          mentions: [],
-          origin: "automation",
-          turn_id: "turn_live",
-          causation_id: "msg_user_prompt",
+          to: [],
+          woken_members: [],
+          stream_id: "turn_live",
+          reply_to: "msg_user_prompt",
           content: { text: "Streaming answer complete" },
         },
       });
@@ -931,6 +932,9 @@ describe("Kapy Vue components and views", () => {
       const msgsAfterTurn = wrapper.findAll('[data-testid="timeline-message"]');
       expect(
         msgsAfterTurn[msgsAfterTurn.length - 1].find('[data-testid="execution-steps"]').exists(),
+      ).toBe(true);
+      expect(
+        msgsAfterTurn[msgsAfterTurn.length - 1].find('[data-testid="message-reply-ref"]').exists(),
       ).toBe(true);
 
       // Revoked error frame renders revoked banner.
@@ -948,8 +952,22 @@ describe("Kapy Vue components and views", () => {
       realStream.disconnect();
     });
 
-    it("delivers homogeneous envelopes with canonical top-level mentions, tracks withdraw from woken_thread_ids, surfaces blocked_threads, and runs cooperative/force cancel", async () => {
+    it("delivers structured to/reply_to envelopes, tracks withdraw by message_id from woken_members, and runs cooperative/force cancel", async () => {
       const subState = makeSubState("ch_1");
+      subState.records = [
+        {
+          seq: 1,
+          event: {
+            message_id: "msg_prev_1",
+            seq: 1,
+            channel_id: "ch_1",
+            from: { kind: "thread", id: "th_1" },
+            to: ["user:chat_user"],
+            woken_members: [],
+            content: { text: "Previous update" },
+          },
+        },
+      ];
       vi.spyOn(kapyStream, "subscribe").mockReturnValue(subState);
       vi.spyOn(kapyStream, "unsubscribe").mockImplementation(() => undefined);
       vi.spyOn(kapyApi, "listBookmarks").mockResolvedValue([makeBookmark()]);
@@ -982,6 +1000,13 @@ describe("Kapy Vue components and views", () => {
               auto_wake: true,
               last_consumed_seq: 0,
             },
+            {
+              actor_kind: "bot",
+              actor_id: "reviewer",
+              role: "member",
+              auto_wake: true,
+              last_consumed_seq: 0,
+            },
           ],
         }),
       );
@@ -995,17 +1020,13 @@ describe("Kapy Vue components and views", () => {
       );
       const deliverSpy = vi
         .spyOn(kapyApi, "deliverChannelMessage")
-        .mockResolvedValueOnce({ message_id: "msg_sent_1", woken_thread_ids: ["th_1"] })
         .mockResolvedValueOnce({
-          message_id: "msg_sent_2",
-          woken_thread_ids: ["th_1", "th_2"],
+          message_id: "msg_sent_1",
+          woken_members: ["thread:th_1", "bot:reviewer"],
         })
         .mockResolvedValueOnce({
-          message_id: "msg_sent_3",
-          woken_thread_ids: [],
-          blocked_threads: [
-            { thread_id: "th_2", reason: "auto_wake_exhausted", remaining_credits: 0 },
-          ],
+          message_id: "msg_sent_2",
+          woken_members: ["thread:th_1", "thread:th_2"],
         });
       const withdrawSpy = vi.spyOn(kapyApi, "withdrawThreadInput").mockResolvedValue({});
       const cancelSpy = vi.spyOn(kapyApi, "cancelThread").mockResolvedValue({});
@@ -1017,12 +1038,15 @@ describe("Kapy Vue components and views", () => {
       const wrapper = mount(ChannelsView, { global: { plugins: [router] } });
       await flushPromises();
 
-      // Composer never renders legacy target dropdown.
+      // Composer never renders legacy target or deliveryWhen dropdowns.
       expect(wrapper.find('[data-testid="composer-target-select"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="composer-when-select"]').exists()).toBe(false);
 
-      // 1. Steer (when: "now") with @mention chip -> verifies canonical envelope without message_kind/to/content.mentions.
-      await wrapper.findAll('[data-testid="mention-chip"]')[0].trigger("click");
-      await wrapper.find('[data-testid="composer-textarea"]').setValue("@th_1 steer mid-turn");
+      // 1. Structured `to` recipient chip + quote-reply (`reply_to`) without mutating text body.
+      await wrapper.find('[data-testid="message-reply-btn"]').trigger("click");
+      expect(wrapper.find('[data-testid="composer-reply-banner"]').text()).toContain("thread:th_1");
+      await wrapper.findAll('[data-testid="recipient-chip"]')[0].trigger("click");
+      await wrapper.find('[data-testid="composer-textarea"]').setValue("Please review this diff");
       await wrapper.find('[data-testid="composer-form"]').trigger("submit");
       await flushPromises();
 
@@ -1030,38 +1054,28 @@ describe("Kapy Vue components and views", () => {
       const firstPayload = deliverSpy.mock.calls[0][1];
       expect(firstPayload).toMatchObject({
         from: { kind: "user", id: "chat_user", display_name: "chat_user" },
-        origin: "user",
-        when: "now",
-        mentions: ["thread:th_1"],
-        content: { text: "@th_1 steer mid-turn" },
+        to: ["thread:th_1"],
+        reply_to: "msg_prev_1",
+        content: { text: "Please review this diff" },
       });
-      expect("message_kind" in firstPayload).toBe(false);
-      expect("to" in firstPayload).toBe(false);
-      expect("mentions" in firstPayload.content).toBe(false);
+      expect("when" in firstPayload).toBe(false);
+      expect("origin" in firstPayload).toBe(false);
+      expect("mentions" in firstPayload).toBe(false);
+      expect(wrapper.find('[data-testid="composer-reply-banner"]').exists()).toBe(false);
+
+      // Withdraw button is populated strictly for woken thread:* members (ignoring bot:reviewer) with message_id.
+      expect(wrapper.findAll('[data-testid="withdraw-input-btn"]')).toHaveLength(1);
       await wrapper.find('[data-testid="withdraw-input-btn"]').trigger("click");
       await flushPromises();
-      expect(withdrawSpy).toHaveBeenCalledWith("th_1", { input_id: firstPayload.input_id });
+      expect(withdrawSpy).toHaveBeenCalledWith("th_1", { message_id: "msg_sent_1" });
 
-      // 2. Broadcast delivery populates Withdraw strictly from woken_thread_ids.
+      // 2. Broadcast delivery populates Withdraw strictly from woken_members thread:* entries.
       await wrapper.find('[data-testid="composer-textarea"]').setValue("everyone check status");
       await wrapper.find('[data-testid="composer-form"]').trigger("submit");
       await flushPromises();
       expect(wrapper.findAll('[data-testid="withdraw-input-btn"]')).toHaveLength(2);
 
-      // 3. Interrupt timing + blocked_threads banner display.
-      await wrapper.find('[data-testid="composer-when-select"]').setValue("interrupt");
-      await wrapper.find('[data-testid="composer-textarea"]').setValue("urgent check");
-      await wrapper.find('[data-testid="composer-form"]').trigger("submit");
-      await flushPromises();
-      expect(deliverSpy.mock.calls[2][1]).toMatchObject({
-        when: "interrupt",
-        content: { text: "urgent check" },
-      });
-      expect(wrapper.find('[data-testid="blocked-threads-banner"]').text()).toContain(
-        "auto_wake_exhausted",
-      );
-
-      // 4. Cooperative and Force cancel target running threads.
+      // 3. Cooperative and Force cancel target running threads.
       await wrapper.find('[data-testid="cancel-cooperative-btn"]').trigger("click");
       await flushPromises();
       expect(cancelSpy).toHaveBeenCalledWith("th_1", {
@@ -1076,7 +1090,7 @@ describe("Kapy Vue components and views", () => {
       });
     });
 
-    it("supports Quick Message Search with mentioned_actor filter and bookmark RG filter, inline rename, and active bookmark deletion redirect", async () => {
+    it("supports Quick Message Search with target_member filter and bookmark RG filter, inline rename, and active bookmark deletion redirect", async () => {
       const subState = makeSubState("ch_1");
       vi.spyOn(kapyStream, "subscribe").mockReturnValue(subState);
       vi.spyOn(kapyStream, "unsubscribe").mockImplementation(() => undefined);
@@ -1101,8 +1115,8 @@ describe("Kapy Vue components and views", () => {
           seq: 9,
           channel_id: "ch_2",
           from: { kind: "user", id: "chat_user" },
-          mentions: ["user:chat_user"],
-          origin: "user",
+          to: ["user:chat_user"],
+          woken_members: [],
           content: { text: "deploy finished" },
         },
       ]);
@@ -1122,9 +1136,9 @@ describe("Kapy Vue components and views", () => {
       await wrapper.find('[data-testid="rg-filter-select"]').setValue("rg_1");
       expect(wrapper.findAll('[data-testid="bookmark-item"]')).toHaveLength(1);
 
-      // Quick Message Search forwards optional mentioned_actor and navigates on result click.
+      // Quick Message Search forwards optional target_member and navigates on result click.
       await wrapper
-        .find('[data-testid="search-mentioned-actor-select"]')
+        .find('[data-testid="search-target-member-select"]')
         .setValue("user:chat_user");
       await wrapper.find('[data-testid="message-search-input"]').setValue("deploy");
       await wrapper.find('[data-testid="message-search-form"]').trigger("submit");
@@ -1132,7 +1146,7 @@ describe("Kapy Vue components and views", () => {
       expect(searchSpy).toHaveBeenCalledWith({
         query: "deploy",
         resource_group_ids: ["rg_1"],
-        mentioned_actor: "user:chat_user",
+        target_member: "user:chat_user",
         limit: 20,
       });
 
@@ -1166,8 +1180,8 @@ describe("Kapy Vue components and views", () => {
             seq: 1,
             channel_id: "ch_1",
             from: { kind: "thread", id: "th_1" },
-            mentions: [],
-            origin: "automation",
+            to: [],
+            woken_members: [],
             content: { text: "Ready to review." },
           },
         },
@@ -1219,7 +1233,7 @@ describe("Kapy Vue components and views", () => {
       await policySelect.setValue("broadcast");
       await flushPromises();
       expect(patchChSpy).toHaveBeenCalledTimes(1);
-      expect((policySelect.element as HTMLSelectElement).value).toBe("mention_only");
+      expect((policySelect.element as HTMLSelectElement).value).toBe("targeted");
       await policySelect.setValue("broadcast");
       await flushPromises();
       expect((policySelect.element as HTMLSelectElement).value).toBe("broadcast");
@@ -1316,10 +1330,12 @@ describe("Kapy Vue components and views", () => {
       expect(createChSpy).toHaveBeenLastCalledWith({
         resource_group_id: "rg_new",
         title: "Release Room",
-        dispatch_policy: "mention_only",
+        dispatch_policy: "targeted",
         members: [{ actor_kind: "user", actor_id: "chat_user", role: "member" }],
       });
-      expect(patchChSpy).toHaveBeenCalledWith("ch_single", { default_responder: "th_single" });
+      expect(patchChSpy).toHaveBeenCalledWith("ch_single", {
+        default_responder: "thread:th_single",
+      });
 
       // Flow 2: Existing RG + 2 agents -> does NOT call createResourceGroup or patchChannel.
       createRgSpy.mockClear();

@@ -316,7 +316,7 @@ class AdmissionGuard:
                     status_code=status_code,
                     reason=f"http_{status_code}",
                 )
-            retry_after = _parse_retry_after(exc.response.headers.get("retry-after"))
+            retry_after = parse_retry_after(exc.response.headers.get("retry-after"))
             delay = compute_backoff_seconds(
                 attempt,
                 base_seconds=self._base_backoff_seconds,
@@ -378,7 +378,8 @@ class AdmissionGuard:
         self._ephemeral_credentials.pop(thread_id, None)
 
 
-def _parse_retry_after(raw: str | None) -> float | None:
+def parse_retry_after(raw: str | None) -> float | None:
+    """Parse a positive numeric ``Retry-After`` header value in seconds, or ``None``."""
     if not raw:
         return None
     try:
@@ -726,7 +727,7 @@ class CallbackDispatcher:
                     return True
                 if status == 429 or status >= 500:
                     retryable = True
-                    retry_after = _parse_retry_after(response.headers.get("retry-after"))
+                    retry_after = parse_retry_after(response.headers.get("retry-after"))
                     logger.warning(
                         "Webhook delivery %s attempt %d/%d failed with retryable HTTP %d",
                         event_id,
@@ -1042,6 +1043,7 @@ __all__ = [
     "compute_backoff_seconds",
     "delete_artifact_blob",
     "is_sensitive_key",
+    "parse_retry_after",
     "read_artifact_blob",
     "render_prometheus_metrics",
     "sanitize_history_for_provider_switch",

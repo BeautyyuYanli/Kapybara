@@ -31,7 +31,7 @@ _STRICT_ALLOWED_JSON_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("PATCH", "/v3/channels/ch_created_1"),
         ("POST", "/v3/channels/ch_created_1/members"),
         ("DELETE", "/v3/channels/ch_created_1/members"),
-        ("POST", "/v3/channels/ch_created_1/deliver"),
+        ("POST", "/v3/member/channels/ch_created_1/messages"),
         ("GET", "/v3/channels/ch_created_1/messages"),
         ("POST", "/v3/channels/ch_created_1/archive"),
         ("POST", "/v3/threads"),
@@ -76,6 +76,9 @@ def _make_strict_recorder() -> tuple[list[dict[str, Any]], Any]:
                 "path": request.url.path,
                 "params": list(request.url.params.multi_items()),
                 "auth": request.headers.get("authorization"),
+                "x_kaly_member": request.headers.get("x-kaly-member"),
+                "x_kaly_namespace": request.headers.get("x-kaly-namespace"),
+                "x_kaly_display_name": request.headers.get("x-kaly-display-name"),
                 "content_type": request.headers.get("content-type"),
                 "content_disposition": request.headers.get("content-disposition"),
                 "body": request.content,
@@ -128,6 +131,46 @@ def _make_strict_recorder() -> tuple[list[dict[str, Any]], Any]:
                     "resource_group_id": payload.get("resource_group_id", "rg_1"),
                     "channel_memberships": payload.get("channel_memberships", []),
                     "status": "idle",
+                },
+            )
+
+        if key == ("POST", "/v3/member/channels/ch_created_1/messages"):
+            payload = json.loads(request.content or b"{}")
+            member_header = request.headers.get("x-kaly-member", "user:chat_user")
+            actor_kind, _, actor_id = member_header.partition(":")
+            display_name = payload.get("display_name") or request.headers.get("x-kaly-display-name")
+            sender: dict[str, Any] = {"kind": actor_kind, "id": actor_id}
+            if display_name:
+                sender["display_name"] = display_name
+            raw_content = payload.get("content")
+            content_obj = (
+                raw_content if isinstance(raw_content, dict) else {"text": str(raw_content)}
+            )
+            to_list = list(payload.get("to") or [])
+            msg_env = {
+                "message_id": "msg_member_1",
+                "channel_id": "ch_created_1",
+                "seq": 1,
+                "from": sender,
+                "to": to_list,
+                "reply_to": payload.get("reply_to"),
+                "stream_id": payload.get("stream_id"),
+                "hop_count": 0,
+                "woken_members": to_list,
+                "content": content_obj,
+                "metadata": payload.get("metadata") or {},
+                "idempotency_key": payload.get("idempotency_key"),
+                "created_at": "2026-12-18T00:00:00Z",
+            }
+            return httpx.Response(
+                201,
+                json={
+                    "message": msg_env,
+                    "message_id": "msg_member_1",
+                    "channel_id": "ch_created_1",
+                    "seq": 1,
+                    "created": True,
+                    "woken_members": to_list,
                 },
             )
 
@@ -249,7 +292,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             "/api/channels",
             json={
                 "resource_group_id": "rg_1",
-                "dispatch_policy": "mention_only",
+                "dispatch_policy": "targeted",
                 "title": "Design Room",
             },
         )
@@ -263,7 +306,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
         assert calls[-1]["path"] == "/v3/channels"
         assert json.loads(calls[-1]["body"]) == {
             "resource_group_id": "rg_1",
-            "dispatch_policy": "mention_only",
+            "dispatch_policy": "targeted",
         }
 
         bm = client.get("/api/bookmarks/ch_created_1")
@@ -317,19 +360,37 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
         assert client.delete("/api/channels/ch_created_1/members").status_code == 422
         assert len(calls) == before_bad_del
 
-        _assert_proxied(
-            client,
-            calls,
-            method="POST",
-            api_path="/api/channels/ch_created_1/deliver",
-            expected_v3_path="/v3/channels/ch_created_1/deliver",
-            json_body={
+        # Deliver routes through kaly_member.MemberClient -> POST /v3/member/channels/{id}/messages
+        assert not hasattr(KalyHTTPClient, "deliver_channel_message")
+        deliv_resp = client.post(
+            "/api/channels/ch_created_1/deliver",
+            json={
                 "idempotency_key": "k1",
-                "from": {"kind": "user", "id": "u_1"},
-                "content": "hi",
-                "when": "now",
+                "from": {"kind": "user", "id": "u_1", "display_name": "Alice"},
+                "to": ["thread:th_1"],
+                "reply_to": "msg_prev_0",
+                "content": {"text": "hi"},
+                "metadata": {"source": "ui"},
             },
         )
+        assert deliv_resp.status_code == 200
+        deliv_data = deliv_resp.json()
+        assert deliv_data["message_id"] == "msg_member_1"
+        assert deliv_data["woken_members"] == ["thread:th_1"]
+        assert calls[-1]["method"] == "POST"
+        assert calls[-1]["path"] == "/v3/member/channels/ch_created_1/messages"
+        assert calls[-1]["x_kaly_member"] == "user:u_1"
+        assert calls[-1]["x_kaly_namespace"] == "default"
+        assert calls[-1]["x_kaly_display_name"] == "Alice"
+        assert json.loads(calls[-1]["body"]) == {
+            "content": {"text": "hi"},
+            "to": ["thread:th_1"],
+            "reply_to": "msg_prev_0",
+            "display_name": "Alice",
+            "idempotency_key": "k1",
+            "metadata": {"source": "ui"},
+        }
+
         _assert_proxied(
             client,
             calls,
@@ -339,7 +400,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             params=[
                 ("after_seq", "10"),
                 ("limit", "50"),
-                ("mentioned_actor", "thread:th_1"),
+                ("target_member", "thread:th_1"),
             ],
         )
         _assert_proxied(
@@ -432,7 +493,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             method="POST",
             api_path="/api/threads/th_1/withdraw",
             expected_v3_path="/v3/threads/th_1/withdraw",
-            json_body={"input_id": "in_1"},
+            json_body={"message_id": "msg_1"},
         )
         _assert_proxied(
             client,
@@ -613,7 +674,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             method="POST",
             api_path="/api/messages/search",
             expected_v3_path="/v3/messages/search",
-            json_body={"query": "hello", "mentioned_actor": "thread:th_1"},
+            json_body={"query": "hello", "target_member": "thread:th_1"},
         )
         _assert_proxied(
             client,
@@ -699,7 +760,109 @@ def test_proxy_input_validation_rejects_before_calling_kaly(tmp_path: Path) -> N
         assert overlong_title.status_code == 422
         assert overlong_title.json()["detail"]["code"] == "validation_error"
 
+        # /api/channels/{id}/deliver Pydantic v2 validation rejects invalid sender/to/content.
+        for bad_deliver in (
+            {"from": "no_colon_actor", "content": "hi"},
+            {"from": {"kind": "bad:kind", "id": "u1"}, "content": "hi"},
+            {"from": {"kind": "   ", "id": "u1"}, "content": "hi"},
+            {"from": {"kind": "user", "id": ""}, "content": "hi"},
+            {"from": 123, "content": "hi"},
+            {"to": "thread:th_1", "content": "hi"},
+            {"to": [123], "content": "hi"},
+            {"content": ["not-str-or-dict"]},
+            {"metadata": ["not-a-dict"], "content": "hi"},
+        ):
+            r_bad = client.post("/api/channels/ch_1/deliver", json=bad_deliver)
+            assert r_bad.status_code == 422, f"Expected 422 for {bad_deliver}, got {r_bad.text}"
+            assert r_bad.json()["detail"]["code"] == "validation_error"
+
         assert upstream_calls == []
+
+
+def test_kaly_member_deliver_error_and_default_sender_mapping(tmp_path: Path) -> None:
+    """Verify MemberClient OBO error handlers (4xx/5xx, 504 timeout, 502 down) & sender forms."""
+    seen_headers: list[dict[str, str]] = []
+
+    def member_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append({k.lower(): v for k, v in request.headers.items()})
+        if request.url.path == "/v3/member/channels/ch_ok/messages":
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "message_id": "msg_ok",
+                        "channel_id": "ch_ok",
+                        "seq": 1,
+                        "from": {"kind": "user", "id": "chat_user"},
+                        "to": [],
+                        "reply_to": None,
+                        "stream_id": None,
+                        "hop_count": 0,
+                        "woken_members": [],
+                        "content": {"text": "ok", "attachments": []},
+                        "metadata": {},
+                        "created_at": "2026-12-18T00:00:00+00:00",
+                    },
+                    "message_id": "msg_ok",
+                    "channel_id": "ch_ok",
+                    "seq": 1,
+                    "created": True,
+                    "woken_members": [],
+                },
+            )
+        if request.url.path == "/v3/member/channels/ch_403/messages":
+            return httpx.Response(
+                403,
+                json={
+                    "code": "channel_write_forbidden",
+                    "message": "Observer cannot write",
+                    "details": {"role": "observer"},
+                },
+            )
+        if request.url.path == "/v3/member/channels/ch_timeout/messages":
+            raise httpx.ReadTimeout("Member timeout", request=request)
+        if request.url.path == "/v3/member/channels/ch_down/messages":
+            raise httpx.ConnectError("Member down", request=request)
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    app = build_test_app(
+        tmp_path / "member_errors.sqlite3",
+        handler=member_handler,
+        kaly_api_token="obo-secret",
+    )
+    with TestClient(app) as client:
+        # Omitted `from` defaults to user:chat_user; string `from` parses kind:id cleanly.
+        r_default = client.post("/api/channels/ch_ok/deliver", json={"content": "hello"})
+        assert r_default.status_code == 200
+        assert seen_headers[-1]["x-kaly-member"] == "user:chat_user"
+        assert seen_headers[-1]["x-kaly-namespace"] == "default"
+
+        r_str_from = client.post(
+            "/api/channels/ch_ok/deliver",
+            json={"from": "user:alice", "namespace": "ns_custom", "content": "hi"},
+        )
+        assert r_str_from.status_code == 200
+        assert seen_headers[-1]["x-kaly-member"] == "user:alice"
+        assert seen_headers[-1]["x-kaly-namespace"] == "ns_custom"
+
+        # KalyMemberHTTPError preserves status, code, message, detail, and details.
+        r_403 = client.post("/api/channels/ch_403/deliver", json={"content": "blocked"})
+        assert r_403.status_code == 403
+        assert r_403.json() == {
+            "code": "channel_write_forbidden",
+            "message": "Observer cannot write",
+            "detail": "Observer cannot write",
+            "details": {"role": "observer"},
+        }
+
+        # KalyMemberTransportError maps TimeoutException -> 504 and ConnectError -> 502.
+        r_504 = client.post("/api/channels/ch_timeout/deliver", json={"content": "slow"})
+        assert r_504.status_code == 504
+        assert r_504.json()["code"] == "kaly_timeout"
+
+        r_502 = client.post("/api/channels/ch_down/deliver", json={"content": "offline"})
+        assert r_502.status_code == 502
+        assert r_502.json()["code"] == "kaly_unavailable"
 
 
 def test_kaly_upstream_error_and_transport_mapping(tmp_path: Path) -> None:

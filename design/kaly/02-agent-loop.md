@@ -42,8 +42,8 @@ stateDiagram-v2
 
 The runtime evaluates reusing the core abstractions of `pydantic_ai_harness.step_persistence` (`StepEvent`, `ContinuableSnapshot`, `ToolEffectRecord`), with every write guarded by a conditional `fencing_token` check:
 
-1. **Per-channel consumption watermarks (`kaly_channel_members.last_consumed_seq`) and durable transcript events**: `kaly_channel_messages` is a multi-party, never-compacted objective fact log, whereas `kaly_thread_checkpoints` (`ContinuableSnapshot`) is the subjective working memory of a single Thread evolving under compaction. For each channel delivering waking or `steer` messages, the Worker catches up unread messages past `kaly_channel_members.last_consumed_seq` (bounding catch-up per channel), records a `transcript_input` event (`{channel_id, channel_message_id, channel_seq, from, origin, mentions, text, attachments}`) in `kaly_thread_events`, and atomically advances `kaly_channel_members.last_consumed_seq` alongside the Checkpoint under `fencing_token`, guaranteeing lossless catch-up after dormancy and zero duplicate injection after crash recovery.
-2. **Model response and outbound transcript persistence**: Replies committed through `EgressGate` are atomically persisted to `kaly_channel_messages` and paired in the same transaction with a `transcript_output` event (`{channel_id, channel_message_id, channel_seq, mentions, text, attachments}`) in `kaly_thread_events`.
+1. **Per-channel consumption watermarks (`kaly_channel_members.last_consumed_seq`) and durable transcript events**: `kaly_channel_messages` is a multi-party, never-compacted objective fact log, whereas `kaly_thread_checkpoints` (`ContinuableSnapshot`) is the subjective working memory of a single Thread evolving under compaction. For each channel delivering waking or `steer` messages, the Worker catches up unread messages past `kaly_channel_members.last_consumed_seq` (bounding catch-up per channel), records a `transcript_input` event (`{channel_id, channel_message_id, channel_seq, from, to, reply_to, hop_count, woken_members, text, attachments}`) in `kaly_thread_events`, and atomically advances `kaly_channel_members.last_consumed_seq` alongside the Checkpoint under `fencing_token`, guaranteeing lossless catch-up after dormancy and zero duplicate injection after crash recovery.
+2. **Model response and outbound transcript persistence**: Replies committed through `EgressGate` are atomically persisted to `kaly_channel_messages` and paired in the same transaction with a `transcript_output` event (`{channel_id, channel_message_id, channel_seq, to, reply_to, text, attachments}`) in `kaly_thread_events`.
 3. **Two-phase tool side-effect ledger (`kaly_tool_effects`)**:
    - **Before** tool execution: synchronously insert `ToolEffect(tool_call_id, tool_name, idempotency_class, status="started")`;
    - **After** tool execution: persist `ToolReturnPart`, atomically update `ToolEffect.status = "completed" | "failed"`, and save the latest `ContinuableSnapshot(state="complete")`.
@@ -73,7 +73,7 @@ Intra-turn execution relies on persisted `kaly_thread_checkpoints` and `kaly_too
 
 The rebuild pipeline consists of 4 fixed steps:
 1. **Scan `kaly_thread_events` transcript projection**: Query `WHERE thread_id = :id AND event_type IN ('transcript_input', 'transcript_output') ORDER BY seq ASC` (using `ix_kaly_tev_thread_transcript_seq`). If history exceeds the context window, retain the latest `K` records verbatim and run one pass of `SummarizingCompaction` over older records.
-2. **Role mapping and provider alternation normalization**: Map `transcript_input` entries to `[from: <kind>:<id> | channel: <channel_id> | seq: <channel_seq>]` (appending `| origin: <origin>` when `origin != "user"`) `UserPromptPart` entries, and map `transcript_output` entries to `ModelResponse(TextPart("@to: channel:<channel_id>\n<text>"))`. Merge adjacent `UserPromptPart` entries to satisfy strict provider alternation constraints.
+2. **Role mapping and provider alternation normalization**: Map `transcript_input` entries to `[from: <kind>:<id> | channel: <channel_id> | seq: <channel_seq> | message_id: <channel_message_id>]` (appending `| reply_to: ...` / `| to: ...` when present) `UserPromptPart` entries, and map `transcript_output` entries to `ModelResponse(TextPart("@to: channel:<channel_id>\n<text>"))`. Merge adjacent `UserPromptPart` entries to satisfy strict provider alternation constraints.
 3. **Inject an honest rebuild notice**: Insert `[system:context_rebuilt]` explicitly stating that context was rebuilt from `kaly_thread_events` up to `thread_seq=N` and that raw intermediate tool outputs from earlier completed turns were omitted, preventing the model from hallucinating prior tool details (if the Thread was `interrupted` and its Checkpoint was corrupted or lost, also merge a summary of any unresolved `kaly_tool_effects(status='started')`).
 4. **Atomically commit the new baseline**: Persist the new `kaly_thread_checkpoints` record with `fencing_token` and append a `context_rebuilt` audit event; subsequent turns hit Prompt Cache directly without rebuilding again.
 
@@ -89,7 +89,7 @@ Every interaction that suspends the Agent Loop while waiting for an external res
 
 | Wait Type | `ToolReturnPart` / Egress on Dispatch | Thread State While Waiting | Wake Return Path |
 | --- | --- | --- | --- |
-| **Question / Conversational Confirmation HITL** | No special tool or approval table needed; the Agent posts its question or confirmation request to a joined `Channel` (`@to: channel:<id>` or `reply_to(to="channel:<id>", content=..., mentions=...)`) and finishes with `DONE` | `idle` (releases local `MachineLease`) | The human or peer reply is delivered to that `Channel`, waking the Thread |
+| **Question / Conversational Confirmation HITL** | No special tool or approval table needed; the Agent posts its question or confirmation request to a joined `Channel` (`@to: channel:<id>` or `reply_to(channel_id="<id>", content=..., to=..., reply_to=...)`) and finishes with `DONE` | `idle` (releases local `MachineLease`) | The human or peer reply is delivered to that `Channel`, waking the Thread |
 | **Long-Running External `ExecutionActor` (Subagent / External Orchestrator / Background Job)** | `{"status": "dispatched", "actor_id": "external_actor:job_9"}` | `idle` (releases lease; can concurrently handle other inputs or mid-flight `handoff`) | Mid-flight `handoff` or terminal `report` from the child actor is delivered to a shared or dedicated pairwise `Channel` (where the external actor is a writable member), waking the parent Thread |
 
 ### 3.2 Binary Tool Policy Enforcement (`allow | deny`)
@@ -111,19 +111,13 @@ After persisting `kaly_control_signals`, the Gateway nudges the lease-holding Wo
 | **`cooperative`** | Gracefully stop at a safe boundary while minimizing half-finished side effects | 1) Immediately close new tool admission so no further tool calls launch;<br/>2) If streaming text, abort the upstream LLM stream immediately; if executing a tool, wait within a bounded grace period (e.g., 15-30s) for the current tool to finish and persist its result;<br/>3) Release the turn's in-memory `MachineLease` and Thread Lease, and record `cancelled(mode=cooperative)` | Preserves `complete` whenever possible; automatically degrades to `force` if the grace period expires |
 | **`force`** | Immediate stop-loss (hard stop, timeout, revocation, `ResourceGroup` retirement) | 1) Immediately cancel the `asyncio.Task`, abort the LLM HTTP stream, terminate only this `Thread`'s active `Machine` command / OAR runner process group, and destroy only this `Thread`'s isolated `TransportTunnel` (`DELETE /v1/tunnels/{tunnel_id}`, **on a shared `Machine`, never disturbing peer `Thread`s' processes or tunnels**);<br/>2) In `finally`, release the turn's in-memory `MachineLease` and Thread Lease; unfinished tools retain `ToolEffect(status="started")`;<br/>3) Record `cancelled(mode=force)` | `interrupted` (automatically injects the interrupt notice on next resume) |
 
-### 4.2 OAR-Style `deliver` and Steer Delivery Semantics
+### 4.2 Unified Channel Wake & Mid-Turn Steer Semantics
 
-Unifies every entry point that delivers input to a Thread (because there is no blocking `waiting_deferred` state, all waiting periods are `idle`, avoiding blocking conflicts by construction):
+Unifies every entry point that wakes a `Thread` via `Channel` delivery (because there is no blocking `waiting_deferred` state, all waiting periods are `idle`, avoiding blocking conflicts by construction):
 
-| `when` Policy | Thread Is `idle` / `interrupted` | Thread Is `running` |
-| --- | --- | --- |
-| **`now` (default)** | Wakes the Thread and starts a new turn | Writes to `kaly_inbox_deliveries`; the lease-holding Worker drains the inbox in batch at the **next safe step boundary** (after `CallToolsNode` / before `before_model_request`) and injects messages as `steer` `UserPromptPart` entries prefixed with `[from: ...]` into the current turn |
-| **`after_turn`** | Wakes the Thread and starts a new turn | Queues the delivery to trigger the next turn with priority once the current turn finishes naturally |
-| **`when_idle`** | Wakes the Thread and starts a new turn | Delivers only after the current turn and all higher-priority queued inputs drain and the Thread returns to `idle` (suited for low-priority background notifications) |
-| **`interrupt`** | Wakes the Thread and starts a new turn | If streaming from the LLM, aborts the in-flight model request (discarding uncommitted drafts while retaining already-delivered `reply_to` outputs); if executing a tool, performs a bounded wait or interrupts it, then merges the new input and starts the next step immediately |
-
-- Every delivery carries an idempotent `input_id` and may be revoked before model consumption via `withdraw(input_id)`.
-- If queued input goes unconsumed due to forced cancellation, crash, or `admission_denied`, the event stream explicitly records `input_dropped(input_id, reason)` so messages are never silently dropped.
+- **Thread is `idle` / `interrupted`**: `MessageRouter.deliver` persists an `InboxDelivery(target_thread_id, channel_message_id)` row and emits a `WAKE_CHANNEL` nudge so a Worker claims the `Thread` and starts a new turn.
+- **Thread is `running`**: `MessageRouter.deliver` persists the `InboxDelivery` row and publishes a `"steer"` nudge on `thread_control_key(thread_id)`; the lease-holding Worker drains pending inbox rows in batch at the **next safe step boundary** (after `CallToolsNode` / before `before_model_request`, or natively via OAR `steer`), injecting them as `[from: ...]` `UserPromptPart` entries while propagating updated `turn_min_hop_count` and same-channel `user` trigger metadata.
+- **Withdraw & honest drop tracking**: Pending unconsumed `InboxDelivery` rows may be withdrawn by `message_id` via `POST /v3/threads/{id}/withdraw` (`{"message_id": str}`). If queued inbox rows go unconsumed due to forced cancellation or `admission_denied`, the event stream explicitly records `input_dropped(message_id, reason)` so messages are never silently dropped.
 
 ### 4.3 Single-Thread Internal Loop Guardrails
 
@@ -139,10 +133,10 @@ Kaly uses two-tier `TieredCompaction` (`ClearToolResults` + `SummarizingCompacti
 
 1. **Direct plain-text replies**:
    - Kept **verbatim** in model conversation history as `ModelResponse(TextPart("@to: channel:<channel_id>\n<content>"))` (preserving provider Prompt Cache prefix stability while reinforcing `@to:` compliance through in-context bootstrapping);
-   - Frontend rendering and `kaly_channel_messages` store only the stripped clean body alongside persisted `mentions`.
+   - Frontend rendering and `kaly_channel_messages` store only the stripped clean body alongside persisted `to_members`, `reply_to`, and `woken_members`.
 2. **Treating `reply_to` (and `deliver_draft`) as formal replies rather than disposable tool calls**:
    - **Tier 1 (`ClearToolResults`)**: Configures `exclude_tools=frozenset({"reply_to", "deliver_draft"})` so reply bodies stored in `ToolCallPart.args` are protected from being cleared like ordinary tool outputs.
-   - **Tier 2 (`SummarizingCompaction` / history window trimming boundary)**: **Performs normalization only when compaction actually triggers** (never rewriting prior messages in place on every step, protecting Prompt Cache hit rates), folding delivered `reply_to(to, content, mentions?, attachments?)` call-plus-receipt pairs and `(held_draft -> private correction -> deliver_draft(draft_id, to, mentions?))` triples into equivalent `@to: channel:<channel_id>\n<content>` formal reply records for summary generation and retention-window calculation.
+   - **Tier 2 (`SummarizingCompaction` / history window trimming boundary)**: **Performs normalization only when compaction actually triggers** (never rewriting prior messages in place on every step, protecting Prompt Cache hit rates), folding delivered `reply_to(channel_id, content, to?, reply_to?, attachments?)` call-plus-receipt pairs and `(held_draft -> private correction -> deliver_draft(draft_id, channel_id, to?, reply_to?))` triples into equivalent `@to: channel:<channel_id>\n<content>` formal reply records for summary generation and retention-window calculation.
 
 ---
 

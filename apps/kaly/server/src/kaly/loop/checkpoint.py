@@ -655,7 +655,9 @@ def format_inbound_message_block(
     channel_id: str,
     channel_seq: int,
     text: str,
-    origin: str = "user",
+    message_id: str | None = None,
+    to_members: Sequence[str] = (),
+    reply_to: str | None = None,
     attachments: Sequence[Mapping[str, Any]] = (),
     budget_remaining: int | None = None,
 ) -> str:
@@ -665,8 +667,12 @@ def format_inbound_message_block(
         f"channel: {channel_id}",
         f"seq: {channel_seq}",
     ]
-    if origin != "user":
-        header_parts.append(f"origin: {origin}")
+    if message_id:
+        header_parts.append(f"message_id: {message_id}")
+    if reply_to:
+        header_parts.append(f"reply_to: {reply_to}")
+    if to_members:
+        header_parts.append(f"to: {', '.join(to_members)}")
     lines = [f"[{' | '.join(header_parts)}]"]
     if isinstance(budget_remaining, int) and budget_remaining <= 2:
         lines.append(f"[budget: {budget_remaining} auto-wakes left]")
@@ -693,7 +699,16 @@ def project_transcript_event(ev: ThreadEvent) -> dict[str, Any] | None:
         from_id = str(from_map.get("id") or "unknown")
         channel_id = str(payload.get("channel_id") or "")
         channel_seq = int(payload.get("channel_seq") or 0)
-        origin = str(payload.get("origin") or "user")
+        raw_mid = payload.get("channel_message_id")
+        message_id = raw_mid if isinstance(raw_mid, str) and raw_mid else None
+        raw_reply_to = payload.get("reply_to")
+        reply_to = raw_reply_to if isinstance(raw_reply_to, str) and raw_reply_to else None
+        raw_to = payload.get("to")
+        to_members = (
+            [item for item in raw_to if isinstance(item, str) and item]
+            if isinstance(raw_to, Sequence) and not isinstance(raw_to, (str, bytes))
+            else []
+        )
         text = str(payload.get("text") or "")
         return make_text_message(
             "user",
@@ -703,7 +718,9 @@ def project_transcript_event(ev: ThreadEvent) -> dict[str, Any] | None:
                 channel_id=channel_id,
                 channel_seq=channel_seq,
                 text=text,
-                origin=origin,
+                message_id=message_id,
+                to_members=to_members,
+                reply_to=reply_to,
                 attachments=attachments,
             ),
         )
@@ -794,9 +811,9 @@ async def rebuild_context_from_thread(
 
     Operates strictly inside the caller's ``AsyncSession`` transaction (flush-only);
     callers commit PostgreSQL after this returns. Because ``transcript_input`` and
-    ``transcript_output`` carry self-contained ``text``, ``attachments``, and
-    ``mentions``, a Thread remains 100% rebuildable even after leaving a Channel or
-    after an external Channel is archived or tombstoned.
+    ``transcript_output`` carry self-contained ``text``, ``attachments``, ``to``,
+    and ``reply_to``, a Thread remains 100% rebuildable even after leaving a Channel
+    or after an external Channel is archived or tombstoned.
     """
     thread = await repositories.get_thread(session, thread_id)
     if thread is None:
@@ -931,7 +948,8 @@ class IngestDeliveriesResult:
     post_commit_events: tuple[PostCommitNotification, ...] = ()
     touched_channel_ids: tuple[str, ...] = ()
     causation_message_id: str | None = None
-    has_deferred_deliveries: bool = False
+    turn_min_hop_count: int = 0
+    trigger_messages_by_channel: dict[str, ChannelMessage] = field(default_factory=dict)
     last_transcript_event_seq: int = 0
 
 
@@ -941,51 +959,32 @@ async def ingest_inbox_deliveries(
     thread: Thread,
     expected_token: int,
     turn_id: str,
-    mode: Literal["turn_start", "mid_turn_now_interrupt", "mid_turn_now"] = "turn_start",
     batch_size: int = 200,
     now: datetime | None = None,
 ) -> IngestDeliveriesResult:
-    """Consume eligible FIFO deliveries, catch up touched Channels, and record ``transcript_input``.
+    """Consume pending FIFO deliveries, catch up touched Channels, and record ``transcript_input``.
 
     Operates flush-only inside ``session``:
-    - Consumes eligible ``InboxDelivery`` rows in FIFO order (``created_at ASC``;
-      ``turn_start`` prefers ``now | interrupt | after_turn`` before ``when_idle``).
+    - Consumes all pending ``InboxDelivery`` rows in a single FIFO pass
+      (``created_at ASC``).
     - Touches ONLY Channels present in the consumed deliveries so unrelated joined
       Channels never inject extraneous chatter.
     - For each touched Channel, loads ``kaly_channel_members(ch, "thread", tid)``;
       if the membership was detached, skips catch-up and watermark advance cleanly.
     - Runs one bounded query on ``kaly_inbox_deliveries JOIN kaly_channel_messages``
       with ``seq > last_consumed_seq`` (excluding this call's consumed delivery IDs)
-      to compute ``skip_message_ids`` (``withdrawn`` + previously ``consumed``) and
-      ``min_pending_deferred_seq``.
-    - Paginates unread ``kaly_channel_messages`` in batches until exhausted up to
-      ``< min_pending_deferred_seq`` (skipping self-authored and skipped messages),
-      explicitly merges this call's consumed messages, appends ``transcript_input``
-      events, and advances ``kaly_channel_members.last_consumed_seq`` atomically.
+      to skip ``withdrawn`` and previously ``consumed`` messages.
+    - Paginates unread ``kaly_channel_messages`` (skipping self-authored and skipped
+      messages), merges this call's consumed messages, appends ``transcript_input``
+      events, computes ``turn_min_hop_count = max(m.hop_count) + 1``, and advances
+      ``kaly_channel_members.last_consumed_seq`` via
+      ``repositories.advance_member_watermark``.
     """
     pending = await list_pending_inbox_deliveries(session, thread.thread_id)
     if not pending:
         return IngestDeliveriesResult()
 
-    has_deferred = False
-    if mode == "turn_start":
-        immediate_ids = [
-            d.delivery_id for d in pending if d.when in ("now", "interrupt", "after_turn")
-        ]
-        deferred_ids = [d.delivery_id for d in pending if d.when == "when_idle"]
-        if immediate_ids:
-            target_ids = immediate_ids
-            has_deferred = bool(deferred_ids)
-        else:
-            target_ids = deferred_ids
-    elif mode == "mid_turn_now_interrupt":
-        target_ids = [d.delivery_id for d in pending if d.when in ("now", "interrupt")]
-    else:
-        target_ids = [d.delivery_id for d in pending if d.when == "now"]
-
-    if not target_ids:
-        return IngestDeliveriesResult()
-
+    target_ids = [d.delivery_id for d in pending]
     consumed = await repositories.consume_inbox_deliveries(
         session,
         thread_id=thread.thread_id,
@@ -994,7 +993,7 @@ async def ingest_inbox_deliveries(
         now=now,
     )
     if not consumed:
-        return IngestDeliveriesResult(has_deferred_deliveries=has_deferred)
+        return IngestDeliveriesResult()
 
     consumed_delivery_ids = {d.delivery_id for d in consumed}
     consumed_msg_ids = [d.channel_message_id for d in consumed]
@@ -1034,6 +1033,7 @@ async def ingest_inbox_deliveries(
     inbound_blocks: list[str] = []
     transcript_events: list[ThreadEvent] = []
     post_commit_events: list[PostCommitNotification] = []
+    trigger_messages_by_channel: dict[str, ChannelMessage] = {}
     last_transcript_seq = 0
 
     for channel_id in candidate_channel_ids:
@@ -1051,7 +1051,6 @@ async def ingest_inbox_deliveries(
                     col(InboxDelivery.delivery_id),
                     col(InboxDelivery.channel_message_id),
                     col(InboxDelivery.status),
-                    col(ChannelMessage.seq),
                 )
                 .join(
                     ChannelMessage,
@@ -1060,7 +1059,7 @@ async def ingest_inbox_deliveries(
                 .where(
                     col(InboxDelivery.target_thread_id) == thread.thread_id,
                     col(ChannelMessage.channel_id) == channel_id,
-                    col(InboxDelivery.status).in_(["withdrawn", "pending", "consumed"]),
+                    col(InboxDelivery.status).in_(["withdrawn", "consumed"]),
                     col(ChannelMessage.seq) > last_consumed_seq,
                 )
             )
@@ -1068,10 +1067,7 @@ async def ingest_inbox_deliveries(
 
         withdrawn_ids: set[str] = set()
         skip_message_ids: set[str] = set()
-        pending_deferred_ids: set[str] = set()
-        min_pending_deferred_seq: int | None = None
-
-        for dlv_id, msg_id, status, msg_seq in dlv_rows:
+        for dlv_id, msg_id, status in dlv_rows:
             if dlv_id in consumed_delivery_ids:
                 continue
             if status == "withdrawn":
@@ -1079,15 +1075,8 @@ async def ingest_inbox_deliveries(
                 skip_message_ids.add(msg_id)
             elif status == "consumed":
                 skip_message_ids.add(msg_id)
-            elif status == "pending":
-                pending_deferred_ids.add(msg_id)
-                min_pending_deferred_seq = (
-                    msg_seq
-                    if min_pending_deferred_seq is None
-                    else min(min_pending_deferred_seq, msg_seq)
-                )
 
-        # Paginate unread messages in batches strictly below min_pending_deferred_seq.
+        # Paginate all unread messages in ascending seq order.
         cursor = last_consumed_seq
         contiguous_watermark = last_consumed_seq
         selected_by_id: dict[str, ChannelMessage] = {}
@@ -1101,14 +1090,12 @@ async def ingest_inbox_deliveries(
                 .order_by(col(ChannelMessage.seq).asc())
                 .limit(batch_size)
             )
-            if min_pending_deferred_seq is not None:
-                stmt = stmt.where(col(ChannelMessage.seq) < min_pending_deferred_seq)
             batch = list((await session.execute(stmt)).scalars().all())
             if not batch:
                 break
             for msg in batch:
                 contiguous_watermark = max(contiguous_watermark, msg.seq)
-                if msg.message_id in skip_message_ids or msg.message_id in pending_deferred_ids:
+                if msg.message_id in skip_message_ids:
                     continue
                 if msg.from_kind == "thread" and msg.from_id == thread.thread_id:
                     continue
@@ -1117,15 +1104,21 @@ async def ingest_inbox_deliveries(
             if len(batch) < batch_size:
                 break
 
-        # Explicitly merge this call's consumed messages (covering out-of-order now deliveries).
+        # Explicitly merge this call's consumed messages and record trigger message.
+        last_trigger: ChannelMessage | None = None
         for msg in consumed_msgs_by_channel[channel_id]:
             if msg.message_id in withdrawn_ids:
                 continue
             selected_by_id[msg.message_id] = msg
-            if min_pending_deferred_seq is None:
-                contiguous_watermark = max(contiguous_watermark, msg.seq)
+            contiguous_watermark = max(contiguous_watermark, msg.seq)
+            last_trigger = msg
 
         ordered = sorted(selected_by_id.values(), key=lambda m: m.seq)
+        if last_trigger is not None:
+            trigger_messages_by_channel[channel_id] = last_trigger
+        elif ordered:
+            trigger_messages_by_channel[channel_id] = ordered[-1]
+
         for msg in ordered:
             ev = await repositories.append_thread_event(
                 session,
@@ -1143,8 +1136,10 @@ async def ingest_inbox_deliveries(
                         "id": msg.from_id,
                         "display_name": msg.from_display_name,
                     },
-                    "origin": msg.origin,
-                    "mentions": list(msg.mentions),
+                    "to": list(msg.to_members),
+                    "reply_to": msg.reply_to,
+                    "hop_count": msg.hop_count,
+                    "woken_members": list(msg.woken_members),
                     "text": msg.body_text,
                     "attachments": [dict(a) for a in msg.attachments_json],
                 },
@@ -1162,13 +1157,17 @@ async def ingest_inbox_deliveries(
             await repositories.advance_member_watermark(
                 session,
                 channel_id=channel_id,
-                thread_id=thread.thread_id,
-                expected_token=expected_token,
+                actor_kind="thread",
+                actor_id=thread.thread_id,
                 last_consumed_seq=contiguous_watermark,
+                expected_token=expected_token,
                 now=now,
             )
 
     causation_message_id = ingested_messages[-1].message_id if ingested_messages else None
+    turn_min_hop_count = (
+        max(m.hop_count for m in ingested_messages) + 1 if ingested_messages else 0
+    )
     return IngestDeliveriesResult(
         consumed_deliveries=tuple(consumed),
         ingested_messages=tuple(ingested_messages),
@@ -1177,7 +1176,8 @@ async def ingest_inbox_deliveries(
         post_commit_events=tuple(post_commit_events),
         touched_channel_ids=tuple(active_touched_channel_ids),
         causation_message_id=causation_message_id,
-        has_deferred_deliveries=has_deferred,
+        turn_min_hop_count=turn_min_hop_count,
+        trigger_messages_by_channel=trigger_messages_by_channel,
         last_transcript_event_seq=last_transcript_seq,
     )
 
@@ -1305,15 +1305,17 @@ def normalize_egress_tool_pairs(messages: Sequence[Mapping[str, Any]]) -> list[d
                 ):
                     args = call_parts[0].get("args") or {}
                     if isinstance(args, Mapping) and args.get("draft_id") == corr_draft_id:
-                        to_target = str(args.get("to") or "")
-                        if to_target:
+                        target_channel_id = str(args.get("channel_id") or "").strip()
+                        if target_channel_id:
                             result.append(
-                                make_text_message("assistant", f"@to: {to_target}\n{held_text}")
+                                make_text_message(
+                                    "assistant", f"@to: channel:{target_channel_id}\n{held_text}"
+                                )
                             )
                             idx += 4
                             continue
 
-        # Pattern B: assistant reply_to(to, content) tool-call + user tool-return receipt
+        # Pattern B: assistant reply_to(channel_id, content) tool-call + user tool-return receipt
         if idx + 1 < n and source[idx].get("role") == "assistant":
             call_msg = source[idx]
             ret_msg = source[idx + 1]
@@ -1341,7 +1343,8 @@ def normalize_egress_tool_pairs(messages: Sequence[Mapping[str, Any]]) -> list[d
                         if (
                             ret is not None
                             and isinstance(args, Mapping)
-                            and isinstance(args.get("to"), str)
+                            and isinstance(args.get("channel_id"), str)
+                            and args["channel_id"].strip()
                             and isinstance(args.get("content"), str)
                             and _is_successful_egress_return(ret.get("content"))
                         ):
@@ -1349,7 +1352,10 @@ def normalize_egress_tool_pairs(messages: Sequence[Mapping[str, Any]]) -> list[d
                             new_asst_parts.append(
                                 {
                                     "part_kind": "text",
-                                    "content": f"@to: {args['to']}\n{args['content']}",
+                                    "content": (
+                                        f"@to: channel:{args['channel_id'].strip()}\n"
+                                        f"{args['content']}"
+                                    ),
                                 }
                             )
                             continue
@@ -1557,7 +1563,7 @@ def format_inbound_channel_message(
     """Render a homogeneous ``ChannelMessage`` into the canonical model-facing inbound block."""
     raw_budget = msg.metadata_json.get("budget_remaining")
     budget_left: int | None = raw_budget if isinstance(raw_budget, int) else None
-    if budget_left is None and msg.origin != "user":
+    if budget_left is None and msg.from_kind != "user":
         budget_left = fallback_budget_left
     return format_inbound_message_block(
         from_kind=msg.from_kind,
@@ -1565,7 +1571,9 @@ def format_inbound_channel_message(
         channel_id=msg.channel_id,
         channel_seq=msg.seq,
         text=msg.body_text,
-        origin=msg.origin,
+        message_id=msg.message_id,
+        to_members=msg.to_members,
+        reply_to=msg.reply_to,
         attachments=msg.attachments_json,
         budget_remaining=budget_left,
     )

@@ -1,4 +1,4 @@
-"""Worker claim pool (PG SKIP LOCKED + Lease/Fencing), Machine RPC, Lease Reaper, and GC."""
+"""Worker claim pool, Member Callback dispatcher, Machine RPC, Lease Reaper, and GC."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from .maintenance import (
     LeaderMaintenanceRunner,
     MaintenanceSweepResult,
 )
+from .member_callbacks import MemberCallbackWorker, serialize_member_callback_event
 from .pool import ThreadTurnRunner, WorkerPool
 
 __all__ = [
@@ -18,6 +19,8 @@ __all__ = [
     "LocalMachineCommandDispatcher",
     "MachineRpcWorker",
     "MaintenanceSweepResult",
+    "MemberCallbackWorker",
     "ThreadTurnRunner",
     "WorkerPool",
+    "serialize_member_callback_event",
 ]

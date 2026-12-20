@@ -1391,7 +1391,7 @@ async def test_worker_mode_zero_listening_tcp_ports_health_file_rpc_and_turn(
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="external_actor", id="user_wk"),
-                    mentions=[f"thread:{th.thread_id}"],
+                    to=[f"thread:{th.thread_id}"],
                     content=MessageContent(text="Run inside portless worker!"),
                 ),
             )
@@ -1493,10 +1493,10 @@ async def test_all_mode_end_to_end_http_deliver_in_process_worker_and_shutdown(
             ).json()["thread_id"]
 
             r_deliv = await client.post(
-                f"/v3/channels/{ch_id}/deliver",
+                f"/v3/member/channels/{ch_id}/messages",
+                headers={"X-Kaly-Member": "external_actor:user_e2e", "X-Kaly-Namespace": "ns_all"},
                 json={
-                    "from": "external_actor:user_e2e",
-                    "mentions": [f"thread:{th_id}"],
+                    "to": [f"thread:{th_id}"],
                     "content": "Say hello from mode=all!",
                 },
             )

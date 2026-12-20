@@ -6,8 +6,8 @@
  * Supports 2 modes aligned 1:1 with orthogonal Kaly v3 endpoints:
  * 1. Create new Agent Thread (`POST /api/threads` with `channel_memberships`)
  * 2. Attach existing actor (`POST /api/channels/{id}/members` for any
- *    same-namespace `thread`, `user`, or `external_actor`, suggesting local
- *    ResourceGroup threads via `GET /api/resource-groups/{id}/threads`).
+ *    same-namespace `thread`, `user`, `bot`, `workflow`, or `external_actor`,
+ *    suggesting local ResourceGroup threads via `GET /api/resource-groups/{id}/threads`).
  */
 import { computed, onMounted, ref, watch } from "vue";
 import { formatApiError, kapyApi } from "../api/http";
@@ -27,7 +27,7 @@ const emit = defineEmits<{
 }>();
 
 type ModalMode = "create" | "attach";
-type AttachActorKind = "thread" | "user" | "external_actor";
+type AttachActorKind = "thread" | "user" | "bot" | "workflow" | "external_actor";
 
 const mode = ref<ModalMode>("create");
 const selectedAgentId = ref(props.activeAgents[0]?.id ?? "");
@@ -43,7 +43,7 @@ const errorMessage = ref<string | null>(null);
 
 const canAutoWake = computed(
   () =>
-    role.value !== "observer" && (mode.value === "create" || actorKind.value === "thread"),
+    role.value !== "observer" && (mode.value === "create" || actorKind.value !== "user"),
 );
 
 watch([mode, actorKind, role], () => {
@@ -124,7 +124,7 @@ async function handleSubmit(): Promise<void> {
       actor_kind: actorKind.value,
       actor_id: trimmedActorId,
       role: role.value,
-      ...(actorKind.value === "thread"
+      ...(actorKind.value !== "user"
         ? { auto_wake: canAutoWake.value ? autoWake.value : false }
         : {}),
     });
@@ -172,7 +172,7 @@ async function handleSubmit(): Promise<void> {
     <template v-if="mode === 'create'">
       <p class="muted" style="margin: 0">
         Creates a standalone Thread in this ResourceGroup and attaches it to this Channel for
-        multi-agent <code>@mention</code> collaboration (LD-11).
+        structured multi-member collaboration (LD-11).
       </p>
       <div class="field">
         <label for="add-member-agent-select">Kapy Agent</label>
@@ -193,7 +193,8 @@ async function handleSubmit(): Promise<void> {
     <template v-else>
       <p class="muted" style="margin: 0">
         Attaches any same-namespace Thread (including threads from peer ResourceGroups),
-        <code>user</code>, or <code>external_actor</code> via
+        <code>user</code>, <code>bot</code>, <code>workflow</code>, or
+        <code>external_actor</code> via
         <code>POST /api/channels/{id}/members</code>.
       </p>
       <div class="form-grid">
@@ -207,6 +208,8 @@ async function handleSubmit(): Promise<void> {
           >
             <option value="thread">thread</option>
             <option value="user">user</option>
+            <option value="bot">bot</option>
+            <option value="workflow">workflow</option>
             <option value="external_actor">external_actor</option>
           </select>
         </div>
@@ -224,7 +227,11 @@ async function handleSubmit(): Promise<void> {
                 ? 'th_... (pick from RG or enter any same-namespace thread_id)'
                 : actorKind === 'user'
                   ? 'e.g., alice'
-                  : 'e.g., webhook_bot'
+                  : actorKind === 'bot'
+                    ? 'e.g., reviewer'
+                    : actorKind === 'workflow'
+                      ? 'e.g., triage_flow'
+                      : 'e.g., webhook_bot'
             "
             data-testid="add-member-actor-id-input"
           />

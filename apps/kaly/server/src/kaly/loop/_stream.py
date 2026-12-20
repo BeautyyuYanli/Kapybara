@@ -16,10 +16,10 @@ from kaly.spi.protocols import TelemetrySink
 from kaly.storage import repositories
 from kaly.storage.db import Database
 from kaly.storage.errors import ConflictError, FencingError
-from kaly.storage.models import Machine, Thread
+from kaly.storage.models import ChannelMessage, Machine, Thread
 from kaly.storage.redis import RedisClient, thread_events_key
 
-from .checkpoint import ingest_inbox_deliveries
+from .checkpoint import IngestDeliveriesResult, ingest_inbox_deliveries
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +155,9 @@ async def finalize_turn_stream_filter(
     thread_id: str,
     fencing_token: int,
     turn_id: str,
-    causation_message_id: str | None = None,
+    min_hop_count: int = 0,
+    trigger_messages_by_channel: Mapping[str, ChannelMessage] | None = None,
+    namespace: str | None = None,
     coalescer: DeltaCoalescer | None = None,
     authorized_channel_ids: Sequence[str] | None = None,
 ) -> EgressFinalizationResult:
@@ -173,6 +175,11 @@ async def finalize_turn_stream_filter(
     if stream_filter.state == FirstLineFilterState.STREAMING_AUTHORIZED:
         target_channel_id = stream_filter.target_channel_id
         assert target_channel_id is not None
+        trigger_msg = (
+            trigger_messages_by_channel.get(target_channel_id)
+            if trigger_messages_by_channel is not None
+            else None
+        )
         async with database.session() as session:
             commit_res = await egress_gate.commit_chat_message(
                 session,
@@ -181,7 +188,9 @@ async def finalize_turn_stream_filter(
                 turn_id=turn_id,
                 expected_token=fencing_token,
                 content=stream_filter.body,
-                causation_id=causation_message_id,
+                trigger_message=trigger_msg,
+                min_hop_count=min_hop_count,
+                namespace=namespace,
                 auto_commit=True,
             )
         return EgressFinalizationResult(
@@ -210,13 +219,13 @@ async def finalize_turn_stream_filter(
             f"Your previous response lacked a valid addressing header "
             f"(reason: {effective_reason}). "
             f"It was staged as draft_id={staged.draft_id} and NOT delivered. "
-            f"Call deliver_draft(draft_id='{staged.draft_id}', to='channel:<id>') "
+            f"Call deliver_draft(draft_id='{staged.draft_id}', channel_id='<id>') "
             f"or discard_draft(draft_id='{staged.draft_id}') and finish with DONE."
         ),
     ]
     if authorized_channel_ids:
-        targets_hint = ", ".join(f"channel:{cid}" for cid in sorted(authorized_channel_ids)[:10])
-        recovery_lines.append(f"Authorized targets: {targets_hint}")
+        targets_hint = ", ".join(sorted(authorized_channel_ids)[:10])
+        recovery_lines.append(f"Authorized channel IDs: {targets_hint}")
     return EgressFinalizationResult(
         action="violation",
         staged_draft_id=staged.draft_id,
@@ -324,24 +333,19 @@ async def drain_mid_turn_inbox(
     thread: Thread,
     fencing_token: int,
     turn_id: str,
-    include_interrupt: bool = True,
-) -> list[str]:
-    """Drain mid-turn ``now`` (and optionally ``interrupt``) deliveries via shared ingestion."""
-    mode: Literal["mid_turn_now_interrupt", "mid_turn_now"] = (
-        "mid_turn_now_interrupt" if include_interrupt else "mid_turn_now"
-    )
+) -> IngestDeliveriesResult:
+    """Drain pending FIFO inbox deliveries mid-turn via shared ingestion."""
     async with database.session() as session:
         ingest_res = await ingest_inbox_deliveries(
             session,
             thread=thread,
             expected_token=fencing_token,
             turn_id=turn_id,
-            mode=mode,
         )
         await session.commit()
     if ingest_res.post_commit_events:
         await publish_notifications_best_effort(redis, ingest_res.post_commit_events)
-    return list(ingest_res.inbound_blocks)
+    return ingest_res
 
 
 __all__ = [

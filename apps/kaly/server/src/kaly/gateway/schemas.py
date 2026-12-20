@@ -11,15 +11,15 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from kaly.egress.router import ActorRef, MessageContent
+from kaly.egress.router import MessageContent
 from kaly.machine.backend import RequestedForkFidelity
+from kaly.member.service import MemberDeltaKind
 from kaly.storage.models import (
     ChannelDispatchPolicy,
     ChannelMemberRole,
-    DeliveryWhen,
     MachineAccessMode,
     MachineOwnershipMode,
-    MessageOrigin,
+    MemberCallbackMode,
     MountPermissions,
     TombstoneScopeType,
 )
@@ -73,7 +73,7 @@ class CreateChannelRequest(BaseModel):
 
     resource_group_id: str = Field(min_length=1)
     channel_id: str | None = None
-    dispatch_policy: ChannelDispatchPolicy = "mention_only"
+    dispatch_policy: ChannelDispatchPolicy = "targeted"
     members: list[ChannelMemberInput] = Field(default_factory=list)
 
 
@@ -84,17 +84,6 @@ class PatchChannelRequest(BaseModel):
     default_responder: str | None = None
 
 
-class ActorRefInput(BaseModel):
-    """Wire-format actor reference inside ``MessageEnvelope``."""
-
-    kind: str = Field(min_length=1)
-    id: str = Field(min_length=1)
-    display_name: str | None = None
-
-    def to_actor_ref(self) -> ActorRef:
-        return ActorRef(kind=self.kind, id=self.id, display_name=self.display_name)
-
-
 class MessageContentInput(BaseModel):
     """Wire-format structured message content."""
 
@@ -103,50 +92,6 @@ class MessageContentInput(BaseModel):
 
     def to_message_content(self) -> MessageContent:
         return MessageContent(text=self.text, attachments=self.attachments)
-
-
-def parse_actor_ref(raw: ActorRefInput | dict[str, Any] | str) -> ActorRef:
-    """Parse an actor reference from an object or compact ``kind:id`` string."""
-    if isinstance(raw, ActorRefInput):
-        return raw.to_actor_ref()
-    if isinstance(raw, dict):
-        return ActorRefInput.model_validate(raw).to_actor_ref()
-    if ":" not in raw:
-        raise ValueError(f"Actor reference '{raw}' must use 'kind:id' format")
-    kind, actor_id = raw.split(":", 1)
-    if not kind.strip() or not actor_id.strip():
-        raise ValueError(f"Actor reference '{raw}' must have non-empty kind and id")
-    return ActorRef(kind=kind.strip(), id=actor_id.strip())
-
-
-class DeliverMessageRequest(BaseModel):
-    """Canonical ``MessageEnvelope`` delivery payload for ``POST /v3/channels/{id}/deliver``.
-
-    Requires ``from`` as either a structured ``{kind, id, display_name?}`` object
-    or compact ``"kind:id"`` string, and accepts ``content`` as either
-    ``{"text", "attachments"}`` or plain text.
-    """
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    from_actor: ActorRefInput | str = Field(alias="from")
-    content: MessageContentInput | str = Field(default_factory=MessageContentInput)
-    origin: MessageOrigin = "user"
-    when: DeliveryWhen = "now"
-    idempotency_key: str | None = None
-    input_id: str | None = None
-    causation_id: str | None = None
-    correlation_id: str | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
-    mentions: list[str] = Field(default_factory=list)
-
-    def resolved_from(self) -> ActorRef:
-        return parse_actor_ref(self.from_actor)
-
-    def resolved_content(self) -> MessageContent:
-        if isinstance(self.content, str):
-            return MessageContent(text=self.content)
-        return self.content.to_message_content()
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +141,9 @@ class CancelThreadRequest(BaseModel):
 class WithdrawInputRequest(BaseModel):
     """Request payload for ``POST /v3/threads/{thread_id}/withdraw``."""
 
-    input_id: str = Field(min_length=1)
+    model_config = ConfigDict(extra="forbid")
+
+    message_id: str = Field(min_length=1)
 
 
 class ThreadSignalRequest(BaseModel):
@@ -337,9 +284,87 @@ class SearchMessagesRequest(BaseModel):
     query: str
     resource_group_ids: list[str] | None = None
     channel_ids: list[str] | None = None
-    mentioned_actor: str | None = None
+    target_member: str | None = None
     limit: int = Field(default=50, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
+
+
+class MintMemberTokenRequest(BaseModel):
+    """Request payload for ``POST /v3/member-tokens``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    namespace: str = Field(default="default", min_length=1)
+    actor_kind: str = Field(min_length=1)
+    actor_id: str = Field(min_length=1)
+    display_name: str | None = None
+    ttl_seconds: int = Field(default=3600, ge=1)
+
+
+# ---------------------------------------------------------------------------
+# Member Plane DTOs (/v3/member/*)
+# ---------------------------------------------------------------------------
+
+
+class MemberSearchMessagesRequest(BaseModel):
+    """Request payload for ``POST /v3/member/messages/search``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1)
+    channel_id: str | None = None
+    woken_only: bool = False
+    limit: int = Field(default=50, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
+
+
+class MemberAckRequest(BaseModel):
+    """Request payload for ``POST /v3/member/channels/{channel_id}/ack``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    last_consumed_seq: int = Field(ge=0)
+
+
+class MemberEmitDeltaRequest(BaseModel):
+    """Request payload for ``POST /v3/member/channels/{channel_id}/deltas``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    stream_id: str = Field(min_length=1)
+    kind: MemberDeltaKind
+    text: str | None = None
+    reason: str | None = None
+    part_index: int = Field(default=0, ge=0)
+
+
+class MemberSendMessageRequest(BaseModel):
+    """Request payload for ``POST /v3/member/channels/{channel_id}/messages``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: MessageContentInput | str = Field(default_factory=MessageContentInput)
+    to: list[str] = Field(default_factory=list)
+    reply_to: str | None = None
+    stream_id: str | None = None
+    display_name: str | None = None
+    idempotency_key: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def resolved_content(self) -> MessageContent:
+        if isinstance(self.content, str):
+            return MessageContent(text=self.content)
+        return self.content.to_message_content()
+
+
+class MemberUpsertCallbackRequest(BaseModel):
+    """Request payload for ``PUT /v3/member/callback``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_url: str = Field(min_length=1)
+    mode: MemberCallbackMode = "wake"
+    channel_ids: list[str] | None = None
 
 
 class CreateRevocationsRequest(BaseModel):
@@ -360,7 +385,6 @@ class CreateTombstoneRequest(BaseModel):
 
 
 __all__ = [
-    "ActorRefInput",
     "ArchiveThreadRequest",
     "CancelThreadRequest",
     "ChannelMemberInput",
@@ -372,7 +396,6 @@ __all__ = [
     "CreateSnapshotRequest",
     "CreateThreadRequest",
     "CreateTombstoneRequest",
-    "DeliverMessageRequest",
     "ExecMachineRequest",
     "ForkMachineRequest",
     "KeepAwakeMachineRequest",
@@ -382,7 +405,13 @@ __all__ = [
     "MachineSourceFromMachineInput",
     "MachineSourceFromSnapshotInput",
     "MachineSourceInput",
+    "MemberAckRequest",
+    "MemberEmitDeltaRequest",
+    "MemberSearchMessagesRequest",
+    "MemberSendMessageRequest",
+    "MemberUpsertCallbackRequest",
     "MessageContentInput",
+    "MintMemberTokenRequest",
     "MountMachineRequest",
     "PatchChannelRequest",
     "RetireMachineRequest",
@@ -391,5 +420,4 @@ __all__ = [
     "ThreadSignalRequest",
     "UpdateResourceGroupCreditsRequest",
     "WithdrawInputRequest",
-    "parse_actor_ref",
 ]

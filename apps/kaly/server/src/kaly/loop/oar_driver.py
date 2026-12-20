@@ -21,13 +21,14 @@ Implements Design 06 §2–3 and Proposal §3.4:
      isolated OAR session via ``POST /v1/oar/sessions``.
   4. Streams OAR events through ``TurnStreamFilter`` -> ``EgressGate`` while
      concurrently handling ``steer`` (consuming pending ``InboxDelivery`` rows,
-     recording ``transcript_input`` events, and advancing per-Channel
-     ``kaly_channel_members.last_consumed_seq``), ``interrupt``, ``compact``,
+     recording ``transcript_input`` events, updating causal ``min_hop_count`` /
+     trigger messages, and advancing per-Channel
+     ``kaly_channel_members.last_consumed_seq``), ``compact``,
      ``revocation_check`` (renewing admission), ``cancel``, and ``drain_event``.
   5. Persists ``locality="machine_local"`` ``ThreadCheckpoint`` columns
      (recording ``last_transcript_event_seq``) directly via
      ``repositories.save_checkpoint``, aborting uncommitted drafts on cancel /
-     drain / interrupt / revocation / runner crash.
+     drain / revocation / runner crash.
   6. In ``finally``, unconditionally tears down ONLY this Thread's
      ``ReverseH2TunnelClient``, clears its ``RuntimeMcpApp`` sessions, deletes
      its OAR process (with ``cleanup=False`` to preserve ``session_dir``),
@@ -42,7 +43,7 @@ import contextlib
 import logging
 import ssl
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -68,7 +69,13 @@ from kaly.storage import repositories
 from kaly.storage.db import Database
 from kaly.storage.errors import ConflictError, FencingError
 from kaly.storage.ids import new_id
-from kaly.storage.models import Machine, Thread, ThreadCheckpoint, ThreadMachine
+from kaly.storage.models import (
+    ChannelMessage,
+    Machine,
+    Thread,
+    ThreadCheckpoint,
+    ThreadMachine,
+)
 from kaly.storage.redis import RedisClient
 from kaly.transport.artifacts_proxy import ArtifactsProxyApp
 from kaly.transport.context import (
@@ -168,6 +175,7 @@ class _ActiveTunnelTurnMeta:
     origin_channel_id: str | None
     egress_gate: EgressGate
     causation_message_id: str | None
+    state: _OarRunState
 
 
 class _ToolEffectRecordingExecutor:
@@ -237,8 +245,13 @@ class _ToolEffectRecordingExecutor:
         if meta is not None and start_step is not None:
             await meta.egress_gate.publish(start_step)
 
+        effective_ctx = (
+            replace(ctx, min_hop_count=max(ctx.min_hop_count, meta.state.min_hop_count))
+            if meta is not None and meta.state.min_hop_count > ctx.min_hop_count
+            else ctx
+        )
         try:
-            result = await self._inner.call_tool(ctx, tool_name, arguments)
+            result = await self._inner.call_tool(effective_ctx, tool_name, arguments)
         except Exception as exc:
             await self._finish_effect(
                 ctx=ctx,
@@ -336,7 +349,6 @@ class _OarRunState:
 
     cancel_mode: str | None = None
     cancel_reason: str | None = None
-    interrupted_by_input: bool = False
     revocation_denied: bool = False
     runner_crashed: bool = False
     finalized: bool = False
@@ -344,6 +356,8 @@ class _OarRunState:
     egress_retries: int = 0
     committed_message_id: str | None = None
     observed_harness_session_id: str | None = None
+    min_hop_count: int = 0
+    trigger_messages_by_channel: dict[str, ChannelMessage] = field(default_factory=dict)
     usage_totals: dict[str, int] = field(
         default_factory=lambda: {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     )
@@ -662,16 +676,23 @@ class OarTurnDriver:
                             return
                     elif ctype == "steer":
                         if supports_mid_turn_steer:
-                            blocks = await drain_mid_turn_inbox(
+                            steered = await drain_mid_turn_inbox(
                                 database=self._database,
                                 redis=self._redis,
                                 thread=thread,
                                 fencing_token=fencing_token,
                                 turn_id=turn_id,
-                                include_interrupt=False,
                             )
-                            steer_text = "\n\n".join(blocks) if blocks else str(
-                                ctrl.get("text") or ""
+                            if steered.turn_min_hop_count > state.min_hop_count:
+                                state.min_hop_count = steered.turn_min_hop_count
+                            if steered.trigger_messages_by_channel:
+                                state.trigger_messages_by_channel.update(
+                                    steered.trigger_messages_by_channel
+                                )
+                            steer_text = (
+                                "\n\n".join(steered.inbound_blocks)
+                                if steered.inbound_blocks
+                                else str(ctrl.get("text") or "")
                             )
                             if steer_text:
                                 with contextlib.suppress(Exception):
@@ -683,11 +704,6 @@ class OarTurnDriver:
                                             "thread_id": thread.thread_id,
                                         },
                                     )
-                    elif ctype == "interrupt":
-                        state.interrupted_by_input = True
-                        with contextlib.suppress(Exception):
-                            await td.oar_abort(oar_session_id)
-                        return
                     elif ctype == "compact" and supports_compact:
                         with contextlib.suppress(Exception):
                             await td.oar_compact(oar_session_id, ctrl)
@@ -803,6 +819,8 @@ class OarTurnDriver:
         origin_channel_id: str | None = None,
         drain_event: asyncio.Event | None = None,
         causation_message_id: str | None = None,
+        min_hop_count: int = 0,
+        trigger_messages_by_channel: Mapping[str, ChannelMessage] | None = None,
         last_machine_state_digest: str | None = None,
         mounted_machines: Sequence[Mapping[str, Any]] | None = None,
         want_compact: bool = False,
@@ -817,7 +835,7 @@ class OarTurnDriver:
         - ``rebuilt_context_text``: when non-empty, disables hot session resumption
           (``harness_session_id=""``) and prepends the Thread Transcript Projection to
           the first prompt so a fresh OAR session seeds rebuilt history.
-        - ``control_queue``: accepts ``{"type": "cancel"|"steer"|"interrupt"|"compact"|
+        - ``control_queue``: accepts ``{"type": "cancel"|"steer"|"compact"|
           "revocation_check", ...}`` dictionaries pushed by the Worker's Redis listener;
           DB ``ControlSignal`` rows are also polled periodically as fallback.
         - ``want_compact``: when ``True`` and ``supports_compact`` is enabled, issues
@@ -843,7 +861,10 @@ class OarTurnDriver:
         oar_session_dir: str | None = None
         control_task: asyncio.Task[None] | None = None
         touch_last_used = False
-        state = _OarRunState()
+        state = _OarRunState(
+            min_hop_count=max(0, min_hop_count),
+            trigger_messages_by_channel=dict(trigger_messages_by_channel or {}),
+        )
         prior_transcript_seq = (
             checkpoint.last_transcript_event_seq if checkpoint is not None else 0
         )
@@ -926,6 +947,7 @@ class OarTurnDriver:
                 origin_channel_id=origin_channel_id,
                 egress_gate=egress_gate,
                 causation_message_id=causation_message_id,
+                state=state,
             )
 
             tunnel_ctx = TunnelContext(
@@ -936,6 +958,7 @@ class OarTurnDriver:
                 machine_id=machine.machine_id,
                 turn_id=turn_id,
                 fencing_token=fencing_token,
+                min_hop_count=min_hop_count,
                 runtime_config=admission.runtime_config,
                 ephemeral_credentials=admission.ephemeral_credentials,
                 tool_policies=dict(tool_policies),
@@ -1021,7 +1044,6 @@ class OarTurnDriver:
                     draining = drain_event is not None and drain_event.is_set()
                     if (
                         state.cancel_mode is None
-                        and not state.interrupted_by_input
                         and not state.revocation_denied
                         and not state.runner_crashed
                         and not draining
@@ -1219,7 +1241,6 @@ class OarTurnDriver:
                 if (
                     crashed
                     and state.cancel_mode is None
-                    and not state.interrupted_by_input
                     and not state.revocation_denied
                 ):
                     state.runner_crashed = True
@@ -1286,7 +1307,9 @@ class OarTurnDriver:
                 thread_id=thread.thread_id,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
-                causation_message_id=causation_message_id,
+                min_hop_count=state.min_hop_count,
+                trigger_messages_by_channel=state.trigger_messages_by_channel,
+                namespace=thread.namespace,
                 coalescer=coalescer,
                 authorized_channel_ids=auth_list,
             )
@@ -1376,7 +1399,6 @@ class OarTurnDriver:
                 if (
                     crashed
                     and state.cancel_mode is None
-                    and not state.interrupted_by_input
                     and not state.revocation_denied
                 ):
                     state.runner_crashed = True
@@ -1401,7 +1423,6 @@ class OarTurnDriver:
                 elif (
                     not state.finalized
                     and state.cancel_mode is None
-                    and not state.interrupted_by_input
                     and not state.revocation_denied
                 ):
                     await _finalize_filter(allow_recovery=False)
@@ -1414,7 +1435,6 @@ class OarTurnDriver:
         if (
             not state.finalized
             and state.cancel_mode is None
-            and not state.interrupted_by_input
             and not state.revocation_denied
             and not state.runner_crashed
             and not draining
@@ -1455,7 +1475,6 @@ class OarTurnDriver:
         is_aborted_turn = (
             state.cancel_mode is not None
             or draining
-            or state.interrupted_by_input
             or state.revocation_denied
             or state.runner_crashed
             or state.failed_reason is not None
@@ -1464,7 +1483,6 @@ class OarTurnDriver:
             abort_reason = (
                 state.cancel_reason
                 or ("worker_draining" if draining else None)
-                or ("interrupted_by_input" if state.interrupted_by_input else None)
                 or state.failed_reason
                 or "oar_aborted"
             )
@@ -1474,7 +1492,6 @@ class OarTurnDriver:
         is_interrupted = (
             state.cancel_mode == "force"
             or draining
-            or state.interrupted_by_input
             or state.runner_crashed
         )
         chk_state: Literal["complete", "interrupted"] = (
@@ -1522,12 +1539,6 @@ class OarTurnDriver:
             return OarTurnOutcome(
                 status="admission_denied",
                 reason="admission_denied",
-                **common_kwargs,
-            )
-        if state.interrupted_by_input:
-            return OarTurnOutcome(
-                status="interrupted",
-                reason="interrupted_by_input",
                 **common_kwargs,
             )
         if state.cancel_mode is not None or draining:

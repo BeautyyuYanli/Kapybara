@@ -1,4 +1,4 @@
-"""HTTP API v3 routes for homogeneous ``Channel`` management, membership, and delivery.
+"""HTTP API v3 Control Plane routes for homogeneous ``Channel`` management and audit reads.
 
 Endpoints (Design 05 §1.4):
 - ``POST /v3/channels``
@@ -6,9 +6,11 @@ Endpoints (Design 05 §1.4):
 - ``PATCH /v3/channels/{channel_id}``
 - ``POST /v3/channels/{channel_id}/members``
 - ``DELETE /v3/channels/{channel_id}/members``
-- ``POST /v3/channels/{channel_id}/deliver``
 - ``GET /v3/channels/{channel_id}/messages``
 - ``POST /v3/channels/{channel_id}/archive``
+
+All Channel message commits execute exclusively through the Member Plane
+(``POST /v3/member/channels/{channel_id}/messages``).
 """
 
 from __future__ import annotations
@@ -16,19 +18,25 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Annotated, Any
 
+import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Query
+from sqlmodel import col, select
 
-from kaly.egress.router import DeliverInput, serialize_channel_message
+from kaly.egress.router import serialize_channel_message
 from kaly.storage import repositories
 from kaly.storage.errors import NotFoundError
 from kaly.storage.models import Channel, ChannelMember
 
 from .auth import require_gateway_auth
-from .deps import DbSessionDep, GatewayDepsDep, publish_subscription_control
+from .deps import (
+    DbSessionDep,
+    GatewayDepsDep,
+    publish_membership_changed,
+    publish_subscription_control,
+)
 from .schemas import (
     ChannelMemberInput,
     CreateChannelRequest,
-    DeliverMessageRequest,
     PatchChannelRequest,
 )
 
@@ -77,6 +85,7 @@ def serialize_channel(
 async def create_channel(
     body: CreateChannelRequest,
     session: DbSessionDep,
+    deps: GatewayDepsDep,
 ) -> dict[str, Any]:
     """Create a homogeneous ``Channel`` inside an active ``ResourceGroup``."""
     initial_members = [
@@ -97,6 +106,13 @@ async def create_channel(
     )
     members = await repositories.list_channel_members(session, channel.channel_id)
     await session.commit()
+    await publish_membership_changed(
+        deps.redis,
+        namespace=channel.namespace,
+        channel_id=channel.channel_id,
+        action="joined",
+        members=[(m.actor_kind, m.actor_id) for m in members],
+    )
     return serialize_channel(channel, members)
 
 
@@ -146,8 +162,18 @@ async def upsert_channel_member(
     channel_id: str,
     body: ChannelMemberInput,
     session: DbSessionDep,
+    deps: GatewayDepsDep,
 ) -> dict[str, Any]:
     """Idempotently register or update an actor's membership, role, and ``auto_wake``."""
+    existed = (
+        await session.execute(
+            select(sa.literal(1)).where(
+                col(ChannelMember.channel_id) == channel_id,
+                col(ChannelMember.actor_kind) == body.actor_kind,
+                col(ChannelMember.actor_id) == body.actor_id,
+            )
+        )
+    ).scalar_one_or_none() is not None
     member = await repositories.upsert_channel_member(
         session,
         channel_id=channel_id,
@@ -156,7 +182,20 @@ async def upsert_channel_member(
         role=body.role,
         auto_wake=body.auto_wake,
     )
+    namespace = (
+        await session.execute(
+            select(col(Channel.namespace)).where(col(Channel.channel_id) == channel_id)
+        )
+    ).scalar_one_or_none() or "default"
     await session.commit()
+    if not existed:
+        await publish_membership_changed(
+            deps.redis,
+            namespace=namespace,
+            channel_id=channel_id,
+            action="joined",
+            members=((member.actor_kind, member.actor_id),),
+        )
     return serialize_channel_member(member)
 
 
@@ -164,10 +203,16 @@ async def upsert_channel_member(
 async def delete_channel_member(
     channel_id: str,
     session: DbSessionDep,
+    deps: GatewayDepsDep,
     actor_kind: Annotated[str, Query(min_length=1)],
     actor_id: Annotated[str, Query(min_length=1)],
 ) -> dict[str, Any]:
     """Detach an actor from a ``Channel`` without archiving either endpoint."""
+    namespace = (
+        await session.execute(
+            select(col(Channel.namespace)).where(col(Channel.channel_id) == channel_id)
+        )
+    ).scalar_one_or_none() or "default"
     removed = await repositories.remove_channel_member(
         session,
         channel_id=channel_id,
@@ -175,49 +220,19 @@ async def delete_channel_member(
         actor_id=actor_id,
     )
     await session.commit()
+    if removed:
+        await publish_membership_changed(
+            deps.redis,
+            namespace=namespace,
+            channel_id=channel_id,
+            action="left",
+            members=((actor_kind, actor_id),),
+        )
     return {
         "removed": removed,
         "channel_id": channel_id,
         "actor_kind": actor_kind,
         "actor_id": actor_id,
-    }
-
-
-@router.post("/channels/{channel_id}/deliver")
-async def deliver_channel_message(
-    channel_id: str,
-    body: DeliverMessageRequest,
-    session: DbSessionDep,
-    deps: GatewayDepsDep,
-) -> dict[str, Any]:
-    """Persist, route, commit, and publish a canonical ``MessageEnvelope``."""
-    deliver_input = DeliverInput(
-        channel_id=channel_id,
-        from_actor=body.resolved_from(),
-        content=body.resolved_content(),
-        origin=body.origin,
-        when=body.when,
-        idempotency_key=body.idempotency_key,
-        input_id=body.input_id,
-        causation_id=body.causation_id,
-        correlation_id=body.correlation_id,
-        metadata=body.metadata,
-        mentions=body.mentions,
-    )
-    result = await deps.message_router.deliver(session, deliver_input)
-    await session.commit()
-    await deps.message_router.publish_notifications(result)
-
-    return {
-        "message": serialize_channel_message(result.message),
-        "message_id": result.message.message_id,
-        "channel_id": result.message.channel_id,
-        "seq": result.message.seq,
-        "created": result.created,
-        "woken_thread_ids": list(result.woken_thread_ids),
-        "delivery_ids": [d.delivery_id for d in result.deliveries],
-        "blocked_threads": [b.to_dict() for b in result.blocked_threads],
-        "budget_hints": dict(result.budget_hints),
     }
 
 
@@ -227,9 +242,9 @@ async def list_channel_messages(
     session: DbSessionDep,
     after_seq: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
-    mentioned_actor: Annotated[str | None, Query()] = None,
+    target_member: Annotated[str | None, Query()] = None,
 ) -> dict[str, Any]:
-    """Read committed Channel messages after ``after_seq`` with optional ``mentioned_actor``."""
+    """Read committed Channel messages after ``after_seq`` with optional ``target_member``."""
     channel = await repositories.get_channel(session, channel_id)
     if channel is None:
         raise NotFoundError(
@@ -241,7 +256,7 @@ async def list_channel_messages(
         channel_id,
         after_seq=after_seq,
         limit=limit,
-        mentioned_actor=mentioned_actor,
+        target_member=target_member,
     )
     return {
         "channel_id": channel_id,

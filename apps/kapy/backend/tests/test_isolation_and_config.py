@@ -16,7 +16,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 SRC_DIR = BACKEND_DIR / "src" / "kapy"
 MIGRATIONS_DIR = BACKEND_DIR / "migrations"
 
-FORBIDDEN_ROOT_MODULES = frozenset({"kaly", "kapy_integration", "redis", "valkey"})
+FORBIDDEN_ROOT_MODULES = frozenset({"kaly", "kapy_integration", "opensol", "redis", "valkey"})
 
 
 def _iter_python_files(*roots: Path) -> list[Path]:
@@ -54,12 +54,13 @@ def test_static_ast_forbids_kaly_and_kapy_integration_imports() -> None:
 
 
 def test_runtime_import_isolation_in_clean_subprocess() -> None:
-    """Assert importing every kapy package never loads kaly or kapy_integration."""
+    """Assert importing every kapy package never loads kaly, kapy_integration, or opensol."""
     code = (
         "import sys, kapy, kapy.app, kapy.config, kapy.storage, "
         "kapy.kaly_client, kapy.api; "
         "bad = [m for m in sys.modules if m == 'kaly' or m.startswith('kaly.') "
-        "or m == 'kapy_integration' or m.startswith('kapy_integration.')]; "
+        "or m == 'kapy_integration' or m.startswith('kapy_integration.') "
+        "or m == 'opensol' or m.startswith('opensol.')]; "
         "assert not bad, f'Forbidden modules loaded: {bad}'"
     )
     proc = subprocess.run(
@@ -72,11 +73,17 @@ def test_runtime_import_isolation_in_clean_subprocess() -> None:
 
 
 def test_pyproject_has_no_kaly_or_redis_dependencies() -> None:
-    """Assert apps/kapy/backend/pyproject.toml stays decoupled from Kaly internals."""
+    """Assert apps/kapy/backend/pyproject.toml stays decoupled from Kaly kernel internals."""
+    import re
+
     data = tomllib.loads((BACKEND_DIR / "pyproject.toml").read_text(encoding="utf-8"))
-    deps = [dep.lower() for dep in data["project"]["dependencies"]]
-    for forbidden in ("kaly", "kapy-integration", "kapy_integration", "redis", "valkey"):
-        assert not any(dep.startswith(forbidden) for dep in deps), f"Unexpected dep: {forbidden}"
+    dep_names = {
+        re.split(r"[<>=!~;\[\s]", dep.strip(), maxsplit=1)[0].lower().replace("_", "-")
+        for dep in data["project"]["dependencies"]
+    }
+    assert "kaly-member" in dep_names
+    for forbidden in ("kaly", "kaly-server", "kapy-integration", "opensol", "redis", "valkey"):
+        assert forbidden not in dep_names, f"Unexpected dep: {forbidden}"
 
 
 def test_settings_env_parsing_and_defaults(monkeypatch: pytest.MonkeyPatch) -> None:

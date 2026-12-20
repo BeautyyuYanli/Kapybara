@@ -558,7 +558,7 @@ async def test_worker_pool_graceful_drain_checkpoints_worker_draining_and_takeov
             DeliverInput(
                 channel_id=ch.channel_id,
                 from_actor=ActorRef(kind="external_actor", id="user_1"),
-                mentions=[f"thread:{th.thread_id}"],
+                to=[f"thread:{th.thread_id}"],
                 content=MessageContent(text="Long running turn"),
             ),
         )

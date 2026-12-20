@@ -22,17 +22,16 @@ holding ``(thread_id, fencing_token)``:
 4. Shared multi-channel FIFO inbox consumption (``ingest_inbox_deliveries``),
    recording ``transcript_input`` events and advancing per-Channel
    ``kaly_channel_members.last_consumed_seq`` atomically (respecting ``withdrawn``
-   inputs, ``when_idle`` / ``after_turn`` deferral, detached Channels, and
+   inputs, detached Channels, causal ``turn_min_hop_count``, and
    low-budget auto-wake convergence hints).
 5. Active Redis ``thread_control_key`` listener + step-boundary DB fallback for
-   dual-mode ``cooperative`` & ``force`` cancel, mid-turn ``steer`` (``now``),
-   ``interrupt``, ``compact``, ``revocation_check``, and ``worker_draining``.
+   dual-mode ``cooperative`` & ``force`` cancel, mid-turn ``steer``,
+   ``compact``, ``revocation_check``, and ``worker_draining``.
 6. Dual-harness execution:
    - ``pydantic_ai`` bounded multi-step streaming loop with ``TurnStreamFilter``,
-     dynamic target ``DeltaCoalescer``, draft resets on tool calls / mid-stream
-     ``interrupt``, two-phase ``ToolEffect``, ``deliver_draft`` private recovery,
-     and guardrails (``request_limit``, ``turn_timeout_seconds``, repeated-tool
-     loop detection).
+     dynamic target ``DeltaCoalescer``, draft resets on tool calls, two-phase
+     ``ToolEffect``, ``deliver_draft`` private recovery, and guardrails
+     (``request_limit``, ``turn_timeout_seconds``, repeated-tool loop detection).
    - ``oar`` delegation to ``OarTurnDriver`` over Reverse-H2 Transport.
 """
 
@@ -45,7 +44,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -170,7 +169,6 @@ class _TurnControlState:
 
     force_cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     cooperative_cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
-    interrupt_event: asyncio.Event = field(default_factory=asyncio.Event)
     revocation_event: asyncio.Event = field(default_factory=asyncio.Event)
     compact_event: asyncio.Event = field(default_factory=asyncio.Event)
     stream_abort_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -186,10 +184,6 @@ class _TurnControlState:
         else:
             self.cooperative_cancel_event.set()
             self.stream_abort_event.set()
-
-    def trigger_interrupt(self) -> None:
-        self.interrupt_event.set()
-        self.stream_abort_event.set()
 
     def apply_signal(self, sig: ControlSignal) -> None:
         payload = sig.payload_json or {}
@@ -266,14 +260,14 @@ def _build_system_prompt(
     if default_channel_id is not None:
         sections.append(
             f"Addressing rules: Direct replies default to channel:{default_channel_id}; "
-            "you may also start with '@to: channel:<id>', call reply_to(to, content), "
-            "or output DONE alone to finish silently."
+            "you may also start with '@to: channel:<id>', call "
+            "reply_to(channel_id, content, to=...), or output DONE alone to finish silently."
         )
     else:
         sections.append(
             "Addressing rules: Start every direct reply with '@to: channel:<id>' on the "
-            "first line, use reply_to(to, content), or output DONE alone to end silently. "
-            f"Authorized targets include: {targets_preview or '(none)'}."
+            "first line, use reply_to(channel_id, content, to=...), or output DONE alone "
+            f"to end silently. Authorized targets include: {targets_preview or '(none)'}."
         )
     sections.append(
         "Anti-loop rule: When receiving a polite acknowledgment, pure confirmation, or message "
@@ -747,7 +741,6 @@ class ThreadLoopRunner:
                     thread=thread,
                     expected_token=fencing_token,
                     turn_id=turn_id,
-                    mode="turn_start",
                 )
                 await session.commit()
             if ingest_res.post_commit_events:
@@ -780,7 +773,8 @@ class ThreadLoopRunner:
                 else None
             )
             causation_message_id = ingest_res.causation_message_id
-            has_deferred_deliveries = ingest_res.has_deferred_deliveries
+            turn_min_hop_count = ingest_res.turn_min_hop_count
+            trigger_messages_by_channel = dict(ingest_res.trigger_messages_by_channel)
 
             tunnel_ctx = TunnelContext(
                 tunnel_id=f"local_{turn_id}",
@@ -790,6 +784,7 @@ class ThreadLoopRunner:
                 machine_id=exec_host_machine_id or "",
                 turn_id=turn_id,
                 fencing_token=fencing_token,
+                min_hop_count=turn_min_hop_count,
                 runtime_config=runtime_config,
                 ephemeral_credentials=ephemeral_credentials,
                 tool_policies=effective_tool_policies,
@@ -880,7 +875,8 @@ class ThreadLoopRunner:
                         if standalone_oar_compact
                         else current_machine_entries
                     ),
-                    has_deferred_deliveries=has_deferred_deliveries,
+                    min_hop_count=turn_min_hop_count,
+                    trigger_messages_by_channel=trigger_messages_by_channel,
                 )
 
             if inbound_blocks:
@@ -917,6 +913,8 @@ class ThreadLoopRunner:
                 default_channel_id=default_channel_id,
                 origin_channel_id=origin_channel_id,
                 causation_message_id=causation_message_id,
+                min_hop_count=turn_min_hop_count,
+                trigger_messages_by_channel=trigger_messages_by_channel,
                 control=control,
                 drain_event=drain_event,
             )
@@ -990,11 +988,7 @@ class ThreadLoopRunner:
     ) -> str | None:
         if not pending_deliveries:
             return None
-        immediate = [
-            d for d in pending_deliveries if d.when in ("now", "interrupt", "after_turn")
-        ]
-        target = immediate if immediate else list(pending_deliveries)
-        msg_ids = list({d.channel_message_id for d in target})
+        msg_ids = list({d.channel_message_id for d in pending_deliveries})
         if not msg_ids:
             return None
         channel_ids = list(
@@ -1499,7 +1493,8 @@ class ThreadLoopRunner:
         causation_message_id: str | None,
         last_machine_state_digest: str | None = None,
         mounted_machines: Sequence[Mapping[str, Any]] | None = None,
-        has_deferred_deliveries: bool,
+        min_hop_count: int = 0,
+        trigger_messages_by_channel: Mapping[str, ChannelMessage] | None = None,
     ) -> TurnOutcome:
         if self._oar_driver is None:
             raise RuntimeError(
@@ -1542,6 +1537,8 @@ class ThreadLoopRunner:
             control_queue=control.oar_queue,
             drain_event=drain_event,
             causation_message_id=causation_message_id,
+            min_hop_count=min_hop_count,
+            trigger_messages_by_channel=trigger_messages_by_channel,
             last_machine_state_digest=last_machine_state_digest,
             mounted_machines=mounted_machines,
             want_compact=want_compact,
@@ -1554,7 +1551,6 @@ class ThreadLoopRunner:
             config_hash=config_hash,
             oar_outcome=oar_outcome,
             origin_channel_id=origin_channel_id,
-            has_deferred_deliveries=has_deferred_deliveries,
         )
 
     # ------------------------------------------------------------------
@@ -1709,9 +1705,16 @@ class ThreadLoopRunner:
         default_channel_id: str | None,
         origin_channel_id: str | None,
         causation_message_id: str | None,
+        min_hop_count: int = 0,
+        trigger_messages_by_channel: dict[str, ChannelMessage] | None = None,
         control: _TurnControlState,
         drain_event: asyncio.Event | None,
     ) -> TurnOutcome:
+        current_min_hop = min_hop_count
+        current_triggers: dict[str, ChannelMessage] = (
+            dict(trigger_messages_by_channel) if trigger_messages_by_channel is not None else {}
+        )
+        current_tunnel_ctx = tunnel_ctx
         request_limit = max(
             1, int(runtime_config.get("request_limit", self._default_request_limit))
         )
@@ -1797,17 +1800,25 @@ class ThreadLoopRunner:
                     origin_channel_id=origin_channel_id,
                 )
 
-            # Mid-turn steer / interrupt inbox drain at safe step boundary.
-            steered_blocks = await drain_mid_turn_inbox(
+            # Mid-turn steer inbox drain at safe step boundary.
+            steered = await drain_mid_turn_inbox(
                 database=self._database,
                 redis=self._redis,
                 thread=thread,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
             )
-            control.interrupt_event.clear()
-            if steered_blocks:
-                snapshot.messages.append(make_text_message("user", "\n\n".join(steered_blocks)))
+            if steered.inbound_blocks:
+                if steered.turn_min_hop_count > current_min_hop:
+                    current_min_hop = steered.turn_min_hop_count
+                    current_tunnel_ctx = replace(
+                        current_tunnel_ctx, min_hop_count=current_min_hop
+                    )
+                if steered.trigger_messages_by_channel:
+                    current_triggers.update(steered.trigger_messages_by_channel)
+                snapshot.messages.append(
+                    make_text_message("user", "\n\n".join(steered.inbound_blocks))
+                )
                 snapshot.messages = normalize_message_alternation(snapshot.messages)
                 async with self._database.session() as session:
                     await self._save_control_plane_checkpoint(
@@ -1889,15 +1900,6 @@ class ThreadLoopRunner:
                 )
                 if abort_outcome is not None:
                     return abort_outcome
-                if control.interrupt_event.is_set():
-                    if step_output.emitted_text_delta:
-                        await self._egress_gate.reset_draft(
-                            thread.thread_id,
-                            turn_id,
-                            reason="interrupted_by_input",
-                        )
-                    control.interrupt_event.clear()
-                    continue
 
             # Persist complete ModelResponse milestone to kaly_thread_events (Design 02 §2.1).
             await emit_execution_step_committed(
@@ -1956,7 +1958,7 @@ class ThreadLoopRunner:
                     turn_id=turn_id,
                     config_hash=config_hash,
                     effective_tool_policies=effective_tool_policies,
-                    tunnel_ctx=tunnel_ctx,
+                    tunnel_ctx=current_tunnel_ctx,
                     snapshot=snapshot,
                     tool_calls=step_output.tool_calls,
                     origin_channel_id=origin_channel_id,
@@ -2029,7 +2031,9 @@ class ThreadLoopRunner:
                 thread_id=thread.thread_id,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
-                causation_message_id=causation_message_id,
+                min_hop_count=current_min_hop,
+                trigger_messages_by_channel=current_triggers,
+                namespace=thread.namespace,
                 authorized_channel_ids=list(authorized_channel_ids),
             )
             if fin.action == "committed":
@@ -2710,8 +2714,6 @@ class ThreadLoopRunner:
                     mode = str(payload.get("mode") or "cooperative")
                     reason = str(payload.get("reason")) if payload.get("reason") else None
                     control.trigger_cancel(mode, reason)
-                elif ctype == "interrupt":
-                    control.trigger_interrupt()
                 elif ctype == "revocation_check":
                     control.revocation_event.set()
                 elif ctype == "compact":
@@ -2933,7 +2935,7 @@ class ThreadLoopRunner:
                     turn_id=turn_id,
                     event_type="input_dropped",
                     payload={
-                        "input_id": dlv.input_id,
+                        "message_id": dlv.channel_message_id,
                         "delivery_id": dlv.delivery_id,
                         "reason": drop_reason,
                     },
@@ -3291,7 +3293,6 @@ class ThreadLoopRunner:
         config_hash: str,
         oar_outcome: OarTurnOutcome,
         origin_channel_id: str | None,
-        has_deferred_deliveries: bool,
     ) -> TurnOutcome:
         if oar_outcome.status == "admission_denied":
             return await self._handle_admission_denied(
@@ -3305,9 +3306,8 @@ class ThreadLoopRunner:
 
         is_interrupted = oar_outcome.status == "interrupted"
         is_drain = is_interrupted and oar_outcome.reason == "worker_draining"
-        is_interrupt_replan = is_interrupted and oar_outcome.reason == "interrupted_by_input"
         is_force_cancel = oar_outcome.cancel_mode == "force" or (
-            is_interrupted and not is_drain and not is_interrupt_replan
+            is_interrupted and not is_drain
         )
         target_status: Literal["idle", "interrupted"] = (
             "interrupted" if (is_interrupted or is_force_cancel) else "idle"
@@ -3348,8 +3348,6 @@ class ThreadLoopRunner:
                 ev_type = (
                     "worker_draining"
                     if is_drain
-                    else "turn_interrupted"
-                    if is_interrupt_replan
                     else "cancelled"
                     if oar_outcome.status in ("cancelled", "interrupted")
                     else "turn_ended"
@@ -3373,14 +3371,11 @@ class ThreadLoopRunner:
                 )
                 has_more = (
                     True
-                    if (is_drain or is_interrupt_replan)
+                    if is_drain
                     else (
                         False
                         if is_force_cancel
-                        else (
-                            has_deferred_deliveries
-                            or await self._has_pending_work(session, thread.thread_id)
-                        )
+                        else await self._has_pending_work(session, thread.thread_id)
                     )
                 )
                 await repositories.release_lease(

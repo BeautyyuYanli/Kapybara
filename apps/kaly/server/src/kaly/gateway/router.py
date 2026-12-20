@@ -21,6 +21,7 @@ from . import (
     routes_channels,
     routes_governance,
     routes_machines,
+    routes_member,
     routes_resource_groups,
     routes_threads,
 )
@@ -30,13 +31,15 @@ from .stream import GatewayStreamRegistry, ws_stream_router
 
 
 def create_gateway_router(deps: GatewayDependencies) -> APIRouter:
-    """Build the combined HTTP ``/v3/*``, ops, artifact blob, and ``WS /v3/stream`` router.
+    """Build the combined Control/Member HTTP, ops, artifact, and WS router.
 
-    Binds ``deps`` onto ``connection.state.gateway_deps`` (for both HTTP and
-    WebSocket scopes via Starlette ``HTTPConnection``) when ``app.state`` has
-    no ``gateway_deps`` attached. Does NOT register FastAPI exception handlers;
-    callers mounting this router directly must call
-    ``register_exception_handlers(app)`` or use ``register_gateway(app, deps)``.
+    Includes ``/v3/*``, ``/v3/member/*``, ops/artifact endpoints, ``WS /v3/stream``,
+    and full-duplex ``WS /v3/member/stream``. Binds ``deps`` onto
+    ``connection.state.gateway_deps`` (for both HTTP and WebSocket scopes via
+    Starlette ``HTTPConnection``) when ``app.state`` has no ``gateway_deps``
+    attached. Does NOT register FastAPI exception handlers; callers mounting this
+    router directly must call ``register_exception_handlers(app)`` or use
+    ``register_gateway(app, deps)``.
     """
 
     async def _bind_fallback_deps(connection: HTTPConnection) -> None:
@@ -48,6 +51,7 @@ def create_gateway_router(deps: GatewayDependencies) -> APIRouter:
     combined.include_router(routes_channels.router)
     combined.include_router(routes_threads.router)
     combined.include_router(routes_machines.router)
+    combined.include_router(routes_member.router)
     combined.include_router(routes_governance.protected_router)
     combined.include_router(routes_governance.public_router)
     combined.include_router(ws_stream_router)

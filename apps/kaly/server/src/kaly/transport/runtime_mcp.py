@@ -75,19 +75,23 @@ BUILTIN_RUNTIME_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "draft_id": {"type": "string"},
-                "to": {
+                "channel_id": {
                     "type": "string",
-                    "description": "Target Channel identifier strictly in 'channel:<id>' format.",
+                    "description": "Target joined writable Channel ID.",
                 },
-                "mentions": {
+                "to": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Optional explicit member mentions (e.g. 'thread:<id>', 'user:<id>')."
+                        "Optional canonical recipient members (e.g. 'thread:<id>', 'user:<id>')."
                     ),
                 },
+                "reply_to": {
+                    "type": "string",
+                    "description": "Optional message_id in the target Channel to reply to.",
+                },
             },
-            "required": ["draft_id", "to"],
+            "required": ["draft_id", "channel_id"],
         },
     },
     "list_joined_channels": {
@@ -122,7 +126,7 @@ BUILTIN_RUNTIME_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
                 "channel_id": {"type": "string"},
                 "after_seq": {"type": "integer", "minimum": 0, "default": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
-                "only_mentioned_me": {"type": "boolean", "default": False},
+                "woken_only": {"type": "boolean", "default": False},
                 "unread_only": {"type": "boolean", "default": False},
             },
             "required": ["channel_id"],
@@ -140,7 +144,7 @@ BUILTIN_RUNTIME_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
                 "query": {"type": "string"},
                 "channel_id": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
-                "only_mentioned_me": {"type": "boolean", "default": False},
+                "woken_only": {"type": "boolean", "default": False},
             },
             "required": ["query"],
         },

@@ -1969,7 +1969,7 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
                 DeliverInput(
                     channel_id=ch_a.channel_id,
                     from_actor=ActorRef(kind="user", id="u1"),
-                    mentions=(f"thread:{th_a.thread_id}",),
+                    to=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="hello before built-in revoke"),
                 ),
             )
@@ -2026,7 +2026,7 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
                 DeliverInput(
                     channel_id=ch_a.channel_id,
                     from_actor=ActorRef(kind="user", id="u1"),
-                    mentions=(f"thread:{th_oar.thread_id}",),
+                    to=(f"thread:{th_oar.thread_id}",),
                     content=MessageContent(text="hello before OAR renew revoke"),
                 ),
             )
@@ -2536,7 +2536,7 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
                 DeliverInput(
                     channel_id=ch_a.channel_id,
                     from_actor=ActorRef(kind="user", id="u1"),
-                    mentions=(f"thread:{th_a.thread_id}",),
+                    to=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="hello after idle revocation_check"),
                 ),
             )
@@ -2567,7 +2567,7 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
                 DeliverInput(
                     channel_id=ch_a.channel_id,
                     from_actor=ActorRef(kind="user", id="u1"),
-                    mentions=(f"thread:{th_a.thread_id}",),
+                    to=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="hello before pre-turn deny"),
                 ),
             )
@@ -2602,7 +2602,7 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
                 DeliverInput(
                     channel_id=ch_a.channel_id,
                     from_actor=ActorRef(kind="user", id="u1"),
-                    mentions=(f"thread:{th_a.thread_id}",),
+                    to=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="run two tools"),
                 ),
             )

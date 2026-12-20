@@ -1,9 +1,10 @@
 """Domain error hierarchy for the Kaly PostgreSQL/Redis storage layer.
 
-Provides a compact 6-class hierarchy that carries stable machine-readable wire
-codes (e.g. ``target_archived``, ``channel_retired``, ``immutable_field``,
-``fencing_token_mismatch``) alongside structured details for HTTP/WS error
-translation in gateway and worker layers.
+Provides a compact 7-class hierarchy that carries stable machine-readable wire
+codes (e.g. ``invalid_recipient``, ``invalid_reply_target``,
+``invalid_callback_url``, ``target_archived``, ``channel_retired``,
+``immutable_field``, ``fencing_token_mismatch``) alongside structured details
+for HTTP/WS error translation in gateway and worker layers.
 """
 
 from __future__ import annotations
@@ -48,6 +49,16 @@ class NotFoundError(StorageError):
     default_code: ClassVar[str] = "not_found"
 
 
+class BadRequestError(StorageError):
+    """Raised when a request fails domain-level input validation (HTTP 400).
+
+    Examples: ``invalid_recipient``, ``invalid_reply_target``, and
+    ``invalid_callback_url``.
+    """
+
+    default_code: ClassVar[str] = "bad_request"
+
+
 class ForbiddenError(StorageError):
     """Raised when an operation violates isolation or permission invariants.
 
@@ -82,6 +93,7 @@ class FencingError(ConflictError):
 
 
 __all__ = [
+    "BadRequestError",
     "ConflictError",
     "FencingError",
     "ForbiddenError",

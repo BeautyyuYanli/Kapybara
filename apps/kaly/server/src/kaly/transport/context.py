@@ -59,6 +59,7 @@ class TunnelContext:
     machine_id: str
     turn_id: str | None = None
     fencing_token: int = 0
+    min_hop_count: int = 0
     runtime_config: Mapping[str, Any] = field(default_factory=dict)
     ephemeral_credentials: Mapping[str, Any] = field(default_factory=dict, repr=False)
     tool_policies: Mapping[str, ToolPolicyDecision] = field(default_factory=dict)

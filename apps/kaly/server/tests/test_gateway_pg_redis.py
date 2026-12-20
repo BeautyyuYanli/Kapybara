@@ -4,10 +4,10 @@ Activated when ``KALY_TEST_DATABASE_URL`` and ``KALY_TEST_REDIS_URL``
 are configured. Exercises:
 - Complete ``/v3/*`` HTTP Control API (ResourceGroups, explicit null clearing,
   orthogonal M:N Channels & Threads, ``POST/DELETE .../members`` with ``auto_wake``,
-  ``GET /resource-groups/{id}/{channels,threads}``, ``mentions`` & ``mentioned_actor``
-  filtering, shorthand ``deliver``, uniform write gating, Machine mounts, Direct
-  Machine API via real ``RedisMachineCommandDispatcher`` + orphan VM cleanup on
-  mid-RPC RG retirement, ``keep-awake`` cancel/unsupported, retired/tombstoned
+  ``GET /resource-groups/{id}/{channels,threads}``, structured ``to`` & ``target_member``
+  filtering, Member Plane ``POST /v3/member/channels/{id}/messages``, uniform write gating,
+  Machine mounts, Direct Machine API via real ``RedisMachineCommandDispatcher`` + orphan VM
+  cleanup on mid-RPC RG retirement, ``keep-awake`` cancel/unsupported, retired/tombstoned
   pre-RPC guards, FTS search, ControlSignals + Redis nudges, Revocations, Stage 2
   retire, Stage 3 Tombstones with ``LocalFsArtifactStore.purge_scope`` and tombstone
   fencing on ``cancel``/``withdraw``).
@@ -600,8 +600,11 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
             "/v3/channels",
             json={
                 "resource_group_id": rg_id,
-                "dispatch_policy": "mention_only",
-                "members": [{"actor_kind": "user", "actor_id": "u_alice", "role": "member"}],
+                "dispatch_policy": "targeted",
+                "members": [
+                    {"actor_kind": "user", "actor_id": "u_alice", "role": "member"},
+                    {"actor_kind": "bot", "actor_id": "b_log", "role": "member"},
+                ],
             },
         )
         assert ch_resp.status_code == 201
@@ -690,19 +693,20 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         assert exec_retired.json()["code"] == "invalid_state"
         assert len(rpc_log) == rpc_count_before_retired
 
-        # PATCH channel: set default_responder preserving dispatch_policy, then clear with null.
-        patched = await client.patch(f"/v3/channels/{ch_id}", json={"default_responder": th_id})
+        # PATCH channel: set canonical default_responder preserving dispatch_policy, then clear.
+        th_canon = f"thread:{th_id}"
+        patched = await client.patch(f"/v3/channels/{ch_id}", json={"default_responder": th_canon})
         assert patched.status_code == 200
-        assert patched.json()["dispatch_policy"] == "mention_only"
-        assert patched.json()["default_responder"] == th_id
+        assert patched.json()["dispatch_policy"] == "targeted"
+        assert patched.json()["default_responder"] == th_canon
 
         cleared = await client.patch(f"/v3/channels/{ch_id}", json={"default_responder": None})
         assert cleared.status_code == 200
-        assert cleared.json()["dispatch_policy"] == "mention_only"
+        assert cleared.json()["dispatch_policy"] == "targeted"
         assert cleared.json()["default_responder"] is None
         # Restore default_responder for delivery below.
         assert (
-            await client.patch(f"/v3/channels/{ch_id}", json={"default_responder": th_id})
+            await client.patch(f"/v3/channels/{ch_id}", json={"default_responder": th_canon})
         ).status_code == 200
 
         # Channel members: invalid role literal -> 422 validation_error.
@@ -814,72 +818,90 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
             )
         ).json()["removed"] is True
 
-        # 5. Deliver (uniform write gate, canonical + shorthand), mentioned_actor filter, FTS
-        stranger_dlv = await client.post(
+        # 5. Removed Control Plane /deliver -> 404; Member Plane /messages commits cleanly.
+        removed_dlv = await client.post(
             f"/v3/channels/{ch_id}/deliver",
-            json={"from": "user:stranger", "content": "unauthorized"},
+            json={"content": "removed"},
+        )
+        assert removed_dlv.status_code == 404
+
+        stranger_dlv = await client.post(
+            f"/v3/member/channels/{ch_id}/messages",
+            headers={"X-Kaly-Member": "user:stranger", "X-Kaly-Namespace": "ns_int"},
+            json={"content": "unauthorized"},
         )
         assert stranger_dlv.status_code == 403
-        assert stranger_dlv.json()["code"] == "channel_write_forbidden"
+        assert stranger_dlv.json()["code"] == "channel_access_forbidden"
+
+        # Impersonating an internal Thread via Member Plane is always forbidden (403).
+        thread_imp = await client.post(
+            f"/v3/member/channels/{ch_id}/messages",
+            headers={"X-Kaly-Member": f"thread:{th_id}", "X-Kaly-Namespace": "ns_int"},
+            json={"content": "impersonated"},
+        )
+        assert thread_imp.status_code == 403
+        assert thread_imp.json()["code"] == "thread_impersonation_forbidden"
 
         dlv1 = await client.post(
-            f"/v3/channels/{ch_id}/deliver",
+            f"/v3/member/channels/{ch_id}/messages",
+            headers={
+                "X-Kaly-Member": "user:u_alice",
+                "X-Kaly-Namespace": "ns_int",
+                "X-Kaly-Display-Name": "Alice",
+            },
             json={
-                "from": {"kind": "user", "id": "u_alice", "display_name": "Alice"},
-                "mentions": [f"thread:{th_id}"],
+                "to": [f"thread:{th_id}"],
                 "content": {"text": "quantum entanglement report"},
-                "origin": "user",
-                "input_id": "in_withdraw_me",
                 "idempotency_key": "idem_http_1",
             },
         )
         assert dlv1.status_code == 200
         assert dlv1.json()["seq"] == 1
-        assert dlv1.json()["woken_thread_ids"] == [th_id]
-        assert dlv1.json()["blocked_threads"] == []
-        assert dlv1.json()["message"]["mentions"] == [f"thread:{th_id}"]
+        assert dlv1.json()["woken_members"] == [f"thread:{th_id}"]
+        assert dlv1.json()["message"]["to"] == [f"thread:{th_id}"]
+        dlv1_msg_id = dlv1.json()["message_id"]
 
         dlv2 = await client.post(
-            f"/v3/channels/{ch_id}/deliver",
+            f"/v3/member/channels/{ch_id}/messages",
+            headers={"X-Kaly-Member": "bot:b_log", "X-Kaly-Namespace": "ns_int"},
             json={
-                "from": {"kind": "thread", "id": th_id},
                 "content": {"text": "quantum observation log"},
-                "origin": "automation",
+                "reply_to": dlv1_msg_id,
             },
         )
         assert dlv2.status_code == 200
         assert dlv2.json()["seq"] == 2
+        assert dlv2.json()["message"]["reply_to"] == dlv1_msg_id
 
-        # Shorthand deliver shape ("from": "user:...", "content": "plain text").
+        # Shorthand string content on Member Plane message commit.
         dlv3 = await client.post(
-            f"/v3/channels/{ch_id}/deliver",
-            json={
-                "from": "user:u_alice",
-                "content": "shorthand note",
-            },
+            f"/v3/member/channels/{ch_id}/messages",
+            headers={"X-Kaly-Member": "user:u_alice", "X-Kaly-Namespace": "ns_int"},
+            json={"content": "shorthand note"},
         )
         assert dlv3.status_code == 200
         assert dlv3.json()["seq"] == 3
         assert dlv3.json()["message"]["from"] == {"kind": "user", "id": "u_alice"}
         assert dlv3.json()["message"]["content"]["text"] == "shorthand note"
 
-        # GET /messages supports mentioned_actor filtering.
+        # GET /messages supports target_member filtering (matches to_members OR woken_members).
         msgs_all = await client.get(f"/v3/channels/{ch_id}/messages")
         assert [m["seq"] for m in msgs_all.json()["messages"]] == [1, 2, 3]
 
-        msgs_mentioned = await client.get(
+        msgs_targeted = await client.get(
             f"/v3/channels/{ch_id}/messages",
-            params={"mentioned_actor": f"thread:{th_id}"},
+            params={"target_member": f"thread:{th_id}"},
         )
-        assert [m["seq"] for m in msgs_mentioned.json()["messages"]] == [1]
+        # seq 1 targeted th_id via `to`; seq 3 woke default_responder th_id!
+        assert [m["seq"] for m in msgs_targeted.json()["messages"]] == [1, 3]
 
         msgs_unmatched = await client.get(
-            f"/v3/channels/{ch_id}/messages", params={"mentioned_actor": "user:nobody"}
+            f"/v3/channels/{ch_id}/messages", params={"target_member": "user:nobody"}
         )
         assert msgs_unmatched.status_code == 200
         assert msgs_unmatched.json()["messages"] == []
 
-        # Fail-closed FTS search: missing scope -> 403; scoped + mentioned_actor filter -> 200.
+        # Fail-closed FTS search: missing scope -> 403; scoped + target_member filter -> 200.
         assert (
             await client.post(
                 "/v3/messages/search",
@@ -894,19 +916,19 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         assert srch_all.status_code == 200
         assert {m["seq"] for m in srch_all.json()["messages"]} == {1, 2}
 
-        srch_mentioned = await client.post(
+        srch_targeted = await client.post(
             "/v3/messages/search",
             json={
                 "query": "quantum",
                 "channel_ids": [ch_id],
-                "mentioned_actor": f"thread:{th_id}",
+                "target_member": f"thread:{th_id}",
             },
         )
-        assert srch_mentioned.status_code == 200
-        assert [m["seq"] for m in srch_mentioned.json()["messages"]] == [1]
+        assert srch_targeted.status_code == 200
+        assert [m["seq"] for m in srch_targeted.json()["messages"]] == [1]
 
-        # Withdraw pending input_id.
-        wd = await client.post(f"/v3/threads/{th_id}/withdraw", json={"input_id": "in_withdraw_me"})
+        # Withdraw pending delivery by message_id.
+        wd = await client.post(f"/v3/threads/{th_id}/withdraw", json={"message_id": dlv1_msg_id})
         assert wd.status_code == 200
         assert wd.json()["withdrawn_count"] == 1
 
@@ -999,8 +1021,9 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         # Subsequent writes to tombstoned scope return HTTP 410 Gone (including cancel, withdraw,
         # and Machine pre-RPC guard with ZERO new RPC pushed)!
         after_tomb = await client.post(
-            f"/v3/channels/{ch_id}/deliver",
-            json={"from": {"kind": "user", "id": "u_alice"}, "content": {"text": "resurrect"}},
+            f"/v3/member/channels/{ch_id}/messages",
+            headers={"X-Kaly-Member": "user:u_alice", "X-Kaly-Namespace": "ns_int"},
+            json={"content": {"text": "resurrect"}},
         )
         assert after_tomb.status_code == 410
         assert after_tomb.json()["code"] == "tombstoned"
@@ -1010,7 +1033,7 @@ async def test_gateway_http_full_v3_lifecycle_with_pg_and_redis(
         assert cancel_tomb.json()["code"] == "tombstoned"
 
         withdraw_tomb = await client.post(
-            f"/v3/threads/{th_id}/withdraw", json={"input_id": "in_any"}
+            f"/v3/threads/{th_id}/withdraw", json={"message_id": "msg_any"}
         )
         assert withdraw_tomb.status_code == 410
         assert withdraw_tomb.json()["code"] == "tombstoned"
@@ -1125,7 +1148,13 @@ async def test_stage2_retire_tolerates_unconfigured_machine_dispatcher(
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_retire")
-        ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
+        ch = await repositories.create_channel(
+            session,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_1", role="member")
+            ],
+        )
         t = await repositories.create_thread(
             session,
             resource_group_id=rg.resource_group_id,
@@ -1166,8 +1195,9 @@ async def test_stage2_retire_tolerates_unconfigured_machine_dispatcher(
 
         # New writes rejected with 409 channel_retired.
         write_after = await client.post(
-            f"/v3/channels/{ch.channel_id}/deliver",
-            json={"from": {"kind": "user", "id": "u_1"}, "content": {"text": "blocked"}},
+            f"/v3/member/channels/{ch.channel_id}/messages",
+            headers={"X-Kaly-Member": "user:u_1", "X-Kaly-Namespace": "ns_retire"},
+            json={"content": {"text": "blocked"}},
         )
         assert write_after.status_code == 409
         assert write_after.json()["code"] == "channel_retired"
@@ -1379,8 +1409,12 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
                 "execution_step",
                 "live_event",
             ]
+            assert s_ch1_frames[0]["stream_id"] == "turn_ws"
+            assert s_ch1_frames[0]["from"] == {"kind": "thread", "id": t1.thread_id}
+            assert "turn_id" not in s_ch1_frames[0]
             assert s_ch1_frames[2]["seq"] == 3
-            assert s_ch1_frames[2]["turn_id"] == "turn_ws"
+            assert s_ch1_frames[2]["event"]["stream_id"] == "turn_ws"
+            assert "turn_id" not in s_ch1_frames[2]
 
             s_no_eph_frames = [f for f in got if f.get("sub_id") == "s_ch1_no_eph"]
             assert [f["type"] for f in s_no_eph_frames] == ["live_event"]
@@ -1406,13 +1440,12 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
 
             # Verify sibling s_ch2 still receives live messages on the SAME WS connection!
             async with httpx.AsyncClient(base_url=base_url, headers=auth_headers) as http:
-                await http.post(
-                    f"/v3/channels/{ch2.channel_id}/deliver",
-                    json={
-                        "from": {"kind": "user", "id": "u_1"},
-                        "content": {"text": "still alive on ch2"},
-                    },
+                dlv_ch2 = await http.post(
+                    f"/v3/member/channels/{ch2.channel_id}/messages",
+                    headers={"X-Kaly-Member": "user:u_1", "X-Kaly-Namespace": "ns_ws"},
+                    json={"content": {"text": "still alive on ch2"}},
                 )
+                assert dlv_ch2.status_code == 200
             alive_frame = await _recv_json(ws)
             assert alive_frame["sub_id"] == "s_ch2"
             assert alive_frame["type"] == "live_event"
@@ -1509,7 +1542,8 @@ async def test_ws_stream_subscribe_before_replay_handoff_and_post_subscribe_rech
         *,
         after_seq: int = 0,
         limit: int = 100,
-        mentioned_actor: str | None = None,
+        target_member: str | None = None,
+        woken_member: str | None = None,
     ) -> list[ChannelMessage]:
         nonlocal handoff_injected
         rows = await orig_list(
@@ -1517,7 +1551,8 @@ async def test_ws_stream_subscribe_before_replay_handoff_and_post_subscribe_rech
             channel_id,
             after_seq=after_seq,
             limit=limit,
-            mentioned_actor=mentioned_actor,
+            target_member=target_member,
+            woken_member=woken_member,
         )
         if channel_id == ch_handoff.channel_id and not handoff_injected:
             handoff_injected = True
@@ -1658,7 +1693,13 @@ async def test_ws_stream_cursor_expired_live_retired_and_deterministic_4008(
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_ws_edge")
-        ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
+        ch = await repositories.create_channel(
+            session,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_1", role="member")
+            ],
+        )
         ch_arch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
         th = await repositories.create_thread(
             session,
@@ -1841,8 +1882,9 @@ async def test_ws_stream_cursor_expired_live_retired_and_deterministic_4008(
 
                 # s_rg_live MUST still be alive and receive ch_l2 live events!
                 dlv_l2 = await http.post(
-                    f"/v3/channels/{ch_l2.channel_id}/deliver",
-                    json={"from": "user:u_1", "content": "ch2 stays alive"},
+                    f"/v3/member/channels/{ch_l2.channel_id}/messages",
+                    headers={"X-Kaly-Member": "user:u_1", "X-Kaly-Namespace": "ns_ws_live_ret"},
+                    json={"content": "ch2 stays alive"},
                 )
                 assert dlv_l2.status_code == 200
                 rg_live_ev = await _recv_json(ws)
@@ -1946,7 +1988,8 @@ async def test_ws_stream_per_sub_slow_subscription_does_not_drop_sibling(
         *,
         after_seq: int = 0,
         limit: int = 100,
-        mentioned_actor: str | None = None,
+        target_member: str | None = None,
+        woken_member: str | None = None,
     ) -> list[ChannelMessage]:
         if channel_id == ch_flood.channel_id:
             for n in range(5):
@@ -1955,8 +1998,8 @@ async def test_ws_stream_per_sub_slow_subscription_does_not_drop_sibling(
                     {
                         "type": "ephemeral_delta",
                         "channel_id": ch_flood.channel_id,
-                        "thread_id": "th_1",
-                        "turn_id": "turn_flood",
+                        "from": {"kind": "thread", "id": "th_1"},
+                        "stream_id": "turn_flood",
                         "part_index": n,
                         "delta": {"kind": "text_delta", "text": f"d{n}"},
                     },
@@ -1968,7 +2011,8 @@ async def test_ws_stream_per_sub_slow_subscription_does_not_drop_sibling(
             channel_id,
             after_seq=after_seq,
             limit=limit,
-            mentioned_actor=mentioned_actor,
+            target_member=target_member,
+            woken_member=woken_member,
         )
 
     monkeypatch.setattr(stream_mod, "_pump_pubsub_to_stream", _signal_pump)
@@ -2244,7 +2288,13 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_th_ws")
-        ch = await repositories.create_channel(session, resource_group_id=rg.resource_group_id)
+        ch = await repositories.create_channel(
+            session,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_1", role="member")
+            ],
+        )
         th = await repositories.create_thread(
             session,
             resource_group_id=rg.resource_group_id,
@@ -2325,7 +2375,7 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
             assert live_ev["seq"] == 2
 
             # Stream a partial delta on ch so ch is recorded as streamed this turn,
-            # then abort turn -> BOTH s_th and s_rg receive turn_aborted delta with exact reason!
+            # then abort turn -> BOTH s_th and s_rg receive abort delta with exact reason!
             await gate.emit_text_delta(ch.channel_id, th.thread_id, "turn_t1", "draft...")
             draft_frames = [await _recv_json(ws) for _ in range(2)]
             assert {f["sub_id"] for f in draft_frames} == {"s_th", "s_rg"}
@@ -2336,7 +2386,7 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
             assert {f["sub_id"] for f in abort_frames} == {"s_th", "s_rg"}
             for frame in abort_frames:
                 assert frame["type"] == "ephemeral_delta"
-                assert frame["delta"] == {"kind": "turn_aborted", "reason": "user_abort"}
+                assert frame["delta"] == {"kind": "abort", "reason": "user_abort"}
 
             # Unsubscribe s_th, synchronize via ping->pong, verify registry decrements and
             # subsequent thread events are NOT forwarded to s_th!

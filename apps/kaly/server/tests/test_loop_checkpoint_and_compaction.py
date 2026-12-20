@@ -194,8 +194,8 @@ def test_project_transcript_event_formats_input_and_output() -> None:
             "channel_message_id": "msg_1",
             "channel_seq": 42,
             "from": {"kind": "user", "id": "alice", "display_name": "Alice"},
-            "origin": "user",
-            "mentions": ["thread:th_1"],
+            "to": ["thread:th_1"],
+            "reply_to": "msg_0",
             "text": "Please inspect logs",
             "attachments": [],
         },
@@ -204,7 +204,8 @@ def test_project_transcript_event_formats_input_and_output() -> None:
     assert projected_in is not None
     assert projected_in["role"] == "user"
     assert projected_in["parts"][0]["content"] == (
-        "[from: user:alice | channel: ch_1 | seq: 42]\nPlease inspect logs"
+        "[from: user:alice | channel: ch_1 | seq: 42 | message_id: msg_1"
+        " | reply_to: msg_0 | to: thread:th_1]\nPlease inspect logs"
     )
 
     ev_out = ThreadEvent(
@@ -216,7 +217,7 @@ def test_project_transcript_event_formats_input_and_output() -> None:
             "channel_id": "ch_1",
             "channel_message_id": "msg_2",
             "channel_seq": 43,
-            "mentions": ["user:alice"],
+            "to": ["user:alice"],
             "text": "Logs look clean.",
             "attachments": [],
         },
@@ -354,7 +355,7 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
                 make_tool_call_part(
                     tool_call_id="tc_2",
                     tool_name="reply_to",
-                    args={"to": "channel:ch_1", "content": "Important status update"},
+                    args={"channel_id": "ch_1", "content": "Important status update"},
                 ),
             ],
         },
@@ -379,7 +380,7 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
                 make_tool_call_part(
                     tool_call_id="tc_3",
                     tool_name="deliver_draft",
-                    args={"draft_id": "dr_1", "to": "channel:ch_1"},
+                    args={"draft_id": "dr_1", "channel_id": "ch_1"},
                 ),
             ],
         },
@@ -603,8 +604,7 @@ async def test_pg_two_phase_tool_effect_and_thread_transcript_rebuild_survives_a
                 "channel_message_id": "msg_a1",
                 "channel_seq": 1,
                 "from": {"kind": "user", "id": "alice", "display_name": "Alice"},
-                "origin": "user",
-                "mentions": [f"thread:{t_main.thread_id}"],
+                "to": [f"thread:{t_main.thread_id}"],
                 "text": "Investigate issue from channel A",
                 "attachments": [],
             },
@@ -626,7 +626,7 @@ async def test_pg_two_phase_tool_effect_and_thread_transcript_rebuild_survives_a
                 "channel_id": ch_a.channel_id,
                 "channel_message_id": "msg_a2",
                 "channel_seq": 2,
-                "mentions": ["user:alice"],
+                "to": ["user:alice"],
                 "text": "Replied on channel A",
                 "attachments": [],
             },
@@ -642,8 +642,7 @@ async def test_pg_two_phase_tool_effect_and_thread_transcript_rebuild_survives_a
                 "channel_message_id": "msg_b1",
                 "channel_seq": 1,
                 "from": {"kind": "external_actor", "id": "ci_bot", "display_name": None},
-                "origin": "notification",
-                "mentions": [],
+                "to": [],
                 "text": "Build green on channel B",
                 "attachments": [],
             },
@@ -794,7 +793,6 @@ async def test_pg_ingest_inbox_deliveries_multi_channel_detached_skip_and_barrie
             session,
             target_thread_id=th.thread_id,
             channel_message_id=m_det.message.message_id,
-            when="now",
         )
         await repositories.remove_channel_member(
             session,
@@ -803,10 +801,9 @@ async def test_pg_ingest_inbox_deliveries_multi_channel_detached_skip_and_barrie
             actor_id=th.thread_id,
         )
 
-        # Woken channel: m1..m3 (multi-batch catch-up with batch_size=2), m4 (deferred when_idle
-        # setting min_pending_deferred_seq), m5 (unread after barrier), m6 (out-of-order now!).
+        # Woken channel: m1..m4 (multi-batch catch-up with batch_size=2), then m5..m6 on Turn 2.
         woken_msgs = []
-        for idx in range(1, 7):
+        for idx in range(1, 5):
             res = await repositories.append_channel_message(
                 session,
                 channel_id=ch_woken.channel_id,
@@ -815,19 +812,12 @@ async def test_pg_ingest_inbox_deliveries_multi_channel_detached_skip_and_barrie
                 body_text=f"woken_msg_{idx}",
             )
             woken_msgs.append(res.message)
-        m1, m2, m3, m4, m5, m6 = woken_msgs
+        m1, m2, m3, m4 = woken_msgs
 
         await repositories.enqueue_inbox_delivery(
             session,
             target_thread_id=th.thread_id,
             channel_message_id=m4.message_id,
-            when="when_idle",
-        )
-        await repositories.enqueue_inbox_delivery(
-            session,
-            target_thread_id=th.thread_id,
-            channel_message_id=m6.message_id,
-            when="now",
         )
         await session.commit()
 
@@ -846,24 +836,22 @@ async def test_pg_ingest_inbox_deliveries_multi_channel_detached_skip_and_barrie
         )
         assert preview_origin == ch_woken.channel_id
 
-        # Turn 1 ingest (batch_size=2): skips ch_detached, ignores ch_sibling, catches up m1..m3
-        # strictly below min_pending_deferred_seq (m4.seq), plus out-of-order now delivery m6!
+        # Turn 1 ingest (batch_size=2): skips ch_detached, ignores ch_sibling, catches up m1..m4
+        # cleanly across paginated batches, and advances watermark monotonically to m4.seq!
         res1 = await ingest_inbox_deliveries(
             session,
             thread=th_claimed,
             expected_token=token,
             turn_id="turn_ing_1",
-            mode="turn_start",
             batch_size=2,
         )
         assert res1.touched_channel_ids == (ch_woken.channel_id,)
-        assert res1.causation_message_id == m6.message_id
-        assert res1.has_deferred_deliveries is True
+        assert res1.causation_message_id == m4.message_id
         assert [m.message_id for m in res1.ingested_messages] == [
             m1.message_id,
             m2.message_id,
             m3.message_id,
-            m6.message_id,
+            m4.message_id,
         ]
 
         mem_woken_1 = await session.get(
@@ -872,23 +860,44 @@ async def test_pg_ingest_inbox_deliveries_multi_channel_detached_skip_and_barrie
         mem_sib_1 = await session.get(
             ChannelMember, (ch_sibling.channel_id, "thread", th_claimed.thread_id)
         )
-        assert mem_woken_1 is not None and mem_woken_1.last_consumed_seq == m3.seq
+        assert mem_woken_1 is not None and mem_woken_1.last_consumed_seq == m4.seq
         assert mem_sib_1 is not None and mem_sib_1.last_consumed_seq == 0
 
-        # Turn 2 ingest (batch_size=2): consumes deferred m4, catches up m5, deduplicates already
-        # consumed m6 (zero duplicate injection), and advances watermark to m6.seq!
+        # Enqueue m5..m6 for Turn 2 and verify deduplication & watermark advancement to m6.seq.
+        m5 = (
+            await repositories.append_channel_message(
+                session,
+                channel_id=ch_woken.channel_id,
+                from_kind="user",
+                from_id="u_1",
+                body_text="woken_msg_5",
+            )
+        ).message
+        m6 = (
+            await repositories.append_channel_message(
+                session,
+                channel_id=ch_woken.channel_id,
+                from_kind="user",
+                from_id="u_1",
+                body_text="woken_msg_6",
+            )
+        ).message
+        await repositories.enqueue_inbox_delivery(
+            session,
+            target_thread_id=th.thread_id,
+            channel_message_id=m6.message_id,
+        )
+
         res2 = await ingest_inbox_deliveries(
             session,
             thread=th_claimed,
             expected_token=token,
             turn_id="turn_ing_2",
-            mode="turn_start",
             batch_size=2,
         )
         assert res2.touched_channel_ids == (ch_woken.channel_id,)
-        assert res2.causation_message_id == m5.message_id
-        assert res2.has_deferred_deliveries is False
-        assert [m.message_id for m in res2.ingested_messages] == [m4.message_id, m5.message_id]
+        assert res2.causation_message_id == m6.message_id
+        assert [m.message_id for m in res2.ingested_messages] == [m5.message_id, m6.message_id]
 
         mem_woken_2 = await session.get(
             ChannelMember, (ch_woken.channel_id, "thread", th_claimed.thread_id)

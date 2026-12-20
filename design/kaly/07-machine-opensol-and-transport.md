@@ -207,5 +207,5 @@ When `harness.type == "oar"`, `kaly-worker` acquires the single `is_execution_ho
 - `cwd = /workspace`, isolated `0700` `session_dir` strictly outside `$HOME` (e.g., `/var/lib/kapy/harness-sessions/<thread_id>`);
 - `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` / `GEMINI_BASE_URL` -> `http://127.0.0.1:<port>/llm/{provider}` authenticated solely via the `0600` `tunnel_token` file (zero real API keys inside the `Machine`);
 - MCP endpoints -> `http://127.0.0.1:<port>/mcp/runtime` and `/mcp/ext/{server_id}` (with optional `kaly-mcp-stdio-bridge` for stdio-only CLIs);
-- Upfront OAR capability negotiation (`supports_mid_turn_steer`, `supports_compact`, `supports_pre_tool_effect_local`) and deterministic degradation (`steer -> after_turn | interrupt`).
+- Upfront OAR capability negotiation (`supports_mid_turn_steer`, `supports_compact`, `supports_pre_tool_effect_local`) with native mid-turn `steer` when supported (otherwise pending inbox deliveries remain durable in PostgreSQL for the next turn).
 - Retiring, detaching, replacing, or losing `host_machine_id` invalidates only the disposable `machine_local` Checkpoint and rebuilds cleanly on next wake via `ThreadEvent` Transcript Rebuild ([02-agent-loop.md](./02-agent-loop.md) §2.3).

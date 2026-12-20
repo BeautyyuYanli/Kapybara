@@ -12,6 +12,7 @@ import ast
 import json
 import threading
 import time
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Literal
@@ -19,12 +20,30 @@ from typing import Any, Literal
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
+from kaly.egress.router import (
+    DeliveryResult,
+    serialize_channel_message,
+    serialize_send_message_response,
+)
+from kaly.member.service import (
+    serialize_channel_member_summary,
+    serialize_member_callback,
+    serialize_member_channel,
+)
 from kaly.spi import (
     AdmissionDeniedError,
     AdmissionRequest,
     AdmissionTransientError,
     StreamingModelGateway,
 )
+from kaly.storage.models import (
+    Channel,
+    ChannelMember,
+    ChannelMessage,
+    MemberCallback,
+    MemberCallbackDelivery,
+)
+from kaly.worker.member_callbacks import serialize_member_callback_event
 from kapy_integration import (
     KapyIntegrationAdapter,
     KapyIntegrationSettings,
@@ -90,6 +109,8 @@ def _extract_class_fields_via_ast(schema_path: Path, class_name: str) -> set[str
             fields: set[str] = set()
             for item in node.body:
                 if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    if item.target.id == "model_config":
+                        continue
                     fields.add(item.target.id)
             return fields
     raise AssertionError(f"Class {class_name} not found in {schema_path}")
@@ -112,6 +133,94 @@ def test_wire_mirror_models_match_n3_kapy_schemas_file() -> None:
     )
     assert _extract_class_fields_via_ast(kapy_schemas, "ActorCallbackResponse") == set(
         _N3ActorCallbackResponse.model_fields.keys()
+    )
+
+
+def test_member_plane_sdk_models_match_kaly_server_wire_serializers() -> None:
+    """Invoke live Kaly runtime serializers and verify parity with kaly_member Pydantic models."""
+    repo_root = Path(__file__).resolve().parents[3]
+    sdk_models = repo_root / "packages" / "kaly_member" / "src" / "kaly_member" / "models.py"
+    assert sdk_models.is_file()
+
+    ts = datetime(2026, 12, 18, 0, 0, 0, tzinfo=UTC)
+    ch = Channel(
+        channel_id="ch_contract",
+        resource_group_id="rg_contract",
+        namespace="default",
+        status="active",
+        dispatch_policy="targeted",
+        default_responder="bot:b1",
+        last_seq=1,
+        created_at=ts,
+        updated_at=ts,
+    )
+    mem = ChannelMember(
+        channel_id="ch_contract",
+        actor_kind="bot",
+        actor_id="b1",
+        role="member",
+        auto_wake=True,
+        last_consumed_seq=0,
+    )
+    msg = ChannelMessage(
+        message_id="msg_contract",
+        channel_id="ch_contract",
+        seq=1,
+        from_kind="user",
+        from_id="u1",
+        from_display_name="Alice",
+        to_members=["bot:b1"],
+        reply_to=None,
+        stream_id="str_1",
+        hop_count=0,
+        woken_members=["bot:b1"],
+        body_text="hello",
+        attachments_json=[],
+        metadata_json={},
+        created_at=ts,
+    )
+    cb = MemberCallback(
+        namespace="default",
+        actor_kind="bot",
+        actor_id="b1",
+        target_url="https://example.com/hook",
+        mode="wake",
+        channel_ids=["ch_contract"],
+        created_at=ts,
+        updated_at=ts,
+    )
+    cb_dlv = MemberCallbackDelivery(
+        delivery_id="cbk_contract",
+        namespace="default",
+        actor_kind="bot",
+        actor_id="b1",
+        channel_id="ch_contract",
+        channel_message_id="msg_contract",
+        trigger="wake",
+        status="delivering",
+        attempts=1,
+        next_attempt_at=ts,
+        created_at=ts,
+        updated_at=ts,
+    )
+    dlv_result = DeliveryResult(message=msg, created=True, woken_members=("bot:b1",))
+
+    msg_fields = _extract_class_fields_via_ast(sdk_models, "MessageEnvelope")
+    assert (msg_fields - {"from_actor"}) | {"from"} == set(serialize_channel_message(msg).keys())
+    assert _extract_class_fields_via_ast(sdk_models, "JoinedChannel") == set(
+        serialize_member_channel(ch, mem).keys()
+    )
+    assert _extract_class_fields_via_ast(sdk_models, "ChannelMemberSummary") == set(
+        serialize_channel_member_summary(mem).keys()
+    )
+    assert _extract_class_fields_via_ast(sdk_models, "SendMessageResponse") == set(
+        serialize_send_message_response(dlv_result).keys()
+    )
+    assert _extract_class_fields_via_ast(sdk_models, "MemberCallbackConfig") == set(
+        serialize_member_callback(cb).keys()
+    )
+    assert _extract_class_fields_via_ast(sdk_models, "WebhookEventEnvelope") == set(
+        serialize_member_callback_event(cb_dlv, msg).keys()
     )
 
 

@@ -2,7 +2,7 @@
 
 Back to Kaly Overview: [README.md](./README.md) | Core Concepts: [concepts.md](./concepts.md) | Transport, MCP & OAR: [06-transport-mcp-and-oar.md](./06-transport-mcp-and-oar.md) | Built-in StandaloneAdapter: [08-standalone-adapter-and-shared-plumbing.md](./08-standalone-adapter-and-shared-plumbing.md) | Global Decision Log: [../decisions.md](../decisions.md) (Related: **LD-1 / LD-2 / LD-4 / LD-5 / LD-6 / LD-7 / LD-10 / LD-11 / LD-12 / LD-13**)
 
-> **Boundary Scope**: This document defines the complete external contract exposed by **Kaly** as a **standalone Headless Persistent Agent Runtime** (external HTTP/WS API version **`v3`**), comprising three faces -- **"§1 Inbound HTTP Control API (`/v3/*`) + §2 Multiplexed `WS /v3/stream`"** (Host Control Plane), **"§3 Five Pluggable Outbound SPIs"** (Host Integration Plugins), and **"§4 Agent-Facing Built-In Runtime Tools vs. Host-Only Surface"** (LLM / OAR Harness boundary) -- with zero hardcoded paths or coupling to any specific host platform.
+> **Boundary Scope**: This document defines the complete external contract exposed by **Kaly** as a **standalone Headless Persistent Agent Runtime** (external HTTP/WS API version **`v3`**), comprising four faces -- **"§1 Inbound HTTP Control API (`/v3/*`) + §2 Multiplexed `WS /v3/stream`"** (Host Control Plane), **"§3 Five Pluggable Outbound SPIs"** (Host Integration Plugins), **"§4 Agent-Facing Built-In Runtime Tools vs. Host-Only Surface"** (LLM / OAR Harness boundary), and **"§5 Channel Member Plane (`/v3/member/*`, Full-Duplex `WS /v3/member/stream`, and `packages/kaly_member` Python SDK)"** -- with zero hardcoded paths or coupling to any specific host platform.
 
 ---
 
@@ -19,7 +19,7 @@ All inbound control and query endpoints are served by the stateless `kaly-gatewa
 | `GET /v3/resource-groups/{group_id}/channels` | Lists all `Channel`s owned by `group_id` together with their explicit `members` |
 | `GET /v3/resource-groups/{group_id}/threads` | Lists all `Thread`s owned by `group_id` together with their status, `channel_memberships`, and `machines` |
 | `POST /v3/resource-groups/{group_id}/credits` | Manually tops up `auto_wake_credits` / adjusts the cap when the optional energy bucket is enabled, or toggles the `auto_wake_paused` emergency kill switch (optionally cascading cancellation to active `Thread`s in the group) |
-| `POST /v3/resource-groups/{group_id}/retire` | **Stage 2 business retirement (idempotent)**: marks the `ResourceGroup` retired, seals all owned `Channel`s to `archived` (rejects new `deliver` calls, detaches `Thread` memberships on those channels without archiving peer-group `Thread`s, and sends a `retired` frame to affected `sub_id`s), force-stops owned active `Thread`s and transitions them to `archived` (detaching their memberships from peer `Channel`s without archiving peer `Channel`s, and emitting `cancelled`/`archived` facts via `ActorCallbackSink` / `WS /v3/stream`), marks owned `managed` `Machine`s as `retired` for Worker GC destruction (`retired -> destroyed`), synchronously marks owned `attached` `Machine`s as `detached` without touching external hosts, forcefully detaches all mounts pointing to owned `Machine`s, and **only unmounts without destroying or detaching** external `Machine`s borrowed cross-group by this group's `Thread`s; **preserves read-only message and event history** |
+| `POST /v3/resource-groups/{group_id}/retire` | **Stage 2 business retirement (idempotent)**: marks the `ResourceGroup` retired, seals all owned `Channel`s to `archived` (rejects new member message writes, detaches `Thread` memberships on those channels without archiving peer-group `Thread`s, and sends a `retired` frame to affected `sub_id`s), force-stops owned active `Thread`s and transitions them to `archived` (detaching their memberships from peer `Channel`s without archiving peer `Channel`s, and emitting `cancelled`/`archived` facts via `ActorCallbackSink` / `WS /v3/stream`), marks owned `managed` `Machine`s as `retired` for Worker GC destruction (`retired -> destroyed`), synchronously marks owned `attached` `Machine`s as `detached` without touching external hosts, forcefully detaches all mounts pointing to owned `Machine`s, and **only unmounts without destroying or detaching** external `Machine`s borrowed cross-group by this group's `Thread`s; **preserves read-only message and event history** |
 
 ### 1.2 `Machine` API (Direct Operations on Managed & Attached Logical Machines)
 
@@ -49,30 +49,32 @@ Owned directly by a single owner `ResourceGroup`; purely logical view with under
 | `POST /v3/threads/{thread_id}/machines` | Mounts any active same-`namespace` `machine_id` onto the `Thread` (with a `Thread`-unique `alias`, `is_default`, optional `is_execution_host: bool` requiring `permissions = "rw"` with at most one per `Thread`, and `permissions: rw \| ro`). Cross-`namespace` mounts fail closed with `403 cross_namespace_forbidden` |
 | `DELETE /v3/threads/{thread_id}/machines/{machine_id}` | Unmounts the specified `Machine` from the `Thread` (detaches only; does not destroy the `Machine`) |
 | `POST /v3/threads/{thread_id}/cancel` | Writes to `kaly_control_signals` + sends a Redis nudge: supports `mode: "cooperative" \| "force"` and an idempotent `reason` |
-| `POST /v3/threads/{thread_id}/withdraw` | Withdraws a specified `input_id` that has not yet been consumed by the model |
+| `POST /v3/threads/{thread_id}/withdraw` | Accepts `{"message_id": str}` and withdraws pending `InboxDelivery` rows matching `(target_thread_id == thread_id, channel_message_id == message_id)` that have not yet been consumed by the model |
 | `POST /v3/threads/{thread_id}/compact` | Manually triggers context compaction (automatic threshold-based compaction is also supported) |
 | `POST /v3/threads/{thread_id}/rebuild-context` | Explicitly discards the `Thread`'s current physical `Checkpoint` / `Harness Session` and rebuilds a baseline snapshot within the same `thread_id` from `kaly_thread_events` (`transcript_input` / `transcript_output`) ([02-agent-loop.md](./02-agent-loop.md) §2.3), preserving `thread_id`, `channel_memberships`, and `Machine` mounts |
 | `POST /v3/threads/{thread_id}/archive` | Archives an individual `Thread` so it can no longer be woken, deletes its `kaly_channel_members` rows (without scanning or mutating `kaly_channels.default_responder` on peer channels; archived defaults are filtered out at routing time), and detaches its `Machine` mounts (optional `retire_exclusive_machines: bool = false`). Joined `Channel`s remain `active` (no `cascade_channel` / `archive_channel_if_last`) |
 
-### 1.4 `Channel` API (Pure Homogeneous Message Bus & Membership)
+### 1.4 `Channel` Control Plane API (Governance, Membership & Audit Queries)
 
 | Endpoint | Purpose & Key Semantics |
 | --- | --- |
-| `POST /v3/channels` | Creates a pure homogeneous `Channel` under the specified `ResourceGroup` (`dispatch_policy: mention_only \| moderator \| broadcast`, optional initial `members: [{actor_kind, actor_id, role?, auto_wake?}]`; zero built-in system members, zero `kind` distinction) |
-| `GET /v3/channels/{channel_id}` / `PATCH /v3/channels/{channel_id}` | Reads (`members` with `role`, `auto_wake`, `last_consumed_seq`) or updates `dispatch_policy` / `default_responder` (archiving uses `POST /archive`, never `PATCH`) |
-| `POST /v3/channels/{channel_id}/members` | Idempotently attaches or updates (`upsert`) a channel member (`actor_kind`, `actor_id`, `role: member \| moderator \| observer`, optional `auto_wake`). Any active same-`namespace` `Thread` may join freely (`403 cross_namespace_forbidden` across namespaces); `auto_wake=true` is valid only for `thread` `member \| moderator` rows |
-| `DELETE /v3/channels/{channel_id}/members?actor_kind=...&actor_id=...` | Detaches a member edge from the `Channel` (clearing `default_responder` if referenced) while keeping both the `Channel` and any detached `Thread` `active` |
-| `POST /v3/channels/{channel_id}/deliver` | **The sole message delivery entrypoint across the entire runtime** (zero direct `POST /v3/threads/{id}/deliver`): enforces uniform write gating (`403 channel_write_forbidden` unless `from` is a `member \| moderator` of the channel); accepts `idempotency_key`, `input_id`, `from`, `content`, `origin`, `when`, optional `mentions`, `causation_id`, `correlation_id`, `metadata` (zero `message_kind` or `to`); returns committed `message`, `woken_thread_ids`, `delivery_ids`, `blocked_threads`, and `budget_hints` |
-| `GET /v3/channels/{channel_id}/messages?after_seq=...&limit=...&mentioned_actor=...` | Reads the channel's committed homogeneous message stream by `seq`, with optional canonical `"kind:id"` `mentioned_actor` filtering backed by the `mentions` GIN index |
-| `POST /v3/messages/search` | Full-text search across Kaly messages scoped by `resource_group_ids` / `channel_ids` with optional canonical `"kind:id"` `mentioned_actor` filtering (zero `message_kinds`) |
+| `POST /v3/channels` | Creates a pure homogeneous `Channel` under the specified `ResourceGroup` (`dispatch_policy: targeted \| moderator \| broadcast`, default `"targeted"`; optional initial `members: [{actor_kind, actor_id, role?, auto_wake?}]`; zero built-in system members, zero `kind` distinction; `default_responder` is configured via `PATCH /v3/channels/{channel_id}` after writable members join). Publishes `membership_changed(action="joined")` to `member_control_key` for initial non-`thread` members |
+| `GET /v3/channels/{channel_id}` / `PATCH /v3/channels/{channel_id}` | Reads (`members` with `role`, `auto_wake`, `last_consumed_seq`) or updates `dispatch_policy` / canonical `"kind:id"` `default_responder` (must match an active writable `auto_wake=true` member; archiving uses `POST /archive`, never `PATCH`) |
+| `POST /v3/channels/{channel_id}/members` | Idempotently attaches or updates (`upsert`) a channel member (`actor_kind`, `actor_id`, `role: member \| moderator \| observer`, optional `auto_wake`). Any active same-`namespace` `Thread` or external actor may join freely (`403 cross_namespace_forbidden` across namespaces); `auto_wake=true` is valid for any writable member (`role IN ('member', 'moderator')`). Publishes `membership_changed(action="joined")` to `member_control_key` for newly joined non-`thread` members |
+| `DELETE /v3/channels/{channel_id}/members?actor_kind=...&actor_id=...` | Detaches a member edge from the `Channel` (clearing `default_responder` if referenced) while keeping both the `Channel` and any detached `Thread` `active`. Publishes `membership_changed(action="left")` to `member_control_key` for removed non-`thread` members (triggering immediate WS `revoked` termination and writable-cache eviction) |
+| `GET /v3/channels/{channel_id}/messages?after_seq=...&limit=...&target_member=...` | Reads the channel's committed homogeneous message stream by `seq`, with optional canonical `"kind:id"` `target_member` filtering (`to_members @> ARRAY[:m] OR woken_members @> ARRAY[:m]`) backed by GIN indexes |
+| `POST /v3/messages/search` | Full-text search across Kaly messages scoped by `resource_group_ids` / `channel_ids` with optional canonical `"kind:id"` `target_member` filtering (zero `message_kinds`) |
 | `POST /v3/channels/{channel_id}/archive` | Idempotently archives the specified `Channel` (no request body: sets `status = 'archived'`, seals writes, emits `retired` frames to connected `sub_id`s, and detaches `Thread` memberships on that channel **without archiving participating `Thread`s**) |
 
-### 1.5 Governance and Ops
+> **Message writes live on the Member Plane**: Control Plane `POST /v3/channels/{channel_id}/deliver` is **removed**. All external and host-proxied Channel message commits execute exclusively through `POST /v3/member/channels/{channel_id}/messages` (§5.2) using either a stateless `kmt_v1.*` member token or Control Plane On-Behalf-Of headers (`X-Kaly-Member` + `X-Kaly-Namespace`), unifying external members and internal `Thread`s onto the single `ChannelMemberService` pipeline.
+
+### 1.5 Governance, Member Token Minting, and Ops
 
 | Endpoint | Purpose & Key Semantics |
 | --- | --- |
+| `POST /v3/member-tokens` | **(`201`, Control Plane Bearer auth)**: Mints a stateless HMAC-SHA256 `kmt_v1.*` member token (`{namespace="default", actor_kind, actor_id, display_name?, ttl_seconds=3600}`, capped by `member_token_max_ttl_seconds`). Strictly rejects `actor_kind == "thread"` with `403 thread_impersonation_forbidden`. Never embeds per-channel permissions (live `kaly_channel_members` remains the sole authorization source) |
 | `POST /v3/revocations` | Idempotently receives host-resolved lists of affected `resource_group_ids` / `thread_ids` / `channel_ids` for revocation (Kaly never looks up users): nudges lease-holding Workers via Redis to immediately abort or re-verify affected running `Thread`s, and sends per-subscription `revoked` frames to WS `sub_id`s matching the affected resources (without dropping the shared multiplexed connection) |
-| `POST /v3/tombstones` | **Stage 3 physical purge fence (idempotent)**: accepts only native Kaly dimensions **`scope_type: namespace \| resource_group`** (host-level business concepts such as apps, agents, or users are resolved by the host into affected `resource_group_id`s before submission; multi-tenant hosts map workspace/tenant purge onto `scope_type = "namespace"`), blocking delayed callbacks from resurrecting state and driving Worker GC to permanently purge `Machine`s and historical records |
+| `POST /v3/tombstones` | **Stage 3 physical purge fence (idempotent)**: accepts only native Kaly dimensions **`scope_type: namespace \| resource_group`** (host-level business concepts such as apps, agents, or users are resolved by the host into affected `resource_group_id`s before submission; multi-tenant hosts map workspace/tenant purge onto `scope_type = "namespace"`), blocking delayed callbacks from resurrecting state and driving Worker GC to permanently purge `Machine`s, historical records, and scoped callback rows |
 | `GET /healthz` / `GET /readyz` | Stateless Gateway liveness probe and dependency readiness check (PostgreSQL / Redis connectivity and Worker queue health) |
 
 ---
@@ -95,16 +97,16 @@ Kaly standardizes all runtime real-time stream observation on **WebSocket** (SSE
 { "type": "ping", "ts": 1797313500000 }
 
 // Gateway -> Upstream
-{ "type": "replay_event", "sub_id": "s1", "seq": 43, "event": { "...": "Committed durable record (ChannelMessage with mentions or ThreadEvent)" } }
+{ "type": "replay_event", "sub_id": "s1", "seq": 43, "event": { "...": "Committed durable record (Member-pure ChannelMessage or ThreadEvent)" } }
 { "type": "replay_end", "sub_id": "s1", "last_seq": 48 }
 { "type": "live_event", "sub_id": "s1", "seq": 49, "event": { "...": "Newly persisted durable fact; advances cursor" } }
 { "type": "execution_step", "sub_id": "s1", "thread_id": "th_1", "thread_seq": 12, "turn_id": "t_1", "causation_message_id": "msg_...", "event": { "...": "Execution step for turns with origin_channel_id == channel_id (plus auto_wake_blocked targeting channel_id)" } }
-{ "type": "ephemeral_delta", "sub_id": "s1", "thread_id": "th_1", "turn_id": "t_1", "part_index": 0, "delta": { "...": "Worker-coalesced delta; does not consume seq" } }
+{ "type": "ephemeral_delta", "sub_id": "s1", "from": { "kind": "thread | bot | ...", "id": "..." }, "stream_id": "str_019...", "part_index": 0, "delta": { "kind": "text_delta | reset | abort", "text": "...", "reason": "..." } }
 { "type": "error", "sub_id": "s1", "code": "cursor_expired | not_found | revoked | retired | slow_subscription", "message": "..." }
 { "type": "pong", "ts": 1797313500000 }
 ```
 
-> Control operations (`deliver` / `cancel` / `withdraw`) always use idempotent HTTP REST endpoints as their primary contract. When `target.kind == "channel"` and `include_execution_steps = true`, the Gateway forwards execution steps for turns whose `origin_channel_id == channel_id` (plus `auto_wake_blocked` targeting `channel_id`) without leaking `thinking_delta`. `target.kind == "thread"` streams all `ThreadEvent`s (including `transcript_input`, `transcript_output`, and `auto_wake_blocked`) plus all `ephemeral_delta` kinds including `thinking_delta`.
+> Control operations (`cancel` / `withdraw`) and committed message writes (`POST /v3/member/channels/{id}/messages`) always use idempotent HTTP REST endpoints as their primary contract. On Channel subscriptions, `ephemeral_delta` frames are strictly Member-pure (keyed by `(from, stream_id, part_index)` with `delta.kind` in `text_delta | reset | abort`, carrying zero `thread_id`/`turn_id`). When `target.kind == "channel"` and `include_execution_steps = true` on Control Plane `WS /v3/stream`, the Gateway forwards execution steps for turns whose `origin_channel_id == channel_id` (plus `auto_wake_blocked` targeting `channel_id`) without leaking `thinking_delta`. `target.kind == "thread"` streams all `ThreadEvent`s (including `transcript_input`, `transcript_output`, and `auto_wake_blocked`) plus all Thread `ephemeral_delta` kinds including `thinking_delta`.
 
 ### 2.3 Backpressure and Revocation Isolation Constraints
 
@@ -173,7 +175,7 @@ Exposed by default (subject to mounted `Machine`s and `runtime_config.tool_polic
 
 | Capability Domain | Underlying Runtime Operation | Agent Tool Surface | Enforced Runtime Guardrails |
 | --- | --- | --- | --- |
-| **Messaging, Egress & Joined-Channel Discovery** | Scoped `deliver`, membership inspection, history read & full-text search | `reply_to(to, content, mentions?, attachments?)`, `deliver_draft(draft_id, to, mentions?)`, `discard_draft(draft_id)`, `list_joined_channels()`, `list_channel_members(channel_id)`, `read_channel_messages(channel_id, after_seq=0, limit=50, only_mentioned_me=False, unread_only=False)`, `search_channel_messages(query, channel_id=None, limit=20, only_mentioned_me=False)` (alongside plain-text `@to: channel:<id>` / `DONE`; `to` is strictly `channel:<id>`) | Routed strictly through `EgressGate` (**LD-3**); writes require a writable joined membership (`role IN ('member', 'moderator')`), reads and search require joined membership (`member \| moderator \| observer`; `search_channel_messages(channel_id=None)` hard-scopes strictly to the calling `Thread`'s joined channels), `read_channel_messages` is read-only (never advances `last_consumed_seq`), and every call enforces `fencing_token` |
+| **Messaging, Egress & Joined-Channel Discovery** | Unified `ChannelMemberService` (`send_message`, roster, history, FTS) | `reply_to(channel_id, content, to?, reply_to?, attachments?)`, `deliver_draft(draft_id, channel_id, to?, reply_to?)`, `discard_draft(draft_id)`, `list_joined_channels()`, `list_channel_members(channel_id)`, `read_channel_messages(channel_id, after_seq=0, limit=50, woken_only=False, unread_only=False)`, `search_channel_messages(query, channel_id=None, limit=20, woken_only=False)` (alongside plain-text `@to: channel:<id>` / `DONE`) | Routed strictly through `EgressGate` -> `ChannelMemberService` (**LD-3**); writes require a writable joined membership (`role IN ('member', 'moderator')`), reads and search require joined membership (`member \| moderator \| observer`; `search_channel_messages(channel_id=None)` hard-scopes strictly to the calling `Thread`'s joined channels), `read_channel_messages` is read-only (never advances `last_consumed_seq`), and every call enforces `fencing_token` |
 | **Same-Group Subagent / Actor Orchestration** | Same-group standalone `Thread` creation & pairwise `Channel` delivery | `spawn_subagent(...)`, `deliver_actor(...)` | Strictly scoped to the calling `Thread`'s own `ResourceGroup`; returns immediate non-blocking handles (**LD-2**); decrements `auto_wake_credits`; runs `AdmissionProvider` on wake |
 | **Mounted `Machine` Execution, Files, Liveness & Optional Processes** | `exec`, `files/*`, `keep-awake`, optional OpenSOL Layer-3 `ProcessManager` | `list_attached_machines()`, `machine_exec` / `remote_machine_exec`, `machine_files_{list,read,write}`, `machine_keep_awake(duration_seconds, machine?)`, and (when Layer-3 capability family is enabled) `machine_process_{spawn,inspect,wait,list,input,signal,kill,output_read}` / `machine_terminal_{screen,tail}` | Restricted to `Machine`s already mounted on the calling `Thread` (resolved by `alias`, enforcing `capabilities ∩ mount.permissions ∩ tool_policies` fail-closed); `keep-awake` capped by `max_keep_awake_seconds`; 0-mount lazy creation only provisions 1 same-group default `managed` `Machine` when enabled in `runtime_config` |
 | **Cross-Machine Artifact Bus** | `ArtifactStore` SPI | `upload_artifact`, `download_artifact` | Bound strictly to `TunnelContext.namespace` and `resource_group_id` with size/SHA-256 verification |
@@ -187,3 +189,68 @@ The following runtime self-service tools are **disabled by default** (`tool_poli
 | **`cancel_subagent(thread_id, mode?, reason?)`** | `POST /v3/threads/{id}/cancel` | Restricted strictly to same-group child `Thread`s spawned by the calling `Thread` |
 | **`compact_context()`** | `POST /v3/threads/{id}/compact` | Allows long-running Agents to explicitly trigger `TieredCompaction` on their own `Thread` |
 | **Policy-Gated `Machine` Lifecycle, Mount & Derivation Tools (`POLICY_GATED_RUNTIME_TOOLS`)**: `create_machine`, `attach_machine`, `detach_machine`, `retire_machine`, `machine_fork`, `machine_snapshot` | `POST /v3/resource-groups/{ctx.rg}/machines`, `POST/DELETE /v3/threads/{id}/machines`, `POST /v3/machines/{id}/retire`, `POST /v3/machines/{id}/fork`, `POST /v3/machines/{id}/snapshots` | Default-denied via `ToolPolicy`; when explicitly allowed, **`ctx.namespace` is the sole isolation boundary** (same-`namespace` cross-`ResourceGroup` machines may be attached, detached, retired, forked, or snapshotted, while cross-`namespace` targets fail closed with `cross_namespace_forbidden`). Any newly created or derived `Machine` or `Snapshot` is always owned by `ctx.resource_group_id`, and `machine_fork` / `machine_snapshot` honor fail-closed `ForkFidelity` and `409 machine_busy` guardrails |
+
+---
+
+## 5. Channel Member Plane (`/v3/member/*`, Full-Duplex `WS /v3/member/stream`, and `packages/kaly_member`)
+
+External Channel participants (`user`, `bot`, `workflow`, etc.) interact with Kaly strictly through a **Member-pure contract** that exposes zero Kaly-internal runtime primitives (`ResourceGroup`, `Thread`, `Turn`, `execution_step`, or anti-loop credit/block internals). Internal `Thread`s (via `EgressGate`) and external members share the identical `ChannelMemberService` domain core.
+
+### 5.1 Member Authentication (`MemberPrincipal`, Header-Only, LD-1 / LD-6)
+
+Every `/v3/member/*` HTTP request and `WS /v3/member/stream` upgrade resolves `MemberPrincipal(namespace, actor_kind, actor_id, display_name)` strictly from HTTP / upgrade headers (never URL query strings):
+
+1. **Stateless HMAC-SHA256 member token**: `Authorization: Bearer kmt_v1.<claims_b64url>.<sig_b64url>` minted by Control Plane `POST /v3/member-tokens` (`claims = {"ns", "ak", "ai", "dn"?, "exp"}`, signed with `KALY_MEMBER_SIGNING_SECRET` or domain-separated `HMAC-SHA256(api_token, b"kaly-member-token-v1")`).
+2. **Control Plane On-Behalf-Of (OBO) delegation**: Control Plane `Authorization: Bearer <KALY_API_TOKEN>` (or open dev mode when unset) paired with `X-Kaly-Member: <actor_kind>:<actor_id>`, optional `X-Kaly-Namespace` (default `"default"`), and optional `X-Kaly-Display-Name`.
+
+**Security invariants**:
+- `actor_kind == "thread"` is unconditionally rejected at token minting, token verification, and OBO header resolution with HTTP `403 thread_impersonation_forbidden` (WS close `4003`).
+- Per-channel permissions are never embedded in tokens; `kaly_channel_members` is checked live on every HTTP, WebSocket, and webhook operation.
+
+### 5.2 Member Plane HTTP Endpoints (`/v3/member/*`, All Requests `extra="forbid"`)
+
+| Endpoint | Purpose & Key Semantics |
+| --- | --- |
+| `GET /v3/member/channels` | Lists joined Channels (`channel_id`, `status`, `dispatch_policy`, `default_responder`, `role`, `auto_wake`, `last_consumed_seq`, `last_seq`, timestamps; omits `resource_group_id` and `namespace`) |
+| `GET /v3/member/channels/{channel_id}` | Reads Member-pure Channel metadata plus active `members` roster (`403 channel_access_forbidden` if not joined) |
+| `GET /v3/member/channels/{channel_id}/messages` | Read-only pagination (`after_seq=0`, `limit=100`, `unread_only=false`, `woken_only=false`) |
+| `POST /v3/member/messages/search` | Full-text search (`query`, `channel_id?`, `woken_only=false`, `limit=50`, `offset=0`) hard-scoped to joined Channels |
+| `POST /v3/member/channels/{channel_id}/ack` | Monotonically advances `last_consumed_seq` (`GREATEST(last_consumed_seq, LEAST(:seq, channel.last_seq))`) |
+| `POST /v3/member/channels/{channel_id}/deltas` | Publishes an outbound `ephemeral_delta` (`stream_id`, `kind: "text_delta" \| "reset" \| "abort"`, `text?`, `reason?`, `part_index=0`) after verifying active writable membership (`403 channel_write_forbidden` for `observer`s) |
+| `POST /v3/member/channels/{channel_id}/messages` | Commits a `ChannelMessage` (`content`, `to: list[str] = []`, `reply_to?`, `stream_id?`, `display_name?`, `idempotency_key?`, `metadata={}`) with `from` bound to `MemberPrincipal`, returning HTTP `200` `{message, message_id, channel_id, seq, created, woken_members}` |
+| `PUT /v3/member/callback`<br/>`GET /v3/member/callback`<br/>`DELETE /v3/member/callback` | Upserts (`{target_url, mode: "wake" \| "all", channel_ids?}`, with SSRF host validation via `KALY_MEMBER_CALLBACK_ALLOWED_HOSTS`), reads, or deletes the member's zero-delay signed webhook registration |
+
+### 5.3 Full-Duplex Member Plane WebSocket (`WS /v3/member/stream`)
+
+Shares `_StreamConnection`'s replay, deduplication, and per-`sub_id` backpressure engine with `WS /v3/stream` while enforcing strict Member-plane boundaries:
+
+```json
+// Client -> Gateway
+{ "type": "subscribe", "sub_id": "s_ch", "target": { "kind": "channel", "id": "ch_..." }, "after_seq": "unread", "woken_only": false, "include_ephemeral": true }
+{ "type": "subscribe", "sub_id": "s_mem", "target": { "kind": "membership" } }
+{ "type": "publish_delta", "channel_id": "ch_...", "stream_id": "str_...", "part_index": 0, "kind": "text_delta | reset | abort", "text": "...", "reason": "..." }
+{ "type": "unsubscribe", "sub_id": "s_ch" }
+{ "type": "ping", "ts": 1797313500000 }
+
+// Gateway -> Client
+{ "type": "replay_event", "sub_id": "s_ch", "seq": 43, "event": { "...": "Canonical MessageEnvelope" } }
+{ "type": "replay_end", "sub_id": "s_ch", "last_seq": 48 }
+{ "type": "live_event", "sub_id": "s_ch", "seq": 49, "event": { "...": "Canonical MessageEnvelope" } }
+{ "type": "ephemeral_delta", "sub_id": "s_ch", "from": { "kind": "bot", "id": "reviewer" }, "stream_id": "str_...", "part_index": 0, "delta": { "kind": "text_delta", "text": "..." } }
+{ "type": "membership_event", "sub_id": "s_mem", "action": "joined | left", "channel_id": "ch_..." }
+{ "type": "error", "sub_id": "s_ch", "code": "revoked | retired | channel_access_forbidden | channel_write_forbidden | invalid_request | ...", "message": "..." }
+{ "type": "pong", "ts": 1797313500000 }
+```
+
+- **Strict isolation**: `include_execution_steps` is rejected with `invalid_request` (`extra="forbid"`), and `execution_step` frames are never emitted.
+- **Dynamic membership & revocation**: `channel` subscriptions listen on both `channel_stream_key(channel_id)` and `member_control_key(principal)` before PG replay; `membership_changed(action="left")` terminates the `sub_id` with `error(sub_id, code="revoked")` and immediately evicts the connection's bounded per-connection writable TTL cache (`member_ws_writable_cache_ttl_seconds = 5.0`, max 256 entries) used by upstream `publish_delta`.
+
+### 5.4 Standalone Zero-Kernel-Dependency Python Member SDK (`packages/kaly_member`)
+
+Published as standalone workspace package `kaly-member` depending strictly on `httpx`, `websockets`, and `pydantic` (zero imports of `kaly`, `kapy`, `kapy_integration`, or `opensol`):
+
+- **`MemberCredentials`**: `.from_token(member_token)` and `.on_behalf_of(api_token=..., actor_kind=..., actor_id=..., namespace="default", display_name=None)`.
+- **`MemberClient`**: Async context manager with pooled/injected `httpx.AsyncClient` and a single bounded `seen_message_ids` LRU cache (`max_dedup_cache_size=4096`) shared across streaming and webhook dispatch:
+  - HTTP helpers: `list_channels()`, `get_channel()`, `read_messages()`, `search_messages()`, `ack()`, `send_message()`, `emit_delta()`, `set_callback()`, `get_callback()`, `delete_callback()`.
+  - **`stream_reply(...) -> OutboundReplyStream`**: Generates `stream_id`, coalesces `.write(chunk)` over the attached `WS /v3/member/stream` (transparently falling back to HTTP `/deltas` when unconnected), supports `.reset(reason=...)`, auto-emits `abort` on unhandled exceptions after emitting deltas, and commits `POST /v3/member/channels/{id}/messages(stream_id=...)` on clean exit.
+  - **Unified Handlers & Dual Execution Drivers**: `@client.on_wake` and `@client.on_message` receive `MessageContext(client, channel_id, message, trigger)` with `ctx.reply(...)` / `ctx.stream_reply(...)` auto-defaulting `reply_to = ctx.message.message_id`. Driven either by **`run_stream(...)`** (persistent full-duplex `WS /v3/member/stream` with dynamic `membership` subscription, `after_seq="unread"`, reconnect cursor tracking, and optional `auto_ack`) or **`dispatch_webhook(...)`** (constant-time `X-Kaly-Signature`/`X-Kaly-Timestamp` verification + shared `message_id` deduplication with `run_stream`).

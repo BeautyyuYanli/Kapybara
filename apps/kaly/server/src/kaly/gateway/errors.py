@@ -24,6 +24,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from kaly.storage.errors import (
+    BadRequestError,
     ConflictError,
     ForbiddenError,
     NotFoundError,
@@ -65,6 +66,7 @@ _STORAGE_ERROR_STATUSES: tuple[tuple[type[StorageError], int], ...] = (
     (ConflictError, 409),
     (NotFoundError, 404),
     (ForbiddenError, 403),
+    (BadRequestError, 400),
     (StorageError, 500),
 )
 

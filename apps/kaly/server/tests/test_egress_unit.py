@@ -8,11 +8,11 @@ Covers:
   ``@to:`` targets, and ``StagedDraft`` zero-rewrite recovery capture.
 - ``EgressGate`` 4-state ``TurnEgressState`` lifecycle, ``router.redis``
   fallback inheritance, bounded LRU eviction (including staged draft cleanup),
-  dual channel+thread ephemeral text deltas, ``reset_draft`` / ``abort_turn``
-  fan-out across ``streamed_channel_ids``, draft staging/discard/validation/size
-  limits, and idempotent ``abort_turn`` broadcasting.
-- All-member ``@mention`` resolution (compact + unique bare ``actor_id``, never
-  ``profile_id``) and ``ChannelMessage`` / ``ThreadEvent`` wire serializers.
+  Member-pure channel + Thread-plane ephemeral text deltas, ``reset_draft`` /
+  ``abort_turn`` fan-out across ``streamed_channel_ids``, draft staging/discard/
+  validation/size limits, and idempotent ``abort_turn`` broadcasting.
+- Structured canonical ``kind:id`` recipient validation (``invalid_recipient``)
+  and Member-pure ``ChannelMessage`` / ``ThreadEvent`` wire serializers.
 """
 
 from __future__ import annotations
@@ -32,8 +32,8 @@ from kaly.egress import (
     serialize_channel_message,
     serialize_thread_event,
 )
-from kaly.egress.router import _resolve_mentions_against_members
-from kaly.storage.errors import ConflictError, NotFoundError
+from kaly.egress.router import _validate_structured_recipients
+from kaly.storage.errors import BadRequestError, ConflictError, NotFoundError
 from kaly.storage.models import ChannelMember, ChannelMessage, ThreadEvent
 from kaly.storage.redis import channel_stream_key, thread_events_key
 
@@ -227,8 +227,8 @@ async def test_egress_gate_inherits_router_redis_and_tracks_lru_eviction() -> No
             {
                 "type": "ephemeral_delta",
                 "channel_id": "ch_1",
-                "thread_id": "th_1",
-                "turn_id": "turn_1",
+                "from": {"kind": "thread", "id": "th_1"},
+                "stream_id": "turn_1",
                 "part_index": 1,
                 "delta": {"kind": "text_delta", "text": "Hello"},
             },
@@ -246,15 +246,23 @@ async def test_egress_gate_inherits_router_redis_and_tracks_lru_eviction() -> No
         ),
     ]
 
-    # reset_draft fans out to thread stream and every streamed channel for this turn.
+    # reset_draft fans out to every streamed channel and the thread stream for this turn.
     fake_redis.published.clear()
     await gate.reset_draft("th_1", "turn_1", reason="tool_call_superseded")
     assert [topic for topic, _ in fake_redis.published] == [
-        thread_events_key("th_1"),
         channel_stream_key("ch_1"),
+        thread_events_key("th_1"),
     ]
-    assert fake_redis.published[0][1]["delta"] == {
-        "kind": "draft_reset",
+    assert fake_redis.published[0][1] == {
+        "type": "ephemeral_delta",
+        "channel_id": "ch_1",
+        "from": {"kind": "thread", "id": "th_1"},
+        "stream_id": "turn_1",
+        "part_index": 0,
+        "delta": {"kind": "reset", "reason": "tool_call_superseded"},
+    }
+    assert fake_redis.published[1][1]["delta"] == {
+        "kind": "reset",
         "reason": "tool_call_superseded",
     }
 
@@ -270,18 +278,26 @@ async def test_egress_gate_inherits_router_redis_and_tracks_lru_eviction() -> No
     assert await gate.emit_text_delta("ch_2", "th_1", "turn_1", " more") is True
     assert gate.get_turn_state("turn_1") == TurnEgressState.STREAMING_TEXT
 
-    # Abort clears staged drafts, publishes turn_aborted to thread & streamed channels, idempotent.
+    # Abort clears staged drafts, publishes abort to thread & streamed channels, idempotent.
     fake_redis.published.clear()
     assert await gate.abort_turn("th_1", "turn_1", "cancelled_by_user") == (
         TurnEgressState.ABORTED
     )
     assert gate.get_staged_draft("turn_1", draft.draft_id) is None
     assert [topic for topic, _ in fake_redis.published] == [
-        thread_events_key("th_1"),
         channel_stream_key("ch_2"),
+        thread_events_key("th_1"),
     ]
-    assert fake_redis.published[0][1]["delta"] == {
-        "kind": "turn_aborted",
+    assert fake_redis.published[0][1] == {
+        "type": "ephemeral_delta",
+        "channel_id": "ch_2",
+        "from": {"kind": "thread", "id": "th_1"},
+        "stream_id": "turn_1",
+        "part_index": 0,
+        "delta": {"kind": "abort", "reason": "cancelled_by_user"},
+    }
+    assert fake_redis.published[1][1]["delta"] == {
+        "kind": "abort",
         "reason": "cancelled_by_user",
     }
 
@@ -369,29 +385,33 @@ async def test_egress_gate_redis_publish_error_returns_false_without_raising() -
 
 
 # ---------------------------------------------------------------------------
-# 3. All-member mention extraction & wire serializers
+# 3. Structured recipient validation & Member-pure wire serializers
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_mentions_all_member_kinds_uniqueness_emails_and_unknown_tokens() -> None:
+def test_validate_structured_recipients_dedups_and_rejects_unknown_or_bare() -> None:
     members = [
         ChannelMember(channel_id="ch_1", actor_kind="thread", actor_id="th_1", thread_id="th_1"),
-        ChannelMember(channel_id="ch_1", actor_kind="thread", actor_id="th_2", thread_id="th_2"),
         ChannelMember(channel_id="ch_1", actor_kind="user", actor_id="alice"),
-        ChannelMember(channel_id="ch_1", actor_kind="user", actor_id="shared_name"),
-        ChannelMember(channel_id="ch_1", actor_kind="external_actor", actor_id="shared_name"),
-        ChannelMember(channel_id="ch_1", actor_kind="external_actor", actor_id="ops_bot"),
+        ChannelMember(channel_id="ch_1", actor_kind="bot", actor_id="reviewer"),
     ]
-    found = _resolve_mentions_against_members(
-        explicit_mentions=["@thread:th_2", "user:alice", "external_actor:shared_name"],
-        body_text=(
-            "Email foo@ops_bot.example.com should NOT match ops_bot; "
-            "ping @shared_name (ambiguous bare!), @th_1, @alice, and "
-            "@unknown_actor (not a member)."
-        ),
-        active_members=members,
+    active_by_compact = {f"{m.actor_kind}:{m.actor_id}": m for m in members}
+
+    validated = _validate_structured_recipients(
+        channel_id="ch_1",
+        raw_recipients=["thread:th_1", "bot:reviewer", "thread:th_1", "user:alice"],
+        active_by_compact=active_by_compact,
     )
-    assert found == ["thread:th_2", "user:alice", "external_actor:shared_name", "thread:th_1"]
+    assert validated == ["thread:th_1", "bot:reviewer", "user:alice"]
+
+    for bad in ("th_1", "@thread:th_1", "bot:unknown", "user:", ":alice"):
+        with pytest.raises(BadRequestError) as exc_info:
+            _validate_structured_recipients(
+                channel_id="ch_1",
+                raw_recipients=[bad],
+                active_by_compact=active_by_compact,
+            )
+        assert exc_info.value.code == "invalid_recipient"
 
 
 def test_serialize_channel_message_and_thread_event_wire_shapes() -> None:
@@ -404,28 +424,39 @@ def test_serialize_channel_message_and_thread_event_wire_shapes() -> None:
         from_kind="thread",
         from_id="th_1",
         from_display_name="Elysia",
-        origin="automation",
-        causation_id="msg_0",
-        correlation_id="corr_1",
-        mentions=["user:alice", "thread:th_2"],
+        to_members=["user:alice", "bot:reviewer"],
+        reply_to="msg_0",
+        stream_id="turn_9",
+        hop_count=1,
+        woken_members=["bot:reviewer"],
         body_text="Done!",
         attachments_json=[{"artifact_uri": "artifact://1"}],
-        metadata_json={"turn_id": "turn_9", "custom": True},
+        metadata_json={"custom": True},
         created_at=ts,
     )
     wire_msg = serialize_channel_message(msg)
     assert wire_msg["message_id"] == "msg_1"
     assert wire_msg["seq"] == 7
     assert wire_msg["from"] == {"kind": "thread", "id": "th_1", "display_name": "Elysia"}
-    assert wire_msg["mentions"] == ["user:alice", "thread:th_2"]
-    assert "message_kind" not in wire_msg
-    assert "to" not in wire_msg
+    assert wire_msg["to"] == ["user:alice", "bot:reviewer"]
+    assert wire_msg["reply_to"] == "msg_0"
+    assert wire_msg["stream_id"] == "turn_9"
+    assert wire_msg["hop_count"] == 1
+    assert wire_msg["woken_members"] == ["bot:reviewer"]
+    for removed in (
+        "message_kind",
+        "mentions",
+        "origin",
+        "causation_id",
+        "correlation_id",
+        "turn_id",
+    ):
+        assert removed not in wire_msg
     assert wire_msg["content"] == {
         "text": "Done!",
         "attachments": [{"artifact_uri": "artifact://1"}],
     }
-    assert wire_msg["turn_id"] == "turn_9"
-    assert wire_msg["metadata"] == {"turn_id": "turn_9", "custom": True}
+    assert wire_msg["metadata"] == {"custom": True}
     assert wire_msg["created_at"] == ts.isoformat()
 
     evt = ThreadEvent(

@@ -1,7 +1,7 @@
 """Harness-agnostic standalone ``EgressGate`` and 4-state first-line stream filter.
 
 Implements Design 03 §1–3 between Thread Loops (Pydantic AI or Machine-hosted
-OAR harnesses) and ``MessageRouter``:
+OAR harnesses) and ``ChannelMemberService`` / ``MessageRouter``:
 
 - **4-state turn lifecycle (``TurnEgressState``)**: Tracks per-turn state,
   staged drafts, draft delivery counts, and ``streamed_channel_ids`` in a single
@@ -16,18 +16,21 @@ OAR harnesses) and ``MessageRouter``:
   128-byte UTF-8 header bound, ``@to: channel:<id>`` verification and header
   stripping, exact ``DONE`` suppression, and verbatim ``StagedDraft`` capture
   on violations.
-- **Write-ahead transaction discipline**: ``emit_text_delta`` writes strictly to
-  Redis (both ``channel_stream_key`` and ``thread_events_key``) with zero PG
-  writes and zero ``seq`` allocation. Every PG-writing method
-  (``emit_execution_step``, ``deliver_draft``, ``reply_to``,
-  ``commit_chat_message``) requires non-optional ``expected_token: int`` and
-  accepts ``auto_commit: bool = True``: when ``True``, PostgreSQL commits
-  BEFORE in-memory turn state advances and BEFORE Redis notifications publish.
+- **Write-ahead transaction discipline & Member-plane unification**:
+  ``emit_text_delta``, ``reset_draft``, and ``abort_turn`` emit pure Channel
+  ``ephemeral_delta`` frames via ``publish_channel_delta(..., stream_id=turn_id)``
+  and separately publish Control-Plane Thread frames to
+  ``thread_events_key(thread_id)`` with zero PG writes and zero ``seq``
+  allocation. Every PG-writing method (``emit_execution_step``,
+  ``deliver_draft``, ``reply_to``, ``commit_chat_message``) requires
+  non-optional ``expected_token: int`` and commits PostgreSQL BEFORE in-memory
+  turn state advances and BEFORE Redis notifications publish.
 - **Pure-Channel Thread egress & atomic transcript**: All Thread outbound
-  messages target a joined writable ``Channel`` via ``MessageRouter.deliver``
+  messages execute via ``ChannelMemberService.send_message`` as
+  ``MemberPrincipal(namespace, "thread", thread_id)`` with ``stream_id=turn_id``
   and atomically persist a fenced ``transcript_output`` ``ThreadEvent`` (plus
-  an ``auto_wake_blocked`` ``ThreadEvent`` when any wake target is blocked by
-  anti-loop credits/pause) inside the same transaction.
+  an ``auto_wake_blocked`` ``ThreadEvent`` when ``result.blocked_members`` is
+  non-empty) inside the same transaction.
 """
 
 from __future__ import annotations
@@ -39,23 +42,20 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
 
+from kaly.member.principal import MemberPrincipal
 from kaly.storage import repositories
 from kaly.storage.errors import ConflictError, NotFoundError
 from kaly.storage.ids import new_id
-from kaly.storage.models import DeliveryWhen, MessageOrigin, ThreadEvent
-from kaly.storage.redis import (
-    RedisClient,
-    channel_stream_key,
-    thread_events_key,
-)
+from kaly.storage.models import ChannelMessage, Thread, ThreadEvent
+from kaly.storage.redis import RedisClient, thread_events_key
 
 from .router import (
     ActorRef,
-    DeliverInput,
     DeliveryResult,
     MessageContent,
     MessageRouter,
@@ -63,6 +63,9 @@ from .router import (
     build_thread_event_notifications,
     publish_notifications_best_effort,
 )
+
+if TYPE_CHECKING:
+    from kaly.member.service import ChannelMemberService, MemberDeltaKind
 
 logger = logging.getLogger(__name__)
 
@@ -368,6 +371,7 @@ class EgressGate:
         self,
         *,
         router: MessageRouter,
+        member_service: ChannelMemberService | None = None,
         redis: RedisClient | None = None,
         max_tracked_turns: int = 1024,
         max_drafts_per_turn: int = 5,
@@ -382,6 +386,12 @@ class EgressGate:
 
         self._router = router
         self._redis = redis if redis is not None else router.redis
+        if member_service is not None:
+            self._member_service = member_service
+        else:
+            from kaly.member.service import ChannelMemberService
+
+            self._member_service = ChannelMemberService(router=router, redis=self._redis)
         self._max_tracked_turns = max_tracked_turns
         self._max_drafts_per_turn = max_drafts_per_turn
         self._max_draft_bytes = max_draft_bytes
@@ -389,8 +399,13 @@ class EgressGate:
 
     @property
     def router(self) -> MessageRouter:
-        """Underlying homogeneous ``MessageRouter``."""
+        """Underlying three-stage ``MessageRouter``."""
         return self._router
+
+    @property
+    def member_service(self) -> ChannelMemberService:
+        """Shared ``ChannelMemberService`` used for unified Thread Channel operations."""
+        return self._member_service
 
     def get_turn_state(self, turn_id: str) -> TurnEgressState | None:
         """Return the tracked ``TurnEgressState`` for ``turn_id``, or ``None``."""
@@ -440,18 +455,32 @@ class EgressGate:
         *,
         part_index: int = 0,
     ) -> bool:
-        """Emit an ephemeral authorized text delta to both channel and thread Redis streams.
+        """Emit an ephemeral text delta to the pure Channel stream and Control-Plane Thread stream.
 
-        Records ``channel_id`` in ``_TurnRecord.streamed_channel_ids`` so
-        ``reset_draft`` and ``abort_turn`` automatically clean up all streamed
-        targets. Performs zero PostgreSQL writes and allocates zero ``seq``.
+        Publishes strictly Member-pure ``ephemeral_delta`` frames (``stream_id=turn_id``)
+        to ``channel_stream_key(channel_id)`` via ``publish_channel_delta`` and separately
+        publishes a Thread-plane frame to ``thread_events_key(thread_id)``. Records
+        ``channel_id`` in ``_TurnRecord.streamed_channel_ids`` so ``reset_draft`` and
+        ``abort_turn`` clean up all streamed targets. Performs zero PostgreSQL writes.
         """
         self._ensure_not_terminal(turn_id, "emit text delta")
         rec = self._touch_or_create_turn(turn_id, state=TurnEgressState.STREAMING_TEXT)
         rec.streamed_channel_ids.add(channel_id)
         if self._redis is None:
             return False
-        frame = {
+
+        from kaly.member.service import publish_channel_delta
+
+        published_channel = await publish_channel_delta(
+            self._redis,
+            channel_id=channel_id,
+            from_actor=ActorRef(kind="thread", id=thread_id),
+            stream_id=turn_id,
+            kind="text_delta",
+            text=delta,
+            part_index=part_index,
+        )
+        thread_frame = {
             "type": "ephemeral_delta",
             "channel_id": channel_id,
             "thread_id": thread_id,
@@ -459,19 +488,14 @@ class EgressGate:
             "part_index": part_index,
             "delta": {"kind": "text_delta", "text": delta},
         }
-        published_any = False
-        for topic in (channel_stream_key(channel_id), thread_events_key(thread_id)):
-            try:
-                await self._redis.publish_json(topic, frame)
-                published_any = True
-            except Exception:
-                logger.warning(
-                    "Failed to publish ephemeral text delta for turn %s to %s",
-                    turn_id,
-                    topic,
-                    exc_info=True,
-                )
-        return published_any
+        published_thread = (
+            await publish_notifications_best_effort(
+                self._redis,
+                [PostCommitNotification(topic=thread_events_key(thread_id), payload=thread_frame)],
+            )
+            > 0
+        )
+        return published_channel or published_thread
 
     def hold_for_tool(self, turn_id: str) -> TurnEgressState:
         """Transition a non-terminal turn into ``HOLDING_FOR_TOOL`` during tool execution."""
@@ -578,14 +602,13 @@ class EgressGate:
         expected_token: int,
         content: str | None = None,
         draft_id: str | None = None,
-        mentions: Sequence[str] = (),
+        to: Sequence[str] = (),
+        reply_to: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         attachments: Sequence[Mapping[str, Any]] | None = None,
-        origin: MessageOrigin = "automation",
-        causation_id: str | None = None,
-        correlation_id: str | None = None,
         idempotency_key: str | None = None,
-        when: DeliveryWhen = "now",
+        min_hop_count: int = 0,
+        namespace: str | None = None,
         auto_commit: bool = True,
         now: datetime | None = None,
     ) -> DeliveryResult:
@@ -635,13 +658,12 @@ class EgressGate:
             turn_id=turn_id,
             expected_token=expected_token,
             content=MessageContent(text=body_text, attachments=attachments or ()),
-            mentions=mentions,
+            to=to,
+            reply_to=reply_to,
             metadata=extra_meta,
-            origin=origin,
-            causation_id=causation_id,
-            correlation_id=correlation_id,
             idempotency_key=idempotency_key,
-            when=when,
+            min_hop_count=min_hop_count,
+            namespace=namespace,
             now=now,
         )
 
@@ -666,14 +688,13 @@ class EgressGate:
         turn_id: str,
         expected_token: int,
         content: str | MessageContent,
-        mentions: Sequence[str] = (),
+        to: Sequence[str] = (),
+        reply_to: str | None = None,
         attachments: Sequence[Mapping[str, Any]] | None = None,
         metadata: Mapping[str, Any] | None = None,
-        origin: MessageOrigin = "automation",
-        causation_id: str | None = None,
-        correlation_id: str | None = None,
         idempotency_key: str | None = None,
-        when: DeliveryWhen = "now",
+        min_hop_count: int = 0,
+        namespace: str | None = None,
         auto_commit: bool = True,
         now: datetime | None = None,
     ) -> DeliveryResult:
@@ -686,13 +707,12 @@ class EgressGate:
             turn_id=turn_id,
             expected_token=expected_token,
             content=_normalize_content(content, attachments),
-            mentions=mentions,
+            to=to,
+            reply_to=reply_to,
             metadata=metadata,
-            origin=origin,
-            causation_id=causation_id,
-            correlation_id=correlation_id,
             idempotency_key=idempotency_key,
-            when=when,
+            min_hop_count=min_hop_count,
+            namespace=namespace,
             now=now,
         )
         if auto_commit:
@@ -709,19 +729,33 @@ class EgressGate:
         turn_id: str,
         expected_token: int,
         content: str | MessageContent,
-        mentions: Sequence[str] = (),
+        to: Sequence[str] = (),
+        reply_to: str | None = None,
+        trigger_message: ChannelMessage | None = None,
         metadata: Mapping[str, Any] | None = None,
         attachments: Sequence[Mapping[str, Any]] | None = None,
-        origin: MessageOrigin = "automation",
-        causation_id: str | None = None,
-        correlation_id: str | None = None,
         idempotency_key: str | None = None,
-        when: DeliveryWhen = "now",
+        min_hop_count: int = 0,
+        namespace: str | None = None,
         auto_commit: bool = True,
         now: datetime | None = None,
     ) -> DeliveryResult:
-        """Persist the turn's final message, record transcript, and transition to ``FLUSHED``."""
+        """Persist the turn's final message, record transcript, and transition to ``FLUSHED``.
+
+        When ``reply_to`` is omitted, automatically sets ``reply_to =
+        trigger_message.message_id`` ONLY if ``trigger_message`` belongs to
+        ``target_channel_id`` and was authored by ``actor_kind == "user"``.
+        """
         self._ensure_not_terminal(turn_id, "commit chat message")
+        effective_reply_to = reply_to
+        if (
+            effective_reply_to is None
+            and trigger_message is not None
+            and trigger_message.channel_id == target_channel_id
+            and trigger_message.from_kind == "user"
+        ):
+            effective_reply_to = trigger_message.message_id
+
         result = await self._deliver_from_thread(
             session,
             target_channel_id=target_channel_id,
@@ -729,13 +763,12 @@ class EgressGate:
             turn_id=turn_id,
             expected_token=expected_token,
             content=_normalize_content(content, attachments),
-            mentions=mentions,
+            to=to,
+            reply_to=effective_reply_to,
             metadata=metadata,
-            origin=origin,
-            causation_id=causation_id,
-            correlation_id=correlation_id,
             idempotency_key=idempotency_key,
-            when=when,
+            min_hop_count=min_hop_count,
+            namespace=namespace,
             now=now,
         )
 
@@ -750,42 +783,43 @@ class EgressGate:
             await self.publish(result)
         return result
 
-    async def _broadcast_ephemeral_delta(
+    async def _broadcast_stream_control(
         self,
         *,
         thread_id: str,
         turn_id: str,
         channel_ids: Sequence[str],
-        delta: Mapping[str, Any],
+        kind: MemberDeltaKind,
+        reason: str,
     ) -> None:
-        delta_payload = dict(delta)
-        notifications: list[PostCommitNotification] = [
-            PostCommitNotification(
-                topic=thread_events_key(thread_id),
-                payload={
-                    "type": "ephemeral_delta",
-                    "thread_id": thread_id,
-                    "turn_id": turn_id,
-                    "part_index": 0,
-                    "delta": delta_payload,
-                },
-            )
-        ]
+        from_actor = ActorRef(kind="thread", id=thread_id)
+        from kaly.member.service import publish_channel_delta
+
         for cid in channel_ids:
-            notifications.append(
+            await publish_channel_delta(
+                self._redis,
+                channel_id=cid,
+                from_actor=from_actor,
+                stream_id=turn_id,
+                kind=kind,
+                reason=reason,
+                part_index=0,
+            )
+        await publish_notifications_best_effort(
+            self._redis,
+            [
                 PostCommitNotification(
-                    topic=channel_stream_key(cid),
+                    topic=thread_events_key(thread_id),
                     payload={
                         "type": "ephemeral_delta",
-                        "channel_id": cid,
                         "thread_id": thread_id,
                         "turn_id": turn_id,
                         "part_index": 0,
-                        "delta": delta_payload,
+                        "delta": {"kind": kind, "reason": reason},
                     },
                 )
-            )
-        await publish_notifications_best_effort(self._redis, notifications)
+            ],
+        )
 
     async def reset_draft(
         self,
@@ -794,17 +828,18 @@ class EgressGate:
         *,
         reason: str = "tool_call",
     ) -> None:
-        """Broadcast ``draft_reset`` to the Thread stream and every streamed Channel this turn."""
+        """Broadcast ``reset`` to the Thread stream and every streamed Channel this turn."""
         rec = self._turns.get(turn_id)
         streamed_channels = sorted(rec.streamed_channel_ids) if rec is not None else []
         if rec is not None:
             rec.streamed_channel_ids.clear()
 
-        await self._broadcast_ephemeral_delta(
+        await self._broadcast_stream_control(
             thread_id=thread_id,
             turn_id=turn_id,
             channel_ids=streamed_channels,
-            delta={"kind": "draft_reset", "reason": reason},
+            kind="reset",
+            reason=reason,
         )
 
     async def abort_turn(
@@ -813,7 +848,7 @@ class EgressGate:
         turn_id: str,
         reason: str = "aborted",
     ) -> TurnEgressState:
-        """Idempotently abort a non-flushed turn and broadcast ``turn_aborted`` deltas.
+        """Idempotently abort a non-flushed turn and broadcast ``abort`` deltas.
 
         Publishes to ``thread_events_key(thread_id)`` and every ``channel_id``
         recorded in ``_TurnRecord.streamed_channel_ids``.
@@ -834,11 +869,12 @@ class EgressGate:
         updated.staged_drafts.clear()
         updated.streamed_channel_ids.clear()
 
-        await self._broadcast_ephemeral_delta(
+        await self._broadcast_stream_control(
             thread_id=thread_id,
             turn_id=turn_id,
             channel_ids=streamed_channels,
-            delta={"kind": "turn_aborted", "reason": reason},
+            kind="abort",
+            reason=reason,
         )
         return TurnEgressState.ABORTED
 
@@ -851,33 +887,43 @@ class EgressGate:
         turn_id: str,
         expected_token: int,
         content: MessageContent,
-        mentions: Sequence[str],
+        to: Sequence[str],
+        reply_to: str | None,
         metadata: Mapping[str, Any] | None,
-        origin: MessageOrigin,
-        causation_id: str | None,
-        correlation_id: str | None,
         idempotency_key: str | None,
-        when: DeliveryWhen,
+        min_hop_count: int,
+        namespace: str | None,
         now: datetime | None,
     ) -> DeliveryResult:
-        merged_meta = dict(metadata) if metadata is not None else {}
-        merged_meta["turn_id"] = turn_id
+        effective_namespace = namespace
+        if effective_namespace is None:
+            effective_namespace = (
+                await session.execute(
+                    select(col(Thread.namespace)).where(col(Thread.thread_id) == thread_id)
+                )
+            ).scalar_one_or_none()
+            if effective_namespace is None:
+                raise NotFoundError(
+                    f"Thread '{thread_id}' not found", details={"thread_id": thread_id}
+                )
 
-        result = await self._router.deliver(
+        principal = MemberPrincipal(
+            namespace=effective_namespace,
+            actor_kind="thread",
+            actor_id=thread_id,
+        )
+        result = await self._member_service.send_message(
             session,
-            DeliverInput(
-                channel_id=target_channel_id,
-                from_actor=ActorRef(kind="thread", id=thread_id),
-                content=content,
-                origin=origin,
-                when=when,
-                idempotency_key=idempotency_key,
-                causation_id=causation_id,
-                correlation_id=correlation_id,
-                metadata=merged_meta,
-                mentions=mentions,
-                expected_thread_fencing=(thread_id, expected_token),
-            ),
+            principal,
+            channel_id=target_channel_id,
+            content=content,
+            to=to,
+            reply_to=reply_to,
+            stream_id=turn_id,
+            idempotency_key=idempotency_key,
+            metadata=metadata,
+            min_hop_count=min_hop_count,
+            expected_thread_fencing=(thread_id, expected_token),
             now=now,
         )
         if not result.created:
@@ -897,7 +943,8 @@ class EgressGate:
                 "channel_id": msg.channel_id,
                 "channel_message_id": msg.message_id,
                 "channel_seq": msg.seq,
-                "mentions": list(msg.mentions),
+                "to": list(msg.to_members),
+                "reply_to": msg.reply_to,
                 "text": msg.body_text,
                 "attachments": [dict(a) for a in msg.attachments_json],
             },
@@ -907,7 +954,7 @@ class EgressGate:
             build_thread_event_notifications(transcript_event, turn_id=turn_id)
         )
 
-        if result.blocked_threads:
+        if result.blocked_members:
             blocked_event = await repositories.append_thread_event(
                 session,
                 thread_id=thread_id,
@@ -917,7 +964,7 @@ class EgressGate:
                 causation_message_id=msg.message_id,
                 payload_json={
                     "channel_id": target_channel_id,
-                    "blocked_threads": [b.to_dict() for b in result.blocked_threads],
+                    "blocked_members": [b.to_dict() for b in result.blocked_members],
                 },
                 now=now,
             )
@@ -934,9 +981,8 @@ class EgressGate:
             message=result.message,
             created=result.created,
             deliveries=result.deliveries,
-            woken_thread_ids=result.woken_thread_ids,
-            blocked_threads=result.blocked_threads,
-            budget_hints=result.budget_hints,
+            woken_members=result.woken_members,
+            blocked_members=result.blocked_members,
             post_commit_events=(*result.post_commit_events, *extra_notifications),
         )
 

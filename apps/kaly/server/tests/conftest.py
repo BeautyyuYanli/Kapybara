@@ -3,7 +3,7 @@
 PostgreSQL-backed integration tests activate ONLY when
 ``KALY_TEST_DATABASE_URL`` is explicitly set (never falling back to
 ``KALY_DATABASE_URL`` so local developer databases cannot be truncated by
-accident). Before each PG test, all 14 ``kaly_*`` tables derived from
+accident). Before each PG test, all 16 ``kaly_*`` tables derived from
 ``target_metadata.sorted_tables`` are truncated with ``CASCADE``.
 """
 
@@ -51,7 +51,7 @@ def pg_url() -> str:
 
 @pytest_asyncio.fixture
 async def pg_database(pg_url: str) -> AsyncGenerator[Database]:
-    """Provide an initialized ``Database`` with all 14 tables freshly truncated."""
+    """Provide an initialized ``Database`` with all 16 tables freshly truncated."""
     db = Database.from_url(pg_url, pool_size=5, max_overflow=5)
     try:
         table_list = ", ".join(ALL_KALY_TABLES)

@@ -37,7 +37,7 @@ const existingRgId = ref(
 const namespace = ref("default");
 const creditLimit = ref("");
 const title = ref("");
-const dispatchPolicy = ref<DispatchPolicy>("mention_only");
+const dispatchPolicy = ref<DispatchPolicy>("targeted");
 const selectedAgentIds = ref<string[]>(
   props.activeAgents[0] ? [props.activeAgents[0].id] : [],
 );
@@ -118,7 +118,7 @@ async function handleSubmit(): Promise<void> {
 
     if (createdThreads.length === 1) {
       await kapyApi.patchChannel(channel.channel_id, {
-        default_responder: createdThreads[0].thread_id,
+        default_responder: `thread:${createdThreads[0].thread_id}`,
       });
     }
 
@@ -221,7 +221,7 @@ async function handleSubmit(): Promise<void> {
           class="select"
           data-testid="new-channel-policy-select"
         >
-          <option value="mention_only">mention_only</option>
+          <option value="targeted">targeted</option>
           <option value="moderator">moderator</option>
           <option value="broadcast">broadcast</option>
         </select>

@@ -10,6 +10,7 @@ Lifespan populates ``app.state`` with:
 - ``secret_manager`` (``SecretManager``)
 - ``repository`` (``KapyRepository``)
 - ``kaly_client`` (``KalyHTTPClient``)
+- ``member_http_client`` (pooled ``httpx.AsyncClient`` backing ``kaly_member.MemberClient``)
 - ``stream_relay`` (``KalyStreamRelay``)
 
 Centralized exception-to-HTTP mapping:
@@ -21,6 +22,10 @@ Centralized exception-to-HTTP mapping:
   (or ``code: "kaly_error"`` when upstream returned non-JSON)
 - ``KalyTransportError`` -> ``504`` (``code: "kaly_timeout"``) on
   timeout, or ``502`` (``code: "kaly_unavailable"``) otherwise
+- ``KalyMemberHTTPError`` -> upstream Member Plane status code + structured
+  ``{code, message, detail, details?}`` payload
+- ``KalyMemberTransportError`` -> ``504`` (``code: "kaly_timeout"``) on
+  ``httpx.TimeoutException`` cause, or ``502`` (``code: "kaly_unavailable"``)
 """
 
 from __future__ import annotations
@@ -32,10 +37,13 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+
+from kaly_member import KalyMemberHTTPError, KalyMemberTransportError
 
 from .api import (
     UnauthorizedError,
@@ -160,17 +168,48 @@ def _register_exception_handlers(app: FastAPI) -> None:
             content={"code": code, "detail": exc.message},
         )
 
+    @app.exception_handler(KalyMemberHTTPError)
+    async def _handle_kaly_member_http_error(
+        _request: Request, exc: KalyMemberHTTPError
+    ) -> JSONResponse:
+        payload: dict[str, Any] = {
+            "code": exc.code,
+            "message": exc.message,
+            "detail": exc.message,
+        }
+        if exc.details:
+            payload["details"] = exc.details
+        return JSONResponse(status_code=exc.status_code, content=payload)
+
+    @app.exception_handler(KalyMemberTransportError)
+    async def _handle_kaly_member_transport_error(
+        _request: Request, exc: KalyMemberTransportError
+    ) -> JSONResponse:
+        is_timeout = isinstance(exc.__cause__, httpx.TimeoutException)
+        status_code = (
+            status.HTTP_504_GATEWAY_TIMEOUT
+            if is_timeout
+            else status.HTTP_502_BAD_GATEWAY
+        )
+        code = "kaly_timeout" if is_timeout else "kaly_unavailable"
+        return JSONResponse(
+            status_code=status_code,
+            content={"code": code, "detail": str(exc)},
+        )
+
 
 def create_app(
     settings: KapySettings | None = None,
     *,
     kaly_client: KalyHTTPClient | None = None,
+    member_http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     """Create the Kapy FastAPI application with graceful resource lifecycle.
 
-    ``kaly_client`` may be injected (e.g. backed by ``httpx.MockTransport``)
-    for deterministic contract testing; lifespan closes only clients it created
-    and always disposes the async database engine on shutdown.
+    ``kaly_client`` and ``member_http_client`` may be injected (e.g. backed by
+    ``httpx.MockTransport``) for deterministic contract testing; lifespan closes
+    only clients it created and always disposes the async database engine on
+    shutdown.
     """
     resolved = settings or KapySettings()
 
@@ -196,11 +235,18 @@ def create_app(
             base_url=resolved.kaly_base_url,
             api_token=api_token,
         )
+        owns_member_http = member_http_client is None
+        pooled_member_http = member_http_client or httpx.AsyncClient(
+            base_url=va_client.base_url,
+            timeout=httpx.Timeout(va_client.timeout_seconds, connect=5.0),
+            transport=va_client.transport,
+        )
 
         app.state.secret_manager = secret_manager
         app.state.repository = repository
         app.state.kaly_client = va_client
         app.state.stream_relay = va_relay
+        app.state.member_http_client = pooled_member_http
 
         logger.info(
             "kapy_backend_started",
@@ -214,6 +260,8 @@ def create_app(
         try:
             yield
         finally:
+            if owns_member_http:
+                await pooled_member_http.aclose()
             if owns_client:
                 await va_client.aclose()
             await db_engine.dispose()

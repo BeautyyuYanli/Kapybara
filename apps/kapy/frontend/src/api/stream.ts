@@ -25,6 +25,7 @@
 import { reactive, ref, type Ref } from "vue";
 import { getWebToken, requireAuth } from "./auth";
 import type {
+  ActorRef,
   ClientStreamFrame,
   ServerStreamFrame,
   StreamEphemeralDeltaFrame,
@@ -58,8 +59,8 @@ export interface ExecutionStepRecord {
 
 export interface EphemeralDraft {
   key: string;
-  thread_id: string;
-  turn_id: string;
+  from: ActorRef;
+  stream_id: string;
   part_index: number;
   text: string;
 }
@@ -689,9 +690,10 @@ export class KapyStreamClient {
 
   /**
    * Clear streaming drafts replaced by a committed durable record.
-   * Prefers exact `turn_id` matching; when an envelope omits `turn_id`, falls back
-   * to matching the originating thread (`event.thread_id` or `from = { kind: "thread", id }`)
-   * so single-turn replies without explicit `turn_id` still dismiss their draft bubble.
+   * Prefers exact `stream_id` matching (falling back to `turn_id` on thread-target
+   * events); when an envelope omits `stream_id`, falls back to matching the
+   * originating member (`from.kind + from.id`) so replies without explicit
+   * `stream_id` still dismiss their draft bubble.
    */
   private clearMatchingEphemeralDrafts(
     entry: InternalSubscription,
@@ -701,23 +703,43 @@ export class KapyStreamClient {
       return;
     }
 
-    const turnId =
-      typeof event.turn_id === "string" && event.turn_id.trim() ? event.turn_id : null;
-    let threadId: string | null =
-      typeof event.thread_id === "string" && event.thread_id.trim() ? event.thread_id : null;
-    if (!threadId && event.from && typeof event.from === "object") {
+    const streamId =
+      typeof event.stream_id === "string" && event.stream_id.trim()
+        ? event.stream_id.trim()
+        : typeof event.turn_id === "string" && event.turn_id.trim()
+          ? event.turn_id.trim()
+          : null;
+
+    let fromKind: string | null = null;
+    let fromId: string | null = null;
+    if (event.from && typeof event.from === "object") {
       const fromRef = event.from as Record<string, unknown>;
-      if (fromRef.kind === "thread" && typeof fromRef.id === "string" && fromRef.id.trim()) {
-        threadId = fromRef.id;
+      if (
+        typeof fromRef.kind === "string" &&
+        fromRef.kind.trim() &&
+        typeof fromRef.id === "string" &&
+        fromRef.id.trim()
+      ) {
+        fromKind = fromRef.kind.trim();
+        fromId = fromRef.id.trim();
       }
+    } else if (typeof event.thread_id === "string" && event.thread_id.trim()) {
+      fromKind = "thread";
+      fromId = event.thread_id.trim();
     }
 
     let removedAny = false;
     for (const [key, draft] of entry.draftsByKey.entries()) {
-      if (turnId && draft.turn_id === turnId) {
+      if (streamId && draft.stream_id === streamId) {
         entry.draftsByKey.delete(key);
         removedAny = true;
-      } else if (!turnId && threadId && draft.thread_id === threadId) {
+      } else if (
+        !streamId &&
+        fromKind &&
+        fromId &&
+        draft.from.kind === fromKind &&
+        draft.from.id === fromId
+      ) {
         entry.draftsByKey.delete(key);
         removedAny = true;
       }
@@ -773,7 +795,53 @@ export class KapyStreamClient {
       return;
     }
 
-    const draftKey = `${frame.thread_id}:${frame.turn_id}:${frame.part_index}`;
+    const streamId =
+      typeof frame.stream_id === "string" && frame.stream_id.trim()
+        ? frame.stream_id.trim()
+        : typeof frame.turn_id === "string" && frame.turn_id.trim()
+          ? frame.turn_id.trim()
+          : "";
+    const partIndex = typeof frame.part_index === "number" ? frame.part_index : 0;
+    const draftKey = `${streamId}:${partIndex}`;
+
+    const deltaKind =
+      frame.delta && typeof frame.delta === "object" && typeof frame.delta.kind === "string"
+        ? frame.delta.kind
+        : "text_delta";
+
+    if (deltaKind === "reset" || deltaKind === "abort") {
+      let removed = false;
+      if (streamId) {
+        for (const [key, draft] of entry.draftsByKey.entries()) {
+          if (draft.stream_id === streamId) {
+            entry.draftsByKey.delete(key);
+            removed = true;
+          }
+        }
+      } else if (entry.draftsByKey.delete(draftKey)) {
+        removed = true;
+      }
+      if (removed) {
+        entry.state.ephemeralDrafts = Array.from(entry.draftsByKey.values());
+      }
+      return;
+    }
+
+    const fromRef: ActorRef =
+      frame.from && typeof frame.from === "object" && frame.from.kind && frame.from.id
+        ? {
+            kind: frame.from.kind,
+            id: frame.from.id,
+            ...(frame.from.display_name ? { display_name: frame.from.display_name } : {}),
+          }
+        : {
+            kind: "thread",
+            id:
+              typeof frame.thread_id === "string" && frame.thread_id.trim()
+                ? frame.thread_id.trim()
+                : "unknown",
+          };
+
     const chunk = extractDeltaText(frame.delta);
     const existing = entry.draftsByKey.get(draftKey);
     if (existing) {
@@ -781,9 +849,9 @@ export class KapyStreamClient {
     } else {
       entry.draftsByKey.set(draftKey, {
         key: draftKey,
-        thread_id: frame.thread_id,
-        turn_id: frame.turn_id,
-        part_index: frame.part_index,
+        from: fromRef,
+        stream_id: streamId,
+        part_index: partIndex,
         text: chunk,
       });
     }

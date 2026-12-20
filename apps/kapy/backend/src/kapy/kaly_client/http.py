@@ -124,12 +124,30 @@ class KalyHTTPClient:
         headers: dict[str, str] = {}
         if api_token:
             headers["Authorization"] = f"Bearer {api_token}"
+        self._base_url = base_url.rstrip("/")
+        self._timeout_seconds = timeout_seconds
+        self._transport = transport
         self._client = httpx.AsyncClient(
-            base_url=base_url.rstrip("/"),
+            base_url=self._base_url,
             headers=headers,
             timeout=httpx.Timeout(timeout_seconds, connect=5.0),
             transport=transport,
         )
+
+    @property
+    def base_url(self) -> str:
+        """Normalized Kaly Gateway base URL."""
+        return self._base_url
+
+    @property
+    def timeout_seconds(self) -> float:
+        """Configured request timeout in seconds."""
+        return self._timeout_seconds
+
+    @property
+    def transport(self) -> httpx.AsyncBaseTransport | None:
+        """Optional injected transport (e.g. ``httpx.MockTransport`` for tests)."""
+        return self._transport
 
     async def aclose(self) -> None:
         """Close the underlying pooled ``httpx.AsyncClient``."""
@@ -295,29 +313,22 @@ class KalyHTTPClient:
             params=[("actor_kind", actor_kind), ("actor_id", actor_id)],
         )
 
-    async def deliver_channel_message(self, channel_id: str, payload: Mapping[str, Any]) -> Any:
-        return await self._request_json(
-            "POST",
-            f"/v3/channels/{_seg(channel_id)}/deliver",
-            json_body=payload,
-        )
-
     async def list_channel_messages(
         self,
         channel_id: str,
         *,
         after_seq: int | None = None,
         limit: int | None = None,
-        mentioned_actor: str | None = None,
+        target_member: str | None = None,
     ) -> Any:
-        """Fetch committed channel messages by monotonic ``seq`` with optional mention filter."""
+        """Fetch committed channel messages by monotonic ``seq`` with optional member filter."""
         params: list[tuple[str, str]] = []
         if after_seq is not None:
             params.append(("after_seq", str(after_seq)))
         if limit is not None:
             params.append(("limit", str(limit)))
-        if mentioned_actor:
-            params.append(("mentioned_actor", mentioned_actor))
+        if target_member:
+            params.append(("target_member", target_member))
         return await self._request_json(
             "GET",
             f"/v3/channels/{_seg(channel_id)}/messages",

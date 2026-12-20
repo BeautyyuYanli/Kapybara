@@ -149,6 +149,8 @@ services:
       <<: *kaly-common-env
       KALY_MODE: gateway
       KALY_API_TOKEN: ${KALY_API_TOKEN:?Run ./deploy/scripts/init-env.sh first}
+      KALY_MEMBER_SIGNING_SECRET: ${KALY_MEMBER_SIGNING_SECRET:-}
+      KALY_MEMBER_CALLBACK_ALLOWED_HOSTS: ${KALY_MEMBER_CALLBACK_ALLOWED_HOSTS:-}
     volumes:
       - kaly_artifacts_data:/var/lib/kaly/artifacts
     networks:
@@ -190,6 +192,8 @@ services:
       KALY_MACHINE_OAR_SESSIONS_ROOT: /var/lib/kaly/harness-sessions
       KAPY_INTEGRATION_BASE_URL: http://kapy-backend:8001
       KAPY_INTEGRATION_INTERNAL_TOKEN: ${KAPY_INTERNAL_TOKEN:?Run ./deploy/scripts/init-env.sh first}
+      KALY_MEMBER_WEBHOOK_SECRET: ${KALY_MEMBER_WEBHOOK_SECRET:-}
+      KALY_MEMBER_CALLBACK_ALLOWED_HOSTS: ${KALY_MEMBER_CALLBACK_ALLOWED_HOSTS:-}
     group_add:
       - "${DOCKER_GID:-0}"
     volumes:

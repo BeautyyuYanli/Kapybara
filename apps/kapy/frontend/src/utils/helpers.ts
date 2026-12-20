@@ -188,11 +188,11 @@ export async function hydrateChannelThreads(
  *
  * Matching contract (shared by `MessageTimeline.vue` and `ChannelsView.vue`):
  * - When `step.turn_id` is non-empty, match strictly by reverse-scanning `messages`
- *   for `msg.turn_id === step.turn_id`. If no reply for that turn is committed yet,
+ *   for `msg.stream_id === step.turn_id`. If no reply for that stream is committed yet,
  *   classify the step as `inFlight` — never falling back to `causation_message_id`
- *   (which identifies the already-committed triggering user prompt).
+ *   (which identifies the already-committed triggering prompt).
  * - Only when `step.turn_id` is absent/empty and `step.causation_message_id` is
- *   present, reverse-scan `messages` for a reply with `msg.causation_id === step.causation_message_id`
+ *   present, reverse-scan `messages` for a reply with `msg.reply_to === step.causation_message_id`
  *   (never attaching steps onto the triggering prompt's `msg.message_id`).
  */
 export function assignExecutionSteps(
@@ -211,7 +211,7 @@ export function assignExecutionSteps(
 
     if (turnId) {
       for (let i = messages.length - 1; i >= 0; i -= 1) {
-        if (messages[i].turn_id === turnId) {
+        if (messages[i].stream_id === turnId) {
           targetMsg = messages[i];
           break;
         }
@@ -219,7 +219,7 @@ export function assignExecutionSteps(
     } else if (step.causation_message_id?.trim()) {
       const causeId = step.causation_message_id.trim();
       for (let i = messages.length - 1; i >= 0; i -= 1) {
-        if (messages[i].causation_id === causeId) {
+        if (messages[i].reply_to === causeId) {
           targetMsg = messages[i];
           break;
         }

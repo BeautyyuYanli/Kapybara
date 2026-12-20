@@ -243,7 +243,7 @@ export interface ResourceGroupRetireRequest {
 }
 
 export type ChannelStatus = "active" | "archived";
-export type DispatchPolicy = "mention_only" | "moderator" | "broadcast";
+export type DispatchPolicy = "targeted" | "moderator" | "broadcast";
 export type ChannelMemberRole = "member" | "moderator" | "observer";
 
 export interface ChannelMember {
@@ -302,9 +302,6 @@ export interface ResourceGroupThreadsResponse {
   threads: Thread[];
 }
 
-export type MessageOrigin = "user" | "notification" | "automation";
-export type DeliveryWhen = "now" | "after_turn" | "when_idle" | "interrupt";
-
 export interface ActorRef {
   kind: string;
   id: string;
@@ -333,33 +330,27 @@ export interface MessageEnvelope {
   seq: number;
   channel_id: string;
   from: ActorRef;
-  mentions: string[];
-  origin: MessageOrigin;
-  causation_id?: string | null;
-  correlation_id?: string | null;
-  turn_id?: string | null;
+  to: string[];
+  reply_to?: string | null;
+  stream_id?: string | null;
+  hop_count?: number;
+  woken_members: string[];
   created_at?: string;
   content: MessageContent;
+  metadata?: Record<string, unknown>;
+  idempotency_key?: string | null;
 }
 
 export interface ChannelDeliverRequest {
-  idempotency_key: string;
-  input_id: string;
-  from: ActorRef;
-  origin: MessageOrigin;
-  when: DeliveryWhen;
-  causation_id?: string | null;
-  correlation_id?: string | null;
-  /** Canonical `"kind:id"` strings (or bare thread IDs normalized by Kaly) persisted on the message. */
-  mentions?: string[];
-  content: MessageContent;
+  idempotency_key?: string | null;
+  from?: ActorRef | string;
+  /** Canonical `"kind:id"` member addresses explicitly targeted by this message. */
+  to?: string[];
+  reply_to?: string | null;
+  stream_id?: string | null;
+  display_name?: string | null;
+  content: MessageContent | string;
   metadata?: Record<string, unknown>;
-}
-
-export interface BlockedThreadRecord {
-  thread_id: string;
-  reason: string;
-  remaining_credits: number | null;
 }
 
 export interface ChannelDeliverResponse {
@@ -368,10 +359,7 @@ export interface ChannelDeliverResponse {
   channel_id?: string;
   seq?: number;
   created?: boolean;
-  woken_thread_ids?: string[];
-  delivery_ids?: string[];
-  blocked_threads?: BlockedThreadRecord[];
-  budget_hints?: Record<string, unknown>;
+  woken_members?: string[];
   [key: string]: unknown;
 }
 
@@ -462,7 +450,7 @@ export interface ThreadCancelRequest {
 }
 
 export interface ThreadWithdrawRequest {
-  input_id: string;
+  message_id: string;
 }
 
 export interface ThreadArchiveRequest {
@@ -678,13 +666,13 @@ export interface SnapshotResponse {
 
 /**
  * Full-text message search payload scoped by `resource_group_ids` / `channel_ids`
- * with optional canonical `"kind:id"` `mentioned_actor` filtering.
+ * with optional canonical `"kind:id"` `target_member` filtering.
  */
 export interface MessageSearchRequest {
   query: string;
   resource_group_ids?: string[];
   channel_ids?: string[];
-  mentioned_actor?: string;
+  target_member?: string;
   limit?: number;
 }
 
@@ -788,13 +776,23 @@ export interface StreamExecutionStepFrame {
   event: Record<string, unknown>;
 }
 
+export interface EphemeralDeltaPayload {
+  kind?: "text_delta" | "reset" | "abort" | "thinking_delta" | string;
+  text?: string;
+  reason?: string;
+  [key: string]: unknown;
+}
+
 export interface StreamEphemeralDeltaFrame {
   type: "ephemeral_delta";
   sub_id: string;
-  thread_id: string;
-  turn_id: string;
+  channel_id?: string;
+  from?: ActorRef;
+  stream_id?: string;
+  thread_id?: string;
+  turn_id?: string;
   part_index: number;
-  delta: string | Record<string, unknown>;
+  delta: string | EphemeralDeltaPayload;
 }
 
 export interface StreamErrorFrame {

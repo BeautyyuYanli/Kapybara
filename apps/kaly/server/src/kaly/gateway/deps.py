@@ -1,14 +1,16 @@
 """Dependency container, FastAPI dependency helpers, and post-commit fan-out helpers.
 
 ``GatewayDependencies`` bundles the stateless resources required by all HTTP
-``/v3/*`` routes and ``WS /v3/stream``. It avoids reading environment variables
-implicitly so multi-app tests and Wave 3 ``app.py`` wiring stay explicit and
+Control Plane (``/v3/*``), Member Plane (``/v3/member/*``), ``WS /v3/stream``,
+and full-duplex ``WS /v3/member/stream`` routes. It avoids reading environment
+variables implicitly so multi-app tests and ``app.py`` wiring stay explicit and
 isolated.
 
 Shared post-commit helpers (``publish_cancel_nudges``,
-``publish_subscription_control``, ``best_effort_retire_machines``) centralize
-Redis control fan-out and Worker-GC-backed retirement dispatch so route modules
-do not duplicate best-effort error handling.
+``publish_subscription_control``, ``publish_membership_changed``,
+``best_effort_retire_machines``) centralize Redis control fan-out and
+Worker-GC-backed retirement dispatch so route modules do not duplicate
+best-effort error handling.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import HTTPConnection
 
 from kaly.egress.router import MessageRouter
+from kaly.member.service import ChannelMemberService
+from kaly.member.tokens import derive_member_signing_key
 from kaly.spi.plumbing import KalyMetrics
 from kaly.spi.protocols import ArtifactStore
 from kaly.storage.db import Database
@@ -30,6 +34,7 @@ from kaly.storage.models import Machine
 from kaly.storage.redis import (
     RedisClient,
     channel_stream_key,
+    member_control_key,
     thread_control_key,
     thread_events_key,
 )
@@ -124,6 +129,29 @@ async def publish_subscription_control(
         )
 
 
+async def publish_membership_changed(
+    redis: RedisClient,
+    *,
+    namespace: str,
+    channel_id: str,
+    action: Literal["joined", "left"],
+    members: Sequence[tuple[str, str]],
+) -> None:
+    """Publish post-commit ``membership_changed`` frames to affected non-thread members."""
+    for actor_kind, actor_id in members:
+        if actor_kind == "thread":
+            continue
+        await safe_publish_json(
+            redis,
+            member_control_key(namespace, actor_kind, actor_id),
+            {
+                "type": "membership_changed",
+                "action": action,
+                "channel_id": channel_id,
+            },
+        )
+
+
 async def publish_keep_awake_cancel(
     redis: RedisClient,
     machine_ids: Sequence[str],
@@ -214,11 +242,16 @@ class GatewayDependencies:
         redis: RedisClient,
         *,
         message_router: MessageRouter | None = None,
+        member_service: ChannelMemberService | None = None,
         machine_dispatcher: MachineCommandDispatcher | None = None,
         artifact_store: ArtifactStore | None = None,
         metrics: KalyMetrics | None = None,
         stream_registry: GatewayStreamRegistry | None = None,
         api_token: str | None = None,
+        member_signing_secret: str | None = None,
+        member_token_max_ttl_seconds: int = 86400,
+        member_callback_allowed_hosts: Sequence[str] | None = None,
+        member_ws_writable_cache_ttl_seconds: float = 5.0,
         mode: str = "gateway",
         integration: str = "standalone",
         max_keep_awake_seconds: int = 3600,
@@ -235,6 +268,15 @@ class GatewayDependencies:
         self.message_router: MessageRouter = (
             message_router if message_router is not None else MessageRouter(redis)
         )
+        self.member_service: ChannelMemberService = (
+            member_service
+            if member_service is not None
+            else ChannelMemberService(
+                router=self.message_router,
+                redis=redis,
+                callback_allowed_hosts=member_callback_allowed_hosts,
+            )
+        )
         self.machine_dispatcher: MachineCommandDispatcher = (
             machine_dispatcher
             if machine_dispatcher is not None
@@ -248,6 +290,14 @@ class GatewayDependencies:
             else GatewayStreamRegistry(metrics=self.metrics)
         )
         self.api_token: str | None = api_token
+        self.member_signing_key: bytes = derive_member_signing_key(
+            member_signing_secret=member_signing_secret,
+            api_token=api_token,
+        )
+        self.member_token_max_ttl_seconds: int = max(1, member_token_max_ttl_seconds)
+        self.member_ws_writable_cache_ttl_seconds: float = max(
+            0.0, member_ws_writable_cache_ttl_seconds
+        )
         self.mode: str = mode
         self.integration: str = integration
         self.max_keep_awake_seconds: int = max_keep_awake_seconds
@@ -298,6 +348,7 @@ __all__ = [
     "get_gateway_deps",
     "publish_cancel_nudges",
     "publish_keep_awake_cancel",
+    "publish_membership_changed",
     "publish_subscription_control",
     "resource_group_control_key",
     "safe_publish_json",

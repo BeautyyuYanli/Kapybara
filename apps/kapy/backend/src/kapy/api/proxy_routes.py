@@ -1,7 +1,9 @@
 """Frontend Kaly API v3 proxy routes (``/api/*``) and ``WS /api/stream``.
 
-HTTP routes forward JSON and raw binary payloads directly to
-``KalyHTTPClient`` without duplicating Kaly runtime schemas.
+Control Plane HTTP routes forward JSON and raw binary payloads directly to
+``KalyHTTPClient``, while ``POST /api/channels/{channel_id}/deliver`` delegates
+through ``kaly_member.MemberClient`` (Control Plane on-behalf-of headers) to
+Kaly's Member Plane ``POST /v3/member/channels/{channel_id}/messages``.
 
 Local bookmark synchronization side effects:
 - ``POST /api/channels`` strips and validates optional ``title`` (``<= 255``
@@ -23,8 +25,11 @@ import json
 from collections.abc import Mapping
 from typing import Annotated, Any
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, status
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from kaly_member import MemberClient, MemberCredentials
 from kapy.config import KapySettings
 from kapy.kaly_client import (
     KalyHTTPClient,
@@ -35,7 +40,7 @@ from kapy.kaly_client import (
 from kapy.storage import KapyRepository
 
 from .auth import authenticate_websocket, require_web_auth
-from .deps import get_kaly_client, get_repository
+from .deps import get_kaly_client, get_member_http_client, get_repository, get_settings
 
 _MAX_BOOKMARK_TITLE_LENGTH = 255
 
@@ -264,13 +269,147 @@ async def delete_channel_member(
     )
 
 
+class _DeliverFromObject(BaseModel):
+    """Structured ``from`` sender object accepted by ``POST /api/channels/{id}/deliver``."""
+
+    kind: str
+    id: str
+    display_name: str | None = None
+
+    @field_validator("kind")
+    @classmethod
+    def _validate_kind(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or ":" in cleaned:
+            raise ValueError("'from.kind' must be a non-empty string without ':'")
+        return cleaned
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("'from.id' must be a non-empty string")
+        return cleaned
+
+    @field_validator("display_name")
+    @classmethod
+    def _normalize_display_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class _DeliverChannelMessageBody(BaseModel):
+    """Pydantic v2 validator for ``POST /api/channels/{channel_id}/deliver``."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    from_actor: _DeliverFromObject | str | None = Field(default=None, alias="from")
+    display_name: str | None = None
+    namespace: str = "default"
+    content: str | dict[str, Any] = ""
+    to: list[str] = Field(default_factory=list)
+    reply_to: str | None = None
+    stream_id: str | None = None
+    idempotency_key: str | None = None
+    metadata: dict[str, Any] | None = None
+
+    @field_validator("from_actor")
+    @classmethod
+    def _validate_from_string(
+        cls, value: _DeliverFromObject | str | None
+    ) -> _DeliverFromObject | None:
+        if value is None or isinstance(value, _DeliverFromObject):
+            return value
+        kind, sep, aid = value.strip().partition(":")
+        if not sep or not kind.strip() or not aid.strip():
+            raise ValueError("'from' string must use '<actor_kind>:<actor_id>' format")
+        return _DeliverFromObject(kind=kind.strip(), id=aid.strip())
+
+    @field_validator("to", mode="before")
+    @classmethod
+    def _coerce_none_to(cls, value: Any) -> Any:
+        return [] if value is None else value
+
+    @field_validator("namespace")
+    @classmethod
+    def _normalize_namespace(cls, value: str) -> str:
+        cleaned = value.strip()
+        return cleaned or "default"
+
+    @field_validator("display_name", "reply_to", "stream_id", "idempotency_key")
+    @classmethod
+    def _strip_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    def resolved_identity(self) -> tuple[str, str, str | None, str]:
+        """Return ``(actor_kind, actor_id, display_name, namespace)``."""
+        if isinstance(self.from_actor, _DeliverFromObject):
+            kind = self.from_actor.kind
+            aid = self.from_actor.id
+            dn = self.display_name or self.from_actor.display_name
+        else:
+            kind = "user"
+            aid = "chat_user"
+            dn = self.display_name
+        return kind, aid, dn, self.namespace
+
+
 @http_router.post("/channels/{channel_id}/deliver")
 async def deliver_channel_message(
     channel_id: str,
     payload: JsonObjectBody,
-    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+    settings: Annotated[KapySettings, Depends(get_settings)],
+    member_http_client: Annotated[httpx.AsyncClient, Depends(get_member_http_client)],
 ) -> Any:
-    return await client.deliver_channel_message(channel_id, payload)
+    """Commit a structured Channel message through Kaly's Member Plane via ``kaly_member``."""
+    try:
+        parsed = _DeliverChannelMessageBody.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "validation_error",
+                "message": "Invalid channel deliver payload",
+                "errors": exc.errors(include_context=False),
+            },
+        ) from exc
+
+    actor_kind, actor_id, display_name, namespace = parsed.resolved_identity()
+    api_token = (
+        settings.kaly_api_token.get_secret_value()
+        if settings.kaly_api_token is not None
+        else None
+    )
+    creds = MemberCredentials.on_behalf_of(
+        api_token=api_token,
+        actor_kind=actor_kind,
+        actor_id=actor_id,
+        namespace=namespace,
+        display_name=display_name,
+    )
+    member_client = MemberClient(
+        base_url=settings.kaly_base_url,
+        credentials=creds,
+        timeout=settings.kaly_timeout_seconds,
+        http_client=member_http_client,
+    )
+    response = await member_client.send_message(
+        channel_id,
+        parsed.content,
+        to=parsed.to,
+        reply_to=parsed.reply_to,
+        stream_id=parsed.stream_id,
+        display_name=display_name,
+        idempotency_key=parsed.idempotency_key,
+        metadata=parsed.metadata,
+    )
+    return response.model_dump(by_alias=True)
 
 
 @http_router.get("/channels/{channel_id}/messages")
@@ -279,13 +418,13 @@ async def list_channel_messages(
     client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
     after_seq: Annotated[int | None, Query()] = None,
     limit: Annotated[int | None, Query()] = None,
-    mentioned_actor: Annotated[str | None, Query()] = None,
+    target_member: Annotated[str | None, Query()] = None,
 ) -> Any:
     return await client.list_channel_messages(
         channel_id,
         after_seq=after_seq,
         limit=limit,
-        mentioned_actor=mentioned_actor,
+        target_member=target_member,
     )
 
 

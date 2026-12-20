@@ -5,11 +5,11 @@
  * Orchestrates:
  * - Left sidebar: ResourceGroup filter, thin durable bookmarks with inline rename/remove,
  *   "+ New Channel" (`ChannelCreateModal`), and scoped Quick Message Search.
- * - Top strip: `ResourceGroupBar` + Channel metadata/dispatch policy/archive/Machines link.
+ * - Top strip: `ResourceGroupBar` + Channel metadata/dispatch policy/default responder/archive/Machines link.
  * - Center pane: Live multiplexed `WS /api/stream` subscription driving `MessageTimeline`
- *   with `mentioned_actor` filtering, plus Composer with `@<agent>` mention chips, `when`
- *   timing (`now | after_turn | when_idle | interrupt`), input `withdraw` tracked from
- *   `woken_thread_ids`, running/streaming-turn `cancel` (`cooperative` / `force`), and
+ *   with `target_member` filtering, plus Composer with structured `to` recipient chips,
+ *   quote-reply (`reply_to`) selection, `message_id`-based Thread `withdraw` tracked from
+ *   `woken_members`, running/streaming-turn `cancel` (`cooperative` / `force`), and
  *   "+ Add Member" (`AddMemberModal`).
  * - Right drawer: Collapsible `ThreadInspector` kept fresh via debounced stream/delivery refreshes.
  */
@@ -20,10 +20,8 @@ import { formatApiError, kapyApi } from "../api/http";
 import { kapyStream, type SubscriptionState } from "../api/stream";
 import type {
   AgentResponse,
-  BlockedThreadRecord,
   BookmarkResponse,
   Channel,
-  DeliveryWhen,
   DispatchPolicy,
   MessageEnvelope,
   ResourceGroup,
@@ -66,10 +64,10 @@ const pageError = ref<string | null>(null);
 const editingBookmarkId = ref<string | null>(null);
 const editingBookmarkTitle = ref("");
 
-// Quick search & timeline mention filter state
+// Quick search & timeline target_member filter state
 const searchQuery = ref("");
-const searchMentionedActor = ref("");
-const timelineMentionFilter = ref("");
+const searchTargetMember = ref("");
+const timelineTargetFilter = ref("");
 const searchResults = ref<MessageEnvelope[]>([]);
 const searching = ref(false);
 const searchError = ref<string | null>(null);
@@ -77,12 +75,11 @@ const searchPerformed = ref(false);
 
 // Composer state
 const composerText = ref("");
-const selectedMentions = ref<string[]>([]);
-const deliveryWhen = ref<DeliveryWhen>("now");
+const selectedRecipients = ref<string[]>([]);
+const replyingTo = ref<MessageEnvelope | null>(null);
 const sending = ref(false);
 const composerError = ref<string | null>(null);
-const blockedThreadsNotice = ref<BlockedThreadRecord[]>([]);
-const recentInputByThread = reactive<Record<string, string>>({});
+const recentMessageByThread = reactive<Record<string, string>>({});
 const cancelling = ref(false);
 
 // Modals & Archive confirmation
@@ -153,10 +150,10 @@ const isReadOnly = computed(
     activeSubState.value?.error?.code === "retired",
 );
 
-const mentionableActors = computed<Array<{ value: string; label: string }>>(() => {
+const targetableActors = computed<Array<{ value: string; label: string }>>(() => {
   const seen = new Set<string>();
   const options: Array<{ value: string; label: string }> = [
-    { value: "user:chat_user", label: "@chat_user (user:chat_user)" },
+    { value: "user:chat_user", label: "chat_user (user:chat_user)" },
   ];
   seen.add("user:chat_user");
 
@@ -170,7 +167,46 @@ const mentionableActors = computed<Array<{ value: string; label: string }>>(() =
       member.actor_kind === "thread" ? agentNamesByThreadId.value[member.actor_id] : undefined;
     options.push({
       value: canonical,
-      label: agentName ? `@${agentName} (${canonical})` : `@${canonical}`,
+      label: agentName ? `${agentName} (${canonical})` : canonical,
+    });
+  }
+  return options;
+});
+
+/** Selectable non-self channel members for structured `to` chips and `default_responder`. */
+const composerRecipientOptions = computed<Array<{ value: string; label: string }>>(() => {
+  const seen = new Set<string>();
+  const options: Array<{ value: string; label: string }> = [];
+  const archivedThreadIds = new Set(
+    activeThreads.value.filter((th) => th.status === "archived").map((th) => th.thread_id),
+  );
+
+  for (const member of activeChannel.value?.members ?? []) {
+    const canonical = `${member.actor_kind}:${member.actor_id}`;
+    if (canonical === "user:chat_user" || seen.has(canonical)) {
+      continue;
+    }
+    if (member.actor_kind === "thread" && archivedThreadIds.has(member.actor_id)) {
+      continue;
+    }
+    seen.add(canonical);
+    const agentName =
+      member.actor_kind === "thread" ? agentNamesByThreadId.value[member.actor_id] : undefined;
+    options.push({
+      value: canonical,
+      label: agentName ? `${agentName}` : canonical,
+    });
+  }
+
+  for (const th of activeMemberThreads.value) {
+    const canonical = `thread:${th.thread_id}`;
+    if (seen.has(canonical)) {
+      continue;
+    }
+    seen.add(canonical);
+    options.push({
+      value: canonical,
+      label: agentNamesByThreadId.value[th.thread_id] || canonical,
     });
   }
   return options;
@@ -180,40 +216,48 @@ const timelineMessages = computed<MessageEnvelope[]>(() => {
   const records = activeSubState.value?.records ?? [];
   return records.map((rec) => {
     const ev = rec.event as Partial<MessageEnvelope>;
-    const rawMentions = Array.isArray(ev.mentions)
-      ? ev.mentions.filter((m): m is string => typeof m === "string")
+    const rawTo = Array.isArray(ev.to)
+      ? ev.to.filter((m): m is string => typeof m === "string")
+      : [];
+    const rawWoken = Array.isArray(ev.woken_members)
+      ? ev.woken_members.filter((m): m is string => typeof m === "string")
       : [];
     return {
       message_id: ev.message_id ?? `seq_${rec.seq}`,
       seq: typeof ev.seq === "number" ? ev.seq : rec.seq,
       channel_id: ev.channel_id ?? activeChannelId.value ?? "",
       from: ev.from ?? { kind: "user", id: "unknown" },
-      mentions: rawMentions,
-      origin: ev.origin ?? "user",
-      causation_id: ev.causation_id ?? null,
-      correlation_id: ev.correlation_id ?? null,
-      turn_id: ev.turn_id ?? null,
+      to: rawTo,
+      reply_to: ev.reply_to ?? null,
+      stream_id: ev.stream_id ?? null,
+      hop_count: typeof ev.hop_count === "number" ? ev.hop_count : 0,
+      woken_members: rawWoken,
       created_at: ev.created_at,
       content:
         ev.content && typeof ev.content === "object"
           ? ev.content
           : { text: typeof ev.content === "string" ? ev.content : "" },
+      metadata: ev.metadata,
+      idempotency_key: ev.idempotency_key ?? null,
     };
   });
 });
 
 const visibleTimelineMessages = computed<MessageEnvelope[]>(() => {
-  const filter = timelineMentionFilter.value.trim();
+  const filter = timelineTargetFilter.value.trim();
   if (!filter) {
     return timelineMessages.value;
   }
-  return timelineMessages.value.filter((msg) => msg.mentions.includes(filter));
+  return timelineMessages.value.filter(
+    (msg) => msg.to.includes(filter) || msg.woken_members.includes(filter),
+  );
 });
 
 /**
- * Thread IDs with active live streaming signals (`ephemeralDrafts` or in-flight
- * `executionSteps` from `assignExecutionSteps`) so Cancel / Force Stop controls
- * appear immediately in multi-agent channels before `GET /api/threads/{id}` refreshes.
+ * Thread IDs with active live streaming signals (`ephemeralDrafts` from
+ * `from.kind === "thread"` or in-flight `executionSteps` from `assignExecutionSteps`)
+ * so Cancel / Force Stop controls appear immediately in multi-agent channels before
+ * `GET /api/threads/{id}` refreshes.
  */
 const streamingThreadIds = computed(() => {
   const sub = activeSubState.value;
@@ -222,8 +266,8 @@ const streamingThreadIds = computed(() => {
   }
   const ids = new Set<string>();
   for (const draft of sub.ephemeralDrafts) {
-    if (draft.thread_id) {
-      ids.add(draft.thread_id);
+    if (draft.from.kind === "thread" && draft.from.id) {
+      ids.add(draft.from.id);
     }
   }
   const { inFlight } = assignExecutionSteps(timelineMessages.value, sub.executionSteps);
@@ -249,9 +293,9 @@ function clearThreadRefreshTimer(): void {
   }
 }
 
-function clearRecentInputs(): void {
-  for (const key of Object.keys(recentInputByThread)) {
-    delete recentInputByThread[key];
+function clearRecentMessages(): void {
+  for (const key of Object.keys(recentMessageByThread)) {
+    delete recentMessageByThread[key];
   }
 }
 
@@ -264,12 +308,12 @@ function resetChannelViewState(): void {
   showAddMemberModal.value = false;
   mobileChannelActionsOpen.value = false;
   composerText.value = "";
-  selectedMentions.value = [];
-  timelineMentionFilter.value = "";
+  selectedRecipients.value = [];
+  replyingTo.value = null;
+  timelineTargetFilter.value = "";
   composerError.value = null;
-  blockedThreadsNotice.value = [];
   pageError.value = null;
-  clearRecentInputs();
+  clearRecentMessages();
 }
 
 function selectChannelBookmark(channelId: string): void {
@@ -525,6 +569,23 @@ async function handleDispatchPolicyChange(event: Event): Promise<void> {
   }
 }
 
+async function handleDefaultResponderChange(event: Event): Promise<void> {
+  if (!activeChannel.value) {
+    return;
+  }
+  const selectEl = event.target as HTMLSelectElement;
+  const previousResponder = activeChannel.value.default_responder ?? "";
+  const nextValue = selectEl.value.trim();
+  try {
+    activeChannel.value = await kapyApi.patchChannel(activeChannel.value.channel_id, {
+      default_responder: nextValue || null,
+    });
+  } catch (err) {
+    selectEl.value = previousResponder;
+    pageError.value = formatApiError(err, "Failed to update default responder");
+  }
+}
+
 async function confirmArchiveChannel(): Promise<void> {
   if (!activeChannel.value) {
     return;
@@ -572,14 +633,14 @@ async function runMessageSearch(): Promise<void> {
       return;
     }
 
-    const mentionedActor = searchMentionedActor.value.trim();
+    const targetMember = searchTargetMember.value.trim();
     searchResults.value = await kapyApi.searchMessages({
       query: q,
       ...(rgScope ? { resource_group_ids: rgScope } : {}),
       ...(channelScope && selectedRgFilter.value === "all"
         ? { channel_ids: channelScope }
         : {}),
-      ...(mentionedActor ? { mentioned_actor: mentionedActor } : {}),
+      ...(targetMember ? { target_member: targetMember } : {}),
       limit: 20,
     });
   } catch (err) {
@@ -590,25 +651,23 @@ async function runMessageSearch(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Composer, Mention Chips, Withdraw & Cancel
+// Composer, Recipient Chips, Quote Reply, Withdraw & Cancel
 // ---------------------------------------------------------------------------
 
-function toggleMentionChip(threadId: string): void {
-  if (selectedMentions.value.includes(threadId)) {
-    selectedMentions.value = selectedMentions.value.filter((id) => id !== threadId);
-    const escaped = threadId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    composerText.value = composerText.value
-      .replace(new RegExp(`@${escaped}\\s*`, "g"), "")
-      .trimStart();
+function toggleRecipientChip(canonicalMember: string): void {
+  if (selectedRecipients.value.includes(canonicalMember)) {
+    selectedRecipients.value = selectedRecipients.value.filter((id) => id !== canonicalMember);
   } else {
-    selectedMentions.value = [...selectedMentions.value, threadId];
-    const token = `@${threadId}`;
-    if (!composerText.value.includes(token)) {
-      composerText.value = composerText.value.trim()
-        ? `${token} ${composerText.value}`
-        : `${token} `;
-    }
+    selectedRecipients.value = [...selectedRecipients.value, canonicalMember];
   }
+}
+
+function handleStartReply(message: MessageEnvelope): void {
+  replyingTo.value = message;
+}
+
+function clearReplyTarget(): void {
+  replyingTo.value = null;
 }
 
 async function handleSendMessage(): Promise<void> {
@@ -622,32 +681,33 @@ async function handleSendMessage(): Promise<void> {
 
   sending.value = true;
   composerError.value = null;
-  blockedThreadsNotice.value = [];
-  const inputId = generateId("in");
   const idempotencyKey = generateId("idem");
 
   try {
     const response = await kapyApi.deliverChannelMessage(activeChannelId.value, {
       idempotency_key: idempotencyKey,
-      input_id: inputId,
       from: { kind: "user", id: "chat_user", display_name: "chat_user" },
-      origin: "user",
-      when: deliveryWhen.value,
-      ...(selectedMentions.value.length > 0
-        ? { mentions: selectedMentions.value.map((tid) => `thread:${tid}`) }
-        : {}),
+      ...(selectedRecipients.value.length > 0 ? { to: [...selectedRecipients.value] } : {}),
+      ...(replyingTo.value ? { reply_to: replyingTo.value.message_id } : {}),
       content: { text },
     });
 
-    for (const tid of response.woken_thread_ids ?? []) {
-      recentInputByThread[tid] = inputId;
-    }
-    if (response.blocked_threads && response.blocked_threads.length > 0) {
-      blockedThreadsNotice.value = response.blocked_threads;
+    const committedMessageId = response.message_id ?? response.message?.message_id ?? null;
+    const wokenMembers = response.woken_members ?? response.message?.woken_members ?? [];
+    if (committedMessageId) {
+      for (const memberAddr of wokenMembers) {
+        if (memberAddr.startsWith("thread:")) {
+          const tid = memberAddr.slice("thread:".length);
+          if (tid) {
+            recentMessageByThread[tid] = committedMessageId;
+          }
+        }
+      }
     }
 
     composerText.value = "";
-    selectedMentions.value = [];
+    selectedRecipients.value = [];
+    replyingTo.value = null;
     scheduleThreadRefresh();
   } catch (err) {
     composerError.value = formatApiError(err, "Failed to deliver message");
@@ -657,15 +717,15 @@ async function handleSendMessage(): Promise<void> {
 }
 
 const withdrawableTargets = computed(() => {
-  const entries: Array<{ threadId: string; inputId: string; label: string }> = [];
-  for (const [threadId, inputId] of Object.entries(recentInputByThread)) {
-    if (!inputId) {
+  const entries: Array<{ threadId: string; messageId: string; label: string }> = [];
+  for (const [threadId, messageId] of Object.entries(recentMessageByThread)) {
+    if (!messageId) {
       continue;
     }
     if (activeThreads.value.some((th) => th.thread_id === threadId)) {
       entries.push({
         threadId,
-        inputId,
+        messageId,
         label: agentNamesByThreadId.value[threadId] || threadId,
       });
     }
@@ -673,11 +733,11 @@ const withdrawableTargets = computed(() => {
   return entries;
 });
 
-async function handleWithdrawInput(threadId: string, inputId: string): Promise<void> {
+async function handleWithdrawInput(threadId: string, messageId: string): Promise<void> {
   composerError.value = null;
   try {
-    await kapyApi.withdrawThreadInput(threadId, { input_id: inputId });
-    delete recentInputByThread[threadId];
+    await kapyApi.withdrawThreadInput(threadId, { message_id: messageId });
+    delete recentMessageByThread[threadId];
   } catch (err) {
     composerError.value = formatApiError(err, "Failed to withdraw input");
   }
@@ -905,19 +965,19 @@ function handleReloadHistory(): void {
           </button>
         </form>
         <div class="field">
-          <label for="search-mentioned-actor-select" style="font-size: 11px">
-            Mentioned actor filter
+          <label for="search-target-member-select" style="font-size: 11px">
+            Target member filter
           </label>
           <select
-            id="search-mentioned-actor-select"
-            v-model="searchMentionedActor"
+            id="search-target-member-select"
+            v-model="searchTargetMember"
             class="select mono"
             style="padding: 3px 6px; font-size: 12px"
-            data-testid="search-mentioned-actor-select"
+            data-testid="search-target-member-select"
           >
             <option value="">All messages</option>
             <option
-              v-for="opt in mentionableActors"
+              v-for="opt in targetableActors"
               :key="opt.value"
               :value="opt.value"
             >
@@ -1028,24 +1088,46 @@ function handleReloadHistory(): void {
                 data-testid="dispatch-policy-select"
                 @change="handleDispatchPolicyChange"
               >
-                <option value="mention_only">mention_only</option>
+                <option value="targeted">targeted</option>
                 <option value="moderator">moderator</option>
                 <option value="broadcast">broadcast</option>
               </select>
             </label>
 
             <label v-if="activeChannel" class="row" style="font-size: 12px">
-              <span class="muted">mentioned</span>
+              <span class="muted">default_responder</span>
               <select
-                v-model="timelineMentionFilter"
+                :value="activeChannel.default_responder ?? ''"
                 class="select mono"
                 style="width: auto; padding: 3px 6px"
-                aria-label="Filter timeline by mentioned actor"
-                data-testid="timeline-mentioned-actor-select"
+                :disabled="isReadOnly"
+                aria-label="Channel default responder"
+                data-testid="default-responder-select"
+                @change="handleDefaultResponderChange"
+              >
+                <option value="">(none)</option>
+                <option
+                  v-for="opt in composerRecipientOptions"
+                  :key="opt.value"
+                  :value="opt.value"
+                >
+                  {{ opt.label }}
+                </option>
+              </select>
+            </label>
+
+            <label v-if="activeChannel" class="row" style="font-size: 12px">
+              <span class="muted">target</span>
+              <select
+                v-model="timelineTargetFilter"
+                class="select mono"
+                style="width: auto; padding: 3px 6px"
+                aria-label="Filter timeline by target member"
+                data-testid="timeline-target-member-select"
               >
                 <option value="">all</option>
                 <option
-                  v-for="opt in mentionableActors"
+                  v-for="opt in targetableActors"
                   :key="opt.value"
                   :value="opt.value"
                 >
@@ -1122,46 +1204,53 @@ function handleReloadHistory(): void {
           :stream-error="activeSubState?.error ?? null"
           :synced="activeSubState?.synced ?? false"
           :channel-status="activeChannel?.status ?? 'active'"
+          :read-only="isReadOnly"
           :agent-names-by-thread-id="agentNamesByThreadId"
           @reload-history="handleReloadHistory"
+          @reply="handleStartReply"
         />
 
-        <!-- Composer & Multi-Agent Delivery Controls -->
+        <!-- Composer & Multi-Member Delivery Controls -->
         <footer class="composer" data-testid="message-composer">
           <div class="composer-toolbar">
             <div class="mention-chips">
-              <span class="muted" style="font-size: 12px">Mentions:</span>
-              <span v-if="activeMemberThreads.length === 0" class="muted">
-                No active agent threads
+              <span class="muted" style="font-size: 12px">To:</span>
+              <span v-if="composerRecipientOptions.length === 0" class="muted">
+                No active target members
               </span>
               <button
-                v-for="th in activeMemberThreads"
-                :key="th.thread_id"
+                v-for="opt in composerRecipientOptions"
+                :key="opt.value"
                 type="button"
                 class="chip"
-                :class="{ selected: selectedMentions.includes(th.thread_id) }"
+                :class="{ selected: selectedRecipients.includes(opt.value) }"
                 :disabled="isReadOnly"
-                data-testid="mention-chip"
-                @click="toggleMentionChip(th.thread_id)"
+                data-testid="recipient-chip"
+                @click="toggleRecipientChip(opt.value)"
               >
-                @{{ agentNamesByThreadId[th.thread_id] || th.thread_id }}
+                {{ opt.label }}
               </button>
             </div>
+          </div>
 
-            <div class="row-wrap composer-selects">
-              <select
-                v-model="deliveryWhen"
-                class="select composer-select"
-                aria-label="Delivery timing"
-                :disabled="isReadOnly"
-                data-testid="composer-when-select"
-              >
-                <option value="now">when: now (steer)</option>
-                <option value="after_turn">when: after_turn (queue)</option>
-                <option value="when_idle">when: when_idle</option>
-                <option value="interrupt">when: interrupt</option>
-              </select>
-            </div>
+          <div
+            v-if="replyingTo"
+            class="banner"
+            style="padding: 4px 8px; font-size: 12px; justify-content: space-between"
+            data-testid="composer-reply-banner"
+          >
+            <span class="mono">
+              Replying to #{{ replyingTo.seq }} ({{ replyingTo.from.kind }}:{{ replyingTo.from.id }})
+              {{ replyingTo.content?.text ? `— ${replyingTo.content.text.slice(0, 60)}` : "" }}
+            </span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              data-testid="composer-reply-clear-btn"
+              @click="clearReplyTarget"
+            >
+              ×
+            </button>
           </div>
 
           <form
@@ -1178,7 +1267,7 @@ function handleReloadHistory(): void {
               :placeholder="
                 isReadOnly
                   ? 'Channel is read-only (archived / retired).'
-                  : 'Deliver a message to this Channel (supports mid-turn steer when=now)...'
+                  : 'Send a structured message to this Channel...'
               "
               data-testid="composer-textarea"
               @keydown.ctrl.enter.prevent="handleSendMessage"
@@ -1198,14 +1287,14 @@ function handleReloadHistory(): void {
             <div class="row-wrap">
               <button
                 v-for="item in withdrawableTargets"
-                :key="`${item.threadId}:${item.inputId}`"
+                :key="`${item.threadId}:${item.messageId}`"
                 type="button"
                 class="btn btn-sm"
                 :disabled="isReadOnly"
                 data-testid="withdraw-input-btn"
-                @click="handleWithdrawInput(item.threadId, item.inputId)"
+                @click="handleWithdrawInput(item.threadId, item.messageId)"
               >
-                Withdraw {{ item.label }} ({{ item.inputId.slice(0, 10) }})
+                Withdraw {{ item.label }} ({{ item.messageId.slice(0, 10) }})
               </button>
             </div>
 
@@ -1229,25 +1318,6 @@ function handleReloadHistory(): void {
                 Force Stop
               </button>
             </div>
-          </div>
-
-          <div
-            v-if="blockedThreadsNotice.length > 0"
-            class="banner banner-warn"
-            style="padding: 5px 8px; font-size: 12px"
-            data-testid="blocked-threads-banner"
-          >
-            <span>
-              <strong>Auto-wake blocked:</strong>
-              {{
-                blockedThreadsNotice
-                  .map(
-                    (b) =>
-                      `${agentNamesByThreadId[b.thread_id] || b.thread_id} (${b.reason}, credits=${b.remaining_credits ?? "unlimited"})`,
-                  )
-                  .join(", ")
-              }}
-            </span>
           </div>
 
           <div v-if="composerError" class="error-text" data-testid="composer-error">

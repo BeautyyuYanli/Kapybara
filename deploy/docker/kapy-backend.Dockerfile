@@ -12,12 +12,14 @@ FROM python:3.12-slim-trixie AS builder
 COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /usr/local/bin/uv
 
 WORKDIR /src
+COPY packages/kaly_member /src/packages/kaly_member
 COPY apps/kapy/backend /src/apps/kapy/backend
 
 RUN uv venv --python /usr/local/bin/python3.12 /opt/venv \
     && uv pip install \
         --python /opt/venv/bin/python \
         --no-cache \
+        /src/packages/kaly_member \
         /src/apps/kapy/backend
 
 # ---------------------------------------------------------------------------

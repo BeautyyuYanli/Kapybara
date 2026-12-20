@@ -18,11 +18,17 @@ logger = logging.getLogger(__name__)
 
 WAKE_CHANNEL = "kaly:wake"
 MACHINE_REVOCATIONS_CHANNEL = "kaly:machine:revocations"
+MEMBER_CALLBACK_WAKE_CHANNEL = "kaly:member_callbacks:wake"
 
 
 def channel_stream_key(channel_id: str) -> str:
     """Pub/Sub channel name for committed messages and live stream deltas on a Channel."""
     return f"kaly:channel:{channel_id}:stream"
+
+
+def member_control_key(namespace: str, actor_kind: str, actor_id: str) -> str:
+    """Pub/Sub channel name for ``membership_changed`` notifications to Member streams."""
+    return f"kaly:member:{namespace}:{actor_kind}:{actor_id}:control"
 
 
 def thread_events_key(thread_id: str) -> str:
@@ -148,9 +154,11 @@ class RedisClient:
 
 __all__ = [
     "MACHINE_REVOCATIONS_CHANNEL",
+    "MEMBER_CALLBACK_WAKE_CHANNEL",
     "WAKE_CHANNEL",
     "RedisClient",
     "channel_stream_key",
+    "member_control_key",
     "thread_control_key",
     "thread_events_key",
 ]

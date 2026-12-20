@@ -637,14 +637,14 @@ export class KapyHttpClient {
 
   /**
    * Fetch committed channel messages by `seq` with optional canonical `"kind:id"`
-   * `mentionedActor` filtering, normalizing bare arrays or `{ messages | items }` envelopes.
+   * `targetMember` filtering, normalizing bare arrays or `{ messages | items }` envelopes.
    */
   async listChannelMessages(
     channelId: string,
     options?: {
       afterSeq?: number;
       limit?: number;
-      mentionedActor?: string;
+      targetMember?: string;
     },
   ): Promise<MessageEnvelope[]> {
     const query: Array<[string, string]> = [];
@@ -654,8 +654,8 @@ export class KapyHttpClient {
     if (options?.limit !== undefined) {
       query.push(["limit", String(options.limit)]);
     }
-    if (options?.mentionedActor?.trim()) {
-      query.push(["mentioned_actor", options.mentionedActor.trim()]);
+    if (options?.targetMember?.trim()) {
+      query.push(["target_member", options.targetMember.trim()]);
     }
     const resp = await this.requestJson<MessageEnvelope[] | ChannelMessagesResponse>(
       "GET",

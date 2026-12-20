@@ -1,4 +1,4 @@
-"""PostgreSQL integration tests for all 14 tables, constraints, FTS, SKIP LOCKED, and fencing."""
+"""PostgreSQL integration tests for all 16 tables, constraints, FTS, SKIP LOCKED, and fencing."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ from kaly.storage.models import (
 from .conftest import make_alembic_config
 
 
-async def test_schema_contains_all_14_tables_and_partial_indexes(pg_database: Database) -> None:
+async def test_schema_contains_all_16_tables_and_partial_indexes(pg_database: Database) -> None:
     assert await pg_database.ping() is True
     async with pg_database.engine.connect() as conn:
         tables = set(
@@ -68,19 +68,24 @@ async def test_schema_contains_all_14_tables_and_partial_indexes(pg_database: Da
         )
 
     assert tables == set(target_metadata.tables.keys())
-    assert len(tables) == 14
+    assert len(tables) == 16
     assert "kaly_snapshots" in tables
+    assert "kaly_member_callbacks" in tables
+    assert "kaly_member_callback_deliveries" in tables
     assert "kaly_pending_actions" not in tables
     expected_special_indexes = {
         "ix_kaly_threads_pending_wake",
         "uq_kaly_tm_one_exec_host_per_thread",
         "ix_kaly_cm_thread",
-        "ix_kaly_cmsg_mentions",
+        "ix_kaly_cmsg_to",
+        "ix_kaly_cmsg_woken_members",
+        "ix_kaly_cmsg_channel_reply_to",
         "ix_kaly_tev_thread_transcript_seq",
         "ix_kaly_inbox_thread_status_created",
         "ix_kaly_machines_retired_gc",
         "ix_kaly_threads_running_lease",
         "ix_kaly_cmsg_search_vector",
+        "ix_kaly_mcbd_claim",
     }
     assert expected_special_indexes.issubset(indexes)
 
@@ -476,14 +481,15 @@ async def test_db_constraints_enforced_by_postgresql(pg_database: Database) -> N
         await session.rollback()
 
     # 4. kaly_channel_members CHECK constraints (role, thread_fk, auto_wake, last_consumed_seq)
+    # Non-thread writable members (e.g., bot) CAN hold auto_wake=True, while observer CANNOT.
     async with pg_database.session() as session:
         session.add(
             ChannelMember(
                 channel_id=ch.channel_id,
-                actor_kind="user",
-                actor_id="alice",
+                actor_kind="bot",
+                actor_id="obs_bot",
                 thread_id=None,
-                role="member",
+                role="observer",
                 auto_wake=True,
             )
         )
@@ -587,22 +593,31 @@ async def test_orthogonal_mn_channel_members_auto_wake_and_namespace_isolation(
     assert late_mem.last_consumed_seq == 2
     assert late_mem.auto_wake is True
 
-    # Setting default_responder requires active auto_wake=True member|moderator Thread.
-    await repo.update_channel(db_session, ch1.channel_id, default_responder=th1.thread_id)
-    assert (await repo.get_channel(db_session, ch1.channel_id)).default_responder == th1.thread_id  # type: ignore[union-attr]
+    # default_responder requires canonical kind:id of active auto_wake=True member|moderator.
+    th1_canon = f"thread:{th1.thread_id}"
+    th_late_canon = f"thread:{th_late.thread_id}"
+    th_standalone_canon = f"thread:{th_standalone.thread_id}"
+    await repo.update_channel(db_session, ch1.channel_id, default_responder=th1_canon)
+    assert (await repo.get_channel(db_session, ch1.channel_id)).default_responder == th1_canon  # type: ignore[union-attr]
 
-    # Negative guards on update_channel(default_responder=...): non-member rejected.
+    # Negative guards on update_channel(default_responder=...): bare ID & non-member rejected.
+    with pytest.raises(ConflictError) as err_bare_dr:
+        await repo.update_channel(db_session, ch1.channel_id, default_responder=th1.thread_id)
+    assert err_bare_dr.value.code == "invalid_state"
+
     with pytest.raises(ConflictError) as err_non_mem:
         await repo.update_channel(
-            db_session, ch1.channel_id, default_responder=th_standalone.thread_id
+            db_session, ch1.channel_id, default_responder=th_standalone_canon
         )
     assert err_non_mem.value.code == "invalid_state"
 
-    # Disabling auto_wake preserves last_consumed_seq and clears matching default_responder.
+    # Disabling auto_wake preserves last_consumed_seq (clamped to channel.last_seq=2)
+    # and clears matching default_responder.
     await repo.advance_member_watermark(
         db_session,
         channel_id=ch1.channel_id,
-        thread_id=th1.thread_id,
+        actor_kind="thread",
+        actor_id=th1.thread_id,
         expected_token=th1.fencing_token,
         last_consumed_seq=5,
     )
@@ -615,12 +630,12 @@ async def test_orthogonal_mn_channel_members_auto_wake_and_namespace_isolation(
         auto_wake=False,
     )
     assert muted.auto_wake is False
-    assert muted.last_consumed_seq == 5
+    assert muted.last_consumed_seq == 2
     assert (await repo.get_channel(db_session, ch1.channel_id)).default_responder is None  # type: ignore[union-attr]
 
     # Negative guard: auto_wake=False member cannot be set as default_responder.
     with pytest.raises(ConflictError) as err_muted_dr:
-        await repo.update_channel(db_session, ch1.channel_id, default_responder=th1.thread_id)
+        await repo.update_channel(db_session, ch1.channel_id, default_responder=th1_canon)
     assert err_muted_dr.value.code == "invalid_state"
 
     # Conflict matrix with auto_wake=None:
@@ -635,7 +650,7 @@ async def test_orthogonal_mn_channel_members_auto_wake_and_namespace_isolation(
     )
     assert mod_still_muted.role == "moderator"
     assert mod_still_muted.auto_wake is False
-    assert mod_still_muted.last_consumed_seq == 5
+    assert mod_still_muted.last_consumed_seq == 2
 
     # 2) Demoting active default_responder to observer (auto_wake=None) forces auto_wake=False
     #    and clears default_responder; observer also rejected as default_responder.
@@ -647,7 +662,7 @@ async def test_orthogonal_mn_channel_members_auto_wake_and_namespace_isolation(
         role="member",
         auto_wake=True,
     )
-    await repo.update_channel(db_session, ch1.channel_id, default_responder=th1.thread_id)
+    await repo.update_channel(db_session, ch1.channel_id, default_responder=th1_canon)
     demoted = await repo.upsert_channel_member(
         db_session,
         channel_id=ch1.channel_id,
@@ -658,10 +673,10 @@ async def test_orthogonal_mn_channel_members_auto_wake_and_namespace_isolation(
     )
     assert demoted.role == "observer"
     assert demoted.auto_wake is False
-    assert demoted.last_consumed_seq == 5
+    assert demoted.last_consumed_seq == 2
     assert (await repo.get_channel(db_session, ch1.channel_id)).default_responder is None  # type: ignore[union-attr]
     with pytest.raises(ConflictError) as err_obs_dr:
-        await repo.update_channel(db_session, ch1.channel_id, default_responder=th1.thread_id)
+        await repo.update_channel(db_session, ch1.channel_id, default_responder=th1_canon)
     assert err_obs_dr.value.code == "invalid_state"
 
     # 3) Explicit auto_wake=True on observer raises ValueError.
@@ -686,10 +701,10 @@ async def test_orthogonal_mn_channel_members_auto_wake_and_namespace_isolation(
     )
     assert promoted.role == "member"
     assert promoted.auto_wake is True
-    assert promoted.last_consumed_seq == 5
+    assert promoted.last_consumed_seq == 2
 
     # remove_channel_member clears default_responder when removing the current default_responder.
-    await repo.update_channel(db_session, ch1.channel_id, default_responder=th_late.thread_id)
+    await repo.update_channel(db_session, ch1.channel_id, default_responder=th_late_canon)
     assert (
         await repo.remove_channel_member(
             db_session,
@@ -704,17 +719,30 @@ async def test_orthogonal_mn_channel_members_auto_wake_and_namespace_isolation(
     # Negative guard: archived thread rejected as default_responder.
     await repo.archive_thread(db_session, th_late.thread_id)
     with pytest.raises(ConflictError) as err_arch_dr:
-        await repo.update_channel(db_session, ch1.channel_id, default_responder=th_late.thread_id)
+        await repo.update_channel(db_session, ch1.channel_id, default_responder=th_late_canon)
     assert err_arch_dr.value.code == "invalid_state"
 
-    # Non-thread actor rejects explicit auto_wake=True with ValueError.
+    # Non-thread writable bot CAN hold auto_wake=True and be set as default_responder!
+    bot_mem = await repo.upsert_channel_member(
+        db_session,
+        channel_id=ch1.channel_id,
+        actor_kind="bot",
+        actor_id="reviewer",
+        role="member",
+        auto_wake=True,
+    )
+    assert bot_mem.auto_wake is True
+    await repo.update_channel(db_session, ch1.channel_id, default_responder="bot:reviewer")
+    assert (await repo.get_channel(db_session, ch1.channel_id)).default_responder == "bot:reviewer"  # type: ignore[union-attr]
+
+    # Observer non-thread actor still rejects explicit auto_wake=True with ValueError.
     with pytest.raises(ValueError, match="auto_wake"):
         await repo.upsert_channel_member(
             db_session,
             channel_id=ch1.channel_id,
             actor_kind="user",
             actor_id="bob",
-            role="member",
+            role="observer",
             auto_wake=True,
         )
 
@@ -1414,7 +1442,7 @@ async def test_archive_channel_and_thread_are_strictly_orthogonal(
         assert [(m.actor_kind, m.actor_id) for m in remaining_members] == [("user", "u_1")]
 
 
-async def test_messaging_mentions_fts_and_full_stage3_purge(pg_database: Database) -> None:
+async def test_messaging_structured_to_fts_and_full_stage3_purge(pg_database: Database) -> None:
     t_tomb = datetime(2026, 12, 16, 14, 0, 0, tzinfo=UTC)
     async with pg_database.session() as s:
         rg1 = await repo.create_resource_group(s, namespace="ns_search")
@@ -1425,25 +1453,28 @@ async def test_messaging_mentions_fts_and_full_stage3_purge(pg_database: Databas
         ch2 = await repo.create_channel(s, resource_group_id=rg2.resource_group_id)
         await repo.create_channel(s, resource_group_id=rg_other.resource_group_id)
 
-        # Idempotent append + monotonic seq + persisted mentions array
+        # Idempotent append + monotonic seq + structured to_members / woken_members arrays
         res1 = await repo.append_channel_message(
             s,
             channel_id=ch1.channel_id,
             from_kind="user",
             from_id="u_1",
-            mentions=["thread:th_a", "user:alice"],
+            to_members=["thread:th_a", "user:alice"],
+            woken_members=["thread:th_a"],
             body_text="Deploy PostgreSQL cluster using pgvector",
             idempotency_key="idem-001",
         )
         assert res1.created is True and res1.message.seq == 1
-        assert res1.message.mentions == ["thread:th_a", "user:alice"]
+        assert res1.message.to_members == ["thread:th_a", "user:alice"]
+        assert res1.message.woken_members == ["thread:th_a"]
 
         res1_dup = await repo.append_channel_message(
             s,
             channel_id=ch1.channel_id,
             from_kind="user",
             from_id="u_1",
-            mentions=["thread:th_a", "user:alice"],
+            to_members=["thread:th_a", "user:alice"],
+            woken_members=["thread:th_a"],
             body_text="Deploy PostgreSQL cluster using pgvector",
             idempotency_key="idem-001",
         )
@@ -1455,23 +1486,23 @@ async def test_messaging_mentions_fts_and_full_stage3_purge(pg_database: Databas
             channel_id=ch2.channel_id,
             from_kind="thread",
             from_id="th_src",
-            mentions=["user:bob"],
+            to_members=["user:bob"],
+            woken_members=["bot:helper"],
             body_text="PostgreSQL migration plan ready",
-            origin="automation",
         )
         assert res2.created is True and res2.message.seq == 1
 
-        # list_channel_messages supports GIN-backed mentioned_actor filtering.
+        # list_channel_messages supports GIN-backed target_member filtering.
         alice_only = await repo.list_channel_messages(
-            s, ch1.channel_id, mentioned_actor="user:alice"
+            s, ch1.channel_id, target_member="user:alice"
         )
         assert [m.message_id for m in alice_only] == [res1.message.message_id]
         assert (
-            await repo.list_channel_messages(s, ch1.channel_id, mentioned_actor="user:nobody")
+            await repo.list_channel_messages(s, ch1.channel_id, target_member="user:nobody")
             == []
         )
 
-        # Scoped FTS fails closed without scope and supports mentioned_actor filtering.
+        # Scoped FTS fails closed without scope and supports target_member filtering.
         with pytest.raises(ForbiddenError) as err_scope:
             await repo.search_channel_messages(s, query="PostgreSQL")
         assert err_scope.value.code == "missing_search_scope"
@@ -1490,9 +1521,16 @@ async def test_messaging_mentions_fts_and_full_stage3_purge(pg_database: Databas
             s,
             query="PostgreSQL",
             resource_group_ids=[rg1.resource_group_id, rg2.resource_group_id],
-            mentioned_actor="user:bob",
+            target_member="user:bob",
         )
         assert [m.message_id for m in bob_hits] == [res2.message.message_id]
+        woken_helper_hits = await repo.search_channel_messages(
+            s,
+            query="PostgreSQL",
+            resource_group_ids=[rg1.resource_group_id, rg2.resource_group_id],
+            target_member="bot:helper",
+        )
+        assert [m.message_id for m in woken_helper_hits] == [res2.message.message_id]
 
         # Prepare cross-RG M:N membership + shared machine borrowed by rg2's thread.
         th1 = await repo.create_thread(
@@ -1665,26 +1703,23 @@ async def test_inbox_fifo_control_and_namespace_purge(
             s,
             target_thread_id=th.thread_id,
             channel_message_id=m1.message.message_id,
-            input_id="in_withdraw",
             now=t0,
         )
         dlv_first = await repo.enqueue_inbox_delivery(
             s,
             target_thread_id=th.thread_id,
             channel_message_id=m2.message.message_id,
-            input_id="in_first",
             now=t0 + timedelta(seconds=1),
         )
         dlv_second = await repo.enqueue_inbox_delivery(
             s,
             target_thread_id=th.thread_id,
             channel_message_id=m3.message.message_id,
-            input_id="in_second",
             now=t0 + timedelta(seconds=2),
         )
         assert (
             await repo.withdraw_inbox_delivery(
-                s, thread_id=th.thread_id, input_id="in_withdraw"
+                s, thread_id=th.thread_id, message_id=m1.message.message_id
             )
             == 1
         )
@@ -1702,7 +1737,6 @@ async def test_inbox_fifo_control_and_namespace_purge(
             s,
             target_thread_id=th.thread_id,
             channel_message_id=m4.message.message_id,
-            input_id="in_drop",
             now=t0 + timedelta(seconds=3),
         )
         dropped = await repo.drop_pending_deliveries(

@@ -1,4 +1,4 @@
-"""Stateless HTTP Control API (/v3/*) and multiplexed WebSocket (/v3/stream)."""
+"""Stateless HTTP Control Plane (/v3/*), Member Plane (/v3/member/*), and WebSocket streams."""
 
 from __future__ import annotations
 

@@ -582,7 +582,7 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
                     DeliverInput(
                         channel_id=ch.channel_id,
                         from_actor=ActorRef(kind="user", id="user_1"),
-                        mentions=(f"thread:{tid}",),
+                        to=(f"thread:{tid}",),
                         content=MessageContent(text=msg),
                     ),
                 )
@@ -646,7 +646,7 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th_a.thread_id}",),
+                    to=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="Follow-up on warm OAR session"),
                 ),
             )
@@ -690,7 +690,7 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th_b.thread_id}",),
+                    to=(f"thread:{th_b.thread_id}",),
                     content=MessageContent(text="Trigger stream error"),
                 ),
             )
@@ -817,7 +817,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{tid}",),
+                    to=(f"thread:{tid}",),
                     content=MessageContent(text=text),
                 ),
             )
@@ -843,7 +843,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         assert st_nh.get("created_tunnels") is None
         await drv_nh.aclose()
 
-        # B. Mid-turn steer + compact + force cancel (+ turn_aborted, input_dropped, no commit).
+        # B. Mid-turn steer + compact + force cancel (+ abort delta, input_dropped, no commit).
         st_ctrl: dict[str, Any] = {
             "stream_ready_event": asyncio.Event(),
             "on_steer_event": asyncio.Event(),
@@ -893,9 +893,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                     DeliverInput(
                         channel_id=ch.channel_id,
                         from_actor=ActorRef(kind="user", id="user_1"),
-                        mentions=(f"thread:{th.thread_id}",),
+                        to=(f"thread:{th.thread_id}",),
                         content=MessageContent(text="OAR_STEER_MESSAGE_BODY"),
-                        when="now",
                     ),
                 )
                 steer_seq = steer_dlv.message.seq
@@ -909,16 +908,15 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
             await asyncio.wait_for(st_ctrl["on_compact_event"].wait(), timeout=5.0)
             assert len(st_ctrl["compacts"]) == 1
 
-            # Enqueue an after_turn message that must be dropped on force cancel!
+            # Enqueue a pending message that must be dropped on force cancel!
             async with pg_database.session() as s:
                 await router.deliver(
                     s,
                     DeliverInput(
                         channel_id=ch.channel_id,
                         from_actor=ActorRef(kind="user", id="user_1"),
-                        mentions=(f"thread:{th.thread_id}",),
+                        to=(f"thread:{th.thread_id}",),
                         content=MessageContent(text="Will be dropped on force cancel"),
-                        when="after_turn",
                     ),
                 )
                 await s.commit()
@@ -937,9 +935,9 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         assert out_b.committed_message_id is None
         assert any(
             f.get("type") == "ephemeral_delta"
-            and f.get("turn_id") == out_b.turn_id
+            and f.get("stream_id") == out_b.turn_id
             and isinstance(f.get("delta"), dict)
-            and f["delta"].get("kind") == "turn_aborted"
+            and f["delta"].get("kind") == "abort"
             for f in ch_frames_b
         )
         async with pg_database.session() as s:
@@ -955,7 +953,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
             assert any(e.event_type == "input_dropped" and e.turn_id == out_b.turn_id for e in evs)
         await drv_ctrl.aclose()
 
-        # B2. Cooperative cancel on OAR preserves queued after_turn work -> idle + complete!
+        # B2. Cooperative cancel on OAR preserves queued inbox work -> idle + complete!
         st_coop: dict[str, Any] = {"stream_ready_event": asyncio.Event()}
         rnr_coop, drv_coop = _make_oar_runner(
             lambda _ep: FakeControlClient(
@@ -981,9 +979,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="PRESERVED_AFTER_TURN_ON_COOP"),
-                    when="after_turn",
                 ),
             )
             await s.commit()
@@ -1046,54 +1043,175 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
             await s.commit()
         await drv_dr.aclose()
 
-        # D. interrupt -> aborts OAR without partial commit, preserves pending work.
-        st_int: dict[str, Any] = {"stream_ready_event": asyncio.Event()}
-        rnr_int, drv_int = _make_oar_runner(
+        # D. Mid-turn steer in OAR propagates BOTH turn_min_hop_count and
+        #    trigger_messages_by_channel into final EgressGate commit (P2-4 & P1-5 #3).
+        async with pg_database.session() as s:
+            await repositories.upsert_channel_member(
+                s,
+                channel_id=ch.channel_id,
+                actor_kind="bot",
+                actor_id="oar_peer_bot",
+                role="member",
+                auto_wake=True,
+            )
+            await s.commit()
+
+        steer_entered = asyncio.Event()
+        steer_release = asyncio.Event()
+        st_steer: dict[str, Any] = {
+            "on_steer_event": asyncio.Event(),
+        }
+        rnr_steer, drv_steer = _make_oar_runner(
             lambda _ep: FakeControlClient(
                 default_events=[
                     OarEvent(
                         seq=1,
                         event_type="text_delta",
-                        data={"text": f"@to: channel:{ch.channel_id}\nInterrupted partial"},
+                        data={"text": f"@to: channel:{ch.channel_id}\nOAR steered final reply"},
                         raw_data="{}",
-                    )
+                    ),
+                    OarEvent(
+                        seq=2,
+                        event_type="turn_ended",
+                        data={"usage": {"input_tokens": 2, "output_tokens": 2, "total_tokens": 4}},
+                        raw_data="{}",
+                    ),
                 ],
-                hold_until_abort=True,
-                shared_state=st_int,
+                hold_events_by_thread={th.thread_id: (steer_entered, steer_release)},
+                shared_state=st_steer,
             )
         )
-        tok_int = await _deliver_and_claim_tid(th.thread_id, "Interrupt me")
-        task_int = asyncio.create_task(rnr_int.run_turn(th.thread_id, tok_int))
-        await asyncio.wait_for(st_int["stream_ready_event"].wait(), timeout=5.0)
-        await _wait_for_control_sub(redis_client, th.thread_id)
+        # D1: Plain-text commit after mid-turn steer (bot hop=5 + user follow-up) ->
+        # verifies BOTH min_hop_count=6 AND steered user trigger_messages_by_channel!
         async with pg_database.session() as s:
-            int_dlv = await router.deliver(
+            init_oar_dlv = await router.deliver(
+                s,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="bot", id="oar_peer_bot"),
+                    to=(f"thread:{th.thread_id}",),
+                    content=MessageContent(text="Initial OAR bot wake"),
+                    min_hop_count=1,
+                ),
+            )
+            await s.commit()
+        await router.publish_notifications(init_oar_dlv)
+        async with pg_database.session() as s:
+            c_oar_st = await repositories.claim_pending_threads(
+                s, worker_id="wk_oar_steer", batch_size=1, lease_ttl_seconds=30
+            )
+            await s.commit()
+        task_steer = asyncio.create_task(
+            rnr_steer.run_turn(th.thread_id, c_oar_st[0].fencing_token)
+        )
+        await asyncio.wait_for(steer_entered.wait(), timeout=5.0)
+        await _wait_for_control_sub(redis_client, th.thread_id)
+
+        async with pg_database.session() as s:
+            bot_steer_dlv = await router.deliver(
+                s,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="bot", id="oar_peer_bot"),
+                    to=(f"thread:{th.thread_id}",),
+                    content=MessageContent(text="High-hop OAR bot steer"),
+                    min_hop_count=5,
+                ),
+            )
+            user_steer_dlv = await router.deliver(
                 s,
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
-                    content=MessageContent(text="URGENT_OAR_INTERRUPT"),
-                    when="interrupt",
+                    to=(f"thread:{th.thread_id}",),
+                    content=MessageContent(text="User steer follow-up"),
                 ),
             )
             await s.commit()
-        await router.publish_notifications(int_dlv)
-        out_int = await asyncio.wait_for(task_int, timeout=5.0)
-        assert out_int.status == "interrupted" and out_int.reason == "interrupted_by_input"
-        assert out_int.committed_message_id is None
+        await router.publish_notifications(bot_steer_dlv)
+        await router.publish_notifications(user_steer_dlv)
+        await asyncio.wait_for(st_steer["on_steer_event"].wait(), timeout=5.0)
+
+        _, active_meta_d1 = next(iter(drv_steer._active_turns.items()))
+        assert active_meta_d1.state.min_hop_count == 6
+        steer_release.set()
+        out_steer = await asyncio.wait_for(task_steer, timeout=5.0)
+        assert out_steer.status == "completed"
+        assert out_steer.committed_message_id is not None
         async with pg_database.session() as s:
-            th_i = await repositories.get_thread(s, th.thread_id)
-            assert th_i is not None and th_i.has_pending_work is True
-            msgs = await repositories.list_channel_messages(s, ch.channel_id, after_seq=0)
-            assert not any("Interrupted partial" in m.body_text for m in msgs)
-            # Clear pending interrupt delivery cleanly before next sub-case.
-            await repositories.drop_pending_deliveries(
-                s, thread_id=th.thread_id, drop_reason="test_cleanup"
+            committed_oar = await repositories.get_channel_message(
+                s, out_steer.committed_message_id
             )
-            th_i.has_pending_work = False
+            assert committed_oar is not None
+            assert committed_oar.body_text == "OAR steered final reply"
+            assert committed_oar.hop_count == 6
+            assert committed_oar.reply_to == user_steer_dlv.message.message_id
+
+        # D2: Live /mcp/runtime `reply_to` tool call mid-turn after steer receives updated
+        # `min_hop_count=6` via `_ToolEffectRecordingExecutor`!
+        steer_entered.clear()
+        steer_release.clear()
+        st_steer["on_steer_event"].clear()
+        async with pg_database.session() as s:
+            init_d2 = await router.deliver(
+                s,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="bot", id="oar_peer_bot"),
+                    to=(f"thread:{th.thread_id}",),
+                    content=MessageContent(text="Second OAR bot wake"),
+                    min_hop_count=1,
+                ),
+            )
             await s.commit()
-        await drv_int.aclose()
+        await router.publish_notifications(init_d2)
+        async with pg_database.session() as s:
+            c_d2 = await repositories.claim_pending_threads(
+                s, worker_id="wk_oar_steer2", batch_size=1, lease_ttl_seconds=30
+            )
+            await s.commit()
+        task_d2 = asyncio.create_task(rnr_steer.run_turn(th.thread_id, c_d2[0].fencing_token))
+        await asyncio.wait_for(steer_entered.wait(), timeout=5.0)
+        await _wait_for_control_sub(redis_client, th.thread_id)
+        async with pg_database.session() as s:
+            steer_d2 = await router.deliver(
+                s,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="bot", id="oar_peer_bot"),
+                    to=(f"thread:{th.thread_id}",),
+                    content=MessageContent(text="Escalated steer for MCP reply_to"),
+                    min_hop_count=5,
+                ),
+            )
+            await s.commit()
+        await router.publish_notifications(steer_d2)
+        await asyncio.wait_for(st_steer["on_steer_event"].wait(), timeout=5.0)
+
+        active_tid, active_meta = next(iter(drv_steer._active_turns.items()))
+        assert active_meta.state.min_hop_count == 6
+        mcp_reply = await drv_steer._recording_executor.call_tool(
+            TunnelContext(
+                tunnel_id=active_tid,
+                namespace=rg.namespace,
+                resource_group_id=rg.resource_group_id,
+                thread_id=th.thread_id,
+                machine_id=mc.machine_id,
+                turn_id="turn_oar_d2_mcp",
+                fencing_token=c_d2[0].fencing_token,
+                min_hop_count=2,
+            ),
+            "reply_to",
+            {"channel_id": ch.channel_id, "content": "OAR MCP reply after steer"},
+        )
+        assert mcp_reply["delivered"] is True
+        async with pg_database.session() as s:
+            mcp_msg = await repositories.get_channel_message(s, mcp_reply["message_id"])
+            assert mcp_msg is not None and mcp_msg.hop_count == 6
+        steer_release.set()
+        out_d2 = await asyncio.wait_for(task_d2, timeout=5.0)
+        assert out_d2.status == "completed"
+        await drv_steer.aclose()
 
         # E. Runner crash (session_closed with exit_code=1) -> failed, no partial commit!
         st_cr: dict[str, Any] = {}
@@ -1244,9 +1362,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="MUST_REMAIN_PENDING_NO_STEER"),
-                    when="now",
                 ),
             )
             ns_dlv_id = ns_dlv.deliveries[0].delivery_id
@@ -1501,7 +1618,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="Initial OAR context message"),
                 ),
             )
@@ -1522,7 +1639,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="Trigger machine_lost"),
                 ),
             )
@@ -1556,7 +1673,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="Continue on replacement host"),
                 ),
             )
@@ -1580,7 +1697,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
             assert any(e.event_type == "harness_session_rebuilt" for e in evs)
 
         # 4. Idle rebuild_context on OAR leaves checkpoint invalidated so next turn seeds replay
-        #    with single-copy triggering message and zero deferred when_idle leak!
+        #    with single-copy triggering message cleanly!
         async with pg_database.session() as s:
             await repositories.create_control_signal(
                 s, thread_id=th.thread_id, kind="rebuild_context", wake_thread=True
@@ -1603,19 +1720,8 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
-                    content=MessageContent(text="OAR_DEFERRED_IDLE_MSG"),
-                    when="when_idle",
-                ),
-            )
-            await router.deliver(
-                s,
-                DeliverInput(
-                    channel_id=ch.channel_id,
-                    from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="First turn after idle rebuild"),
-                    when="now",
                 ),
             )
             await s.commit()
@@ -1630,9 +1736,19 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
         after_idle_prompt = shared_state["prompts"][-1][1]["text"]
         assert "Continue on replacement host" in after_idle_prompt
         assert after_idle_prompt.count("First turn after idle rebuild") == 1
-        assert "OAR_DEFERRED_IDLE_MSG" not in after_idle_prompt
 
-        # Follow-up turn consumes the deferred when_idle message cleanly once!
+        # Follow-up turn consumes a subsequent message once without duplicating earlier turn!
+        async with pg_database.session() as s:
+            await router.deliver(
+                s,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef(kind="user", id="user_1"),
+                    to=(f"thread:{th.thread_id}",),
+                    content=MessageContent(text="OAR_FOLLOWUP_TURN_MSG"),
+                ),
+            )
+            await s.commit()
         async with pg_database.session() as s:
             c5_def = await repositories.claim_pending_threads(
                 s, worker_id="wk_r5_def", batch_size=1, lease_ttl_seconds=30
@@ -1642,7 +1758,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
         out_def = await runner.run_turn(th.thread_id, c5_def[0].fencing_token)
         assert out_def.status == "completed"
         def_prompt = shared_state["prompts"][-1][1]["text"]
-        assert def_prompt.count("OAR_DEFERRED_IDLE_MSG") == 1
+        assert def_prompt.count("OAR_FOLLOWUP_TURN_MSG") == 1
         assert "First turn after idle rebuild" not in def_prompt
 
         # 5. Live /mcp/runtime verification inside an active FakeTunnelClient turn (no private
@@ -1662,7 +1778,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="Exercise live /mcp/runtime tunnel"),
                 ),
             )
@@ -1786,7 +1902,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="SWITCH_TO_BUILTIN_TRIGGER"),
                 ),
             )
@@ -1827,7 +1943,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="SWITCH_BACK_TO_OAR_TRIGGER"),
                 ),
             )
@@ -2080,7 +2196,7 @@ for raw_line in sys.stdin:
                     DeliverInput(
                         channel_id=ch.channel_id,
                         from_actor=ActorRef(kind="user", id="user_go"),
-                        mentions=(f"thread:{th.thread_id}",),
+                        to=(f"thread:{th.thread_id}",),
                         content=MessageContent(text="Inspect channel members over Reverse-H2!"),
                     ),
                 )
@@ -2367,7 +2483,7 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="u1"),
-                    mentions=(f"thread:{th_a.thread_id}",),
+                    to=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="try with disabled oar"),
                 ),
             )
@@ -2395,7 +2511,7 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="u1"),
-                    mentions=(f"thread:{th_a.thread_id}",),
+                    to=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="run with enabled oar"),
                 ),
             )
@@ -2438,7 +2554,7 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="u1"),
-                    mentions=(f"thread:{th_a.thread_id}",),
+                    to=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="post-compact turn"),
                 ),
             )
@@ -2470,7 +2586,7 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="u1"),
-                    mentions=(f"thread:{th_a.thread_id}",),
+                    to=(f"thread:{th_a.thread_id}",),
                     content=MessageContent(text="switched execution host"),
                 ),
             )
@@ -2526,7 +2642,7 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="u1"),
-                    mentions=(f"thread:{th_b.thread_id}",),
+                    to=(f"thread:{th_b.thread_id}",),
                     content=MessageContent(text="hello forked child"),
                 ),
             )
@@ -2824,7 +2940,7 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
                     DeliverInput(
                         channel_id=ch.channel_id,
                         from_actor=ActorRef(kind="user", id="u1"),
-                        mentions=(f"thread:{th.thread_id}",),
+                        to=(f"thread:{th.thread_id}",),
                         content=MessageContent(text=text),
                     ),
                 )
@@ -3223,7 +3339,7 @@ async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_cat
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="OAR_FIRST_TURN_CRASH_INPUT"),
                 ),
             )
@@ -3240,7 +3356,6 @@ async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_cat
                 thread=th_row,
                 expected_token=tok1,
                 turn_id="turn_oar_crashed",
-                mode="turn_start",
             )
             await repositories.append_thread_event(
                 session,
@@ -3326,7 +3441,7 @@ async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_cat
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="OAR_TURN_2_FOLLOWUP"),
                 ),
             )
@@ -3358,7 +3473,7 @@ async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_cat
                 DeliverInput(
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="user", id="user_1"),
-                    mentions=(f"thread:{th.thread_id}",),
+                    to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="OAR_TURN_3_CLEAN"),
                 ),
             )

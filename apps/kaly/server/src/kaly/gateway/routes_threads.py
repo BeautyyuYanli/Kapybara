@@ -355,15 +355,15 @@ async def withdraw_thread_input(
     body: WithdrawInputRequest,
     session: DbSessionDep,
 ) -> dict[str, Any]:
-    """Withdraw pending unconsumed inbox deliveries matching ``input_id``."""
+    """Withdraw pending unconsumed inbox deliveries matching ``message_id``."""
     await _require_thread_guard(session, thread_id, reject_archived=False)
     count = await repositories.withdraw_inbox_delivery(
-        session, thread_id=thread_id, input_id=body.input_id
+        session, thread_id=thread_id, message_id=body.message_id
     )
     await session.commit()
     return {
         "thread_id": thread_id,
-        "input_id": body.input_id,
+        "message_id": body.message_id,
         "withdrawn_count": count,
     }
 

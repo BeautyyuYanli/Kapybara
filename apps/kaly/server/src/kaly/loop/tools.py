@@ -49,6 +49,8 @@ from kaly.machine.backend import (
     MachineLostError,
 )
 from kaly.machine.registry import extract_static_machine_capabilities
+from kaly.member.principal import MemberPrincipal
+from kaly.member.service import ChannelMemberService
 from kaly.spi.plumbing import ManagedAsyncClient, read_artifact_blob, write_artifact_blob
 from kaly.spi.protocols import ArtifactStore, TelemetrySink
 from kaly.storage import repositories
@@ -58,8 +60,6 @@ from kaly.storage.ids import new_id
 from kaly.storage.models import (
     VALID_MACHINE_ACCESS_MODES,
     VALID_MOUNT_PERMISSIONS,
-    Channel,
-    ChannelMember,
     HarnessType,
     Machine,
     ThreadMachine,
@@ -414,21 +414,25 @@ CANONICAL_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "to": {
+                "channel_id": {
                     "type": "string",
-                    "description": "Target Channel strictly in 'channel:<id>' format.",
+                    "description": "Target joined writable Channel ID.",
                 },
                 "content": {"type": "string"},
-                "mentions": {
+                "to": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Optional explicit member mentions (e.g. 'thread:<id>', 'user:<id>')."
+                        "Optional canonical recipient members (e.g. 'thread:<id>', 'user:<id>')."
                     ),
+                },
+                "reply_to": {
+                    "type": "string",
+                    "description": "Optional message_id in the target Channel to reply to.",
                 },
                 "attachments": {"type": "array", "items": {"type": "object"}},
             },
-            "required": ["to", "content"],
+            "required": ["channel_id", "content"],
         },
     },
     "upload_artifact": {
@@ -628,22 +632,29 @@ def build_provider_tools(
 # ---------------------------------------------------------------------------
 
 
-def _parse_channel_target(raw_to: str) -> str:
-    cleaned = raw_to.strip()
-    if not cleaned.startswith("channel:"):
-        raise ValueError(f"Invalid target '{raw_to}'; expected strictly 'channel:<id>'")
-    channel_id = cleaned.removeprefix("channel:").strip()
-    if not channel_id:
-        raise ValueError(f"Invalid target '{raw_to}'; expected non-empty 'channel:<id>'")
-    return channel_id
-
-
-def _parse_mentions_arg(raw_mentions: Any) -> list[str]:
-    if raw_mentions is None:
+def _parse_recipients_arg(raw_to: Any) -> list[str]:
+    if raw_to is None:
         return []
-    if not isinstance(raw_mentions, list):
-        raise ValueError("'mentions' must be a list of strings")
-    return [item.strip() for item in raw_mentions if isinstance(item, str) and item.strip()]
+    if not isinstance(raw_to, list):
+        raise ValueError("'to' must be a list of canonical 'kind:id' strings")
+    return [item.strip() for item in raw_to if isinstance(item, str) and item.strip()]
+
+
+def _parse_optional_str_arg(raw_value: Any, name: str) -> str | None:
+    if raw_value is None:
+        return None
+    if not isinstance(raw_value, str):
+        raise ValueError(f"'{name}' must be a string")
+    cleaned = raw_value.strip()
+    return cleaned or None
+
+
+def _thread_principal(ctx: TunnelContext) -> MemberPrincipal:
+    return MemberPrincipal(
+        namespace=ctx.namespace,
+        actor_kind="thread",
+        actor_id=ctx.thread_id,
+    )
 
 
 def _is_machine_lost_error(exc: Exception) -> bool:
@@ -679,6 +690,7 @@ class KalyRuntimeToolExecutor:
         database: Database,
         egress_gate: EgressGate,
         machine_dispatcher: MachineCommandDispatcher,
+        member_service: ChannelMemberService | None = None,
         artifact_store: ArtifactStore | None = None,
         telemetry: TelemetrySink | None = None,
         redis: RedisClient | None = None,
@@ -689,6 +701,9 @@ class KalyRuntimeToolExecutor:
     ) -> None:
         self._database = database
         self._egress_gate = egress_gate
+        self._member_service = (
+            member_service if member_service is not None else egress_gate.member_service
+        )
         self._machine_dispatcher = machine_dispatcher
         self._artifact_store = artifact_store
         self._telemetry = telemetry
@@ -903,11 +918,11 @@ class KalyRuntimeToolExecutor:
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
         draft_id = str(arguments.get("draft_id") or "").strip()
-        raw_to = str(arguments.get("to") or "").strip()
-        if not draft_id or not raw_to:
-            raise ValueError("deliver_draft requires non-empty 'draft_id' and 'to'")
-        target_channel_id = _parse_channel_target(raw_to)
-        mentions = _parse_mentions_arg(arguments.get("mentions"))
+        target_channel_id = str(arguments.get("channel_id") or "").strip()
+        if not draft_id or not target_channel_id:
+            raise ValueError("deliver_draft requires non-empty 'draft_id' and 'channel_id'")
+        to_recipients = _parse_recipients_arg(arguments.get("to"))
+        reply_to_id = _parse_optional_str_arg(arguments.get("reply_to"), "reply_to")
         turn_id = ctx.turn_id or new_id("turn")
         async with self._database.session() as session:
             res = await self._egress_gate.deliver_draft(
@@ -917,7 +932,10 @@ class KalyRuntimeToolExecutor:
                 turn_id=turn_id,
                 expected_token=ctx.fencing_token,
                 draft_id=draft_id,
-                mentions=mentions,
+                to=to_recipients,
+                reply_to=reply_to_id,
+                min_hop_count=ctx.min_hop_count,
+                namespace=ctx.namespace,
                 auto_commit=True,
             )
         return {
@@ -926,8 +944,9 @@ class KalyRuntimeToolExecutor:
             "message_id": res.message.message_id,
             "channel_id": res.message.channel_id,
             "seq": res.message.seq,
-            "to": f"channel:{target_channel_id}",
-            "mentions": list(res.message.mentions),
+            "to": list(res.message.to_members),
+            "reply_to": res.message.reply_to,
+            "woken_members": list(res.woken_members),
         }
 
     async def _tool_discard_draft(
@@ -942,12 +961,12 @@ class KalyRuntimeToolExecutor:
     async def _tool_reply_to(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
-        raw_to = str(arguments.get("to") or "").strip()
+        target_channel_id = str(arguments.get("channel_id") or "").strip()
         content = arguments.get("content")
-        if not raw_to or not isinstance(content, str):
-            raise ValueError("reply_to requires 'to' and string 'content'")
-        target_channel_id = _parse_channel_target(raw_to)
-        mentions = _parse_mentions_arg(arguments.get("mentions"))
+        if not target_channel_id or not isinstance(content, str):
+            raise ValueError("reply_to requires non-empty 'channel_id' and string 'content'")
+        to_recipients = _parse_recipients_arg(arguments.get("to"))
+        reply_to_id = _parse_optional_str_arg(arguments.get("reply_to"), "reply_to")
         raw_attachments = arguments.get("attachments")
         attachments: list[Mapping[str, Any]] | None = (
             [dict(a) for a in raw_attachments if isinstance(a, Mapping)]
@@ -963,8 +982,11 @@ class KalyRuntimeToolExecutor:
                 turn_id=turn_id,
                 expected_token=ctx.fencing_token,
                 content=content,
-                mentions=mentions,
+                to=to_recipients,
+                reply_to=reply_to_id,
                 attachments=attachments,
+                min_hop_count=ctx.min_hop_count,
+                namespace=ctx.namespace,
                 auto_commit=True,
             )
         return {
@@ -972,34 +994,20 @@ class KalyRuntimeToolExecutor:
             "message_id": res.message.message_id,
             "channel_id": res.message.channel_id,
             "seq": res.message.seq,
-            "to": f"channel:{target_channel_id}",
-            "mentions": list(res.message.mentions),
+            "to": list(res.message.to_members),
+            "reply_to": res.message.reply_to,
+            "woken_members": list(res.woken_members),
         }
 
     async def _tool_list_joined_channels(
         self, ctx: TunnelContext, _arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
+        principal = _thread_principal(ctx)
         async with self._database.session() as session:
-            rows = (
-                await session.execute(
-                    select(ChannelMember, col(Channel.status))
-                    .join(Channel, col(Channel.channel_id) == col(ChannelMember.channel_id))
-                    .where(col(ChannelMember.thread_id) == ctx.thread_id)
-                    .order_by(col(ChannelMember.created_at).asc())
-                )
-            ).all()
+            joined = await self._member_service.list_joined_channels(session, principal)
         return {
             "thread_id": ctx.thread_id,
-            "channels": [
-                {
-                    "channel_id": member.channel_id,
-                    "role": member.role,
-                    "auto_wake": member.auto_wake,
-                    "last_consumed_seq": member.last_consumed_seq,
-                    "status": ch_status,
-                }
-                for member, ch_status in rows
-            ],
+            "channels": [view.to_dict() for view in joined],
         }
 
     async def _tool_list_channel_members(
@@ -1008,17 +1016,11 @@ class KalyRuntimeToolExecutor:
         channel_id = str(arguments.get("channel_id") or "").strip()
         if not channel_id:
             raise ValueError("list_channel_members requires non-empty 'channel_id'")
+        principal = _thread_principal(ctx)
         async with self._database.session() as session:
-            membership = await session.get(
-                ChannelMember, (channel_id, "thread", ctx.thread_id)
+            members = await self._member_service.list_channel_members(
+                session, principal, channel_id
             )
-            if membership is None:
-                raise ForbiddenError(
-                    f"Thread '{ctx.thread_id}' is not a member of Channel '{channel_id}'",
-                    code="channel_access_forbidden",
-                    details={"thread_id": ctx.thread_id, "channel_id": channel_id},
-                )
-            members = await repositories.list_channel_members(session, channel_id)
         return {
             "channel_id": channel_id,
             "members": [
@@ -1040,25 +1042,18 @@ class KalyRuntimeToolExecutor:
             raise ValueError("read_channel_messages requires non-empty 'channel_id'")
         after_seq = max(0, int(arguments.get("after_seq", 0)))
         limit = max(1, min(200, int(arguments.get("limit", 50))))
-        only_mentioned_me = bool(arguments.get("only_mentioned_me", False))
+        woken_only = bool(arguments.get("woken_only", False))
         unread_only = bool(arguments.get("unread_only", False))
+        principal = _thread_principal(ctx)
         async with self._database.session() as session:
-            member = await session.get(ChannelMember, (channel_id, "thread", ctx.thread_id))
-            if member is None:
-                raise ForbiddenError(
-                    f"Thread '{ctx.thread_id}' is not a member of Channel '{channel_id}'",
-                    code="channel_access_forbidden",
-                    details={"thread_id": ctx.thread_id, "channel_id": channel_id},
-                )
-            effective_after_seq = (
-                max(after_seq, member.last_consumed_seq) if unread_only else after_seq
-            )
-            msgs = await repositories.list_channel_messages(
+            msgs = await self._member_service.read_messages(
                 session,
+                principal,
                 channel_id,
-                after_seq=effective_after_seq,
+                after_seq=after_seq,
                 limit=limit,
-                mentioned_actor=f"thread:{ctx.thread_id}" if only_mentioned_me else None,
+                unread_only=unread_only,
+                woken_only=woken_only,
             )
         return {
             "channel_id": channel_id,
@@ -1075,28 +1070,16 @@ class KalyRuntimeToolExecutor:
         raw_cid = arguments.get("channel_id")
         channel_id = raw_cid.strip() if isinstance(raw_cid, str) and raw_cid.strip() else None
         limit = max(1, min(100, int(arguments.get("limit", 20))))
-        only_mentioned_me = bool(arguments.get("only_mentioned_me", False))
+        woken_only = bool(arguments.get("woken_only", False))
+        principal = _thread_principal(ctx)
         async with self._database.session() as session:
-            joined = await repositories.list_thread_channels(session, ctx.thread_id)
-            joined_ids = {m.channel_id for m in joined}
-            if channel_id is not None:
-                if channel_id not in joined_ids:
-                    raise ForbiddenError(
-                        f"Thread '{ctx.thread_id}' is not a member of Channel '{channel_id}'",
-                        code="channel_access_forbidden",
-                        details={"thread_id": ctx.thread_id, "channel_id": channel_id},
-                    )
-                scope_channel_ids = [channel_id]
-            else:
-                scope_channel_ids = [m.channel_id for m in joined]
-            if not scope_channel_ids:
-                return {"channel_id": channel_id, "messages": [], "count": 0}
-            matches = await repositories.search_channel_messages(
+            matches = await self._member_service.search_messages(
                 session,
+                principal,
                 query=query,
-                channel_ids=scope_channel_ids,
-                mentioned_actor=f"thread:{ctx.thread_id}" if only_mentioned_me else None,
+                channel_id=channel_id,
                 limit=limit,
+                woken_only=woken_only,
             )
         return {
             "channel_id": channel_id,

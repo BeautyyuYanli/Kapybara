@@ -1,6 +1,6 @@
-"""Orthogonal M:N homogeneous Channel Message Router and anti-loop delivery engine.
+"""Three-stage homogeneous Channel Message Router, structured addressing, and fan-out engine.
 
-Implements Design 03 §4–5 and LD-11 on top of ``kaly.storage.repositories``:
+Implements Design 03 §4–5, LD-5, LD-6, and LD-11 on top of ``kaly.storage.repositories``:
 
 - **Write-ahead transactional persistence**: ``MessageRouter.deliver`` operates
   strictly inside the caller's ``AsyncSession`` transaction (flush-only, never
@@ -8,59 +8,66 @@ Implements Design 03 §4–5 and LD-11 on top of ``kaly.storage.repositories``:
   Callers commit PostgreSQL first and then invoke
   ``await router.publish_notifications(result)`` so uncommitted ghost events
   never leak over Redis Pub/Sub.
-- **Uniform write gate (zero exceptions)**: Every sender (``user``, ``thread``,
-  ``external_actor``, etc.) must hold an active ``role IN ('member', 'moderator')``
-  membership in ``kaly_channel_members`` for ``channel_id``; otherwise
-  ``ForbiddenError(code="channel_write_forbidden")`` is raised before allocating
-  a channel sequence number.
-- **All-member ``@mention`` resolution**: Explicit ``payload.mentions`` and inline
-  ``@<token>`` tokens in ``body_text`` are resolved against active
-  ``kaly_channel_members`` (matching exact ``ActorRef.compact()`` or uniquely
-  matching bare ``actor_id``; never ``Thread.profile_id``) and persisted in
-  ``kaly_channel_messages.mentions``.
-- **``auto_wake`` routing & canonical ascending locks**: Eligible wake candidates
-  are active (non-archived) ``thread`` members with ``role IN ('member', 'moderator')``,
-  ``auto_wake=True``, and ``actor_id != from_id``. Sender fencing (if supplied)
-  and all woken Threads are locked in strictly ascending ``thread_id`` order
-  after the ``Channel`` lock to eliminate AB-BA deadlocks.
-- **Anti-loop credit bucket (LD-11)**: Human ingress (``origin="user"``) resets
-  all distinct ``credit_pool_group_id``s (the Channel's group and woken Threads'
-  groups) in ascending order without deducting credits. Non-human wakes
-  atomically deduct from each woken Thread's ``credit_pool_group_id`` in
-  ascending pool order; on ``auto_wake_paused`` or ``auto_wake_exhausted``,
-  the primary message stays persisted while wake delivery is skipped and
-  recorded in ``DeliveryResult.blocked_threads`` (never injecting synthetic
-  system messages into the Channel).
-- **Delivery ``when`` semantics**: ``when="now"`` nudges ``steer`` and
-  ``when="interrupt"`` nudges ``interrupt`` on ``thread_control_key(tid)``
-  (plus ``WAKE_CHANNEL``) without synthesizing ``ControlSignal(kind="cancel")``.
+- **Stage 1 — Write gate, structured addressing, and ``hop_count`` derivation**:
+  Locks ``Channel`` first and verifies namespace isolation
+  (``403 cross_namespace_forbidden`` when ``expected_namespace`` is supplied)
+  and active writable membership in ``kaly_channel_members``
+  (``403 channel_access_forbidden`` for non-members when ``expected_namespace``
+  is supplied, ``403 channel_write_forbidden`` for ``observer`` roles or
+  low-level non-member writes) before resolving ``idempotency_key`` collisions.
+  ``to`` recipients are strictly validated canonical ``kind:id`` members of
+  ``channel_id`` (``400 invalid_recipient``, zero free-text Markdown regex
+  scanning), and ``reply_to`` must reference an existing message on the same
+  ``channel_id`` (``400 invalid_reply_target``). ``hop_count`` is ``0`` for
+  ``user`` senders and causally derived from ``reply_to``, ``min_hop_count``,
+  and unacknowledged wake messages otherwise.
+- **Stage 2 — Attention routing & anti-loop gate (``woken_members``)**:
+  Evaluates ``targeted`` (default), ``moderator``, and ``broadcast`` policies
+  against active writable ``auto_wake=True`` non-self members. Enforces the
+  ``max_wake_hops`` chain cap and ``ResourceGroup`` credit pools (resetting
+  pools unconditionally on ``user`` messages, recharging non-paused pools on
+  quiet-channel ``hop_count == 0`` root events, and deducting 1 credit per
+  non-``user`` candidate in ascending ``(pool_id, member)`` order otherwise).
+- **Stage 3 — Message commit & zero-delay parallel fan-out**:
+  Persists ``ChannelMessage(to_members, reply_to, stream_id, hop_count,
+  woken_members)``, queues the Channel ``live_event`` Redis frame, enqueues
+  ``InboxDelivery`` + ``WAKE_CHANNEL`` / ``steer`` nudges for woken ``thread``
+  members, and enqueues zero-delay ``MemberCallbackDelivery`` rows +
+  ``MEMBER_CALLBACK_WAKE_CHANNEL`` nudges for matching non-``thread`` webhooks.
 """
 
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
+import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from kaly.storage import repositories
-from kaly.storage.errors import FencingError, ForbiddenError, NotFoundError
+from kaly.storage.errors import (
+    BadRequestError,
+    ConflictError,
+    FencingError,
+    ForbiddenError,
+    NotFoundError,
+)
 from kaly.storage.models import (
+    WRITABLE_CHANNEL_ROLES,
     ChannelMember,
     ChannelMessage,
-    DeliveryWhen,
     InboxDelivery,
-    MessageOrigin,
+    MemberCallback,
     ResourceGroup,
     Thread,
     ThreadEvent,
 )
 from kaly.storage.redis import (
+    MEMBER_CALLBACK_WAKE_CHANNEL,
     WAKE_CHANNEL,
     RedisClient,
     channel_stream_key,
@@ -69,13 +76,6 @@ from kaly.storage.redis import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Matches @actor_id or @kind:actor_id outside email-like word boundaries.
-_MENTION_PATTERN = re.compile(r"(?<![A-Za-z0-9_])@((?:[A-Za-z0-9_-]+:)?[A-Za-z0-9_.-]+)")
-_TRAILING_PUNCTUATION = ".,:;!?)]\"'"
-_WRITABLE_ROLES: frozenset[str] = frozenset({"member", "moderator"})
-_LOW_BUDGET_HINT_THRESHOLD = 2
-_CONTROL_NUDGE_BY_WHEN: Mapping[str, str] = {"now": "steer", "interrupt": "interrupt"}
 
 
 @dataclass(frozen=True)
@@ -110,29 +110,28 @@ class DeliverInput:
     channel_id: str
     from_actor: ActorRef
     content: MessageContent = field(default_factory=MessageContent)
-    origin: MessageOrigin = "user"
-    when: DeliveryWhen = "now"
+    to: Sequence[str] = ()
+    reply_to: str | None = None
+    stream_id: str | None = None
     idempotency_key: str | None = None
-    input_id: str | None = None
-    causation_id: str | None = None
-    correlation_id: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
-    mentions: Sequence[str] = ()
+    min_hop_count: int = 0
     expected_thread_fencing: tuple[str, int] | None = None
+    expected_namespace: str | None = None
 
 
 @dataclass(frozen=True)
-class BlockedThreadInfo:
-    """Record of an eligible wake target skipped due to anti-loop pause or credit exhaustion."""
+class BlockedMemberInfo:
+    """Record of an eligible wake target skipped due to hop cap, pause, or credit exhaustion."""
 
-    thread_id: str
+    member: str
     reason: str
     remaining_credits: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to the canonical API v3 / ``auto_wake_blocked`` dictionary."""
         return {
-            "thread_id": self.thread_id,
+            "member": self.member,
             "reason": self.reason,
             "remaining_credits": self.remaining_credits,
         }
@@ -153,39 +152,47 @@ class DeliveryResult:
     message: ChannelMessage
     created: bool
     deliveries: tuple[InboxDelivery, ...] = ()
-    woken_thread_ids: tuple[str, ...] = ()
-    blocked_threads: tuple[BlockedThreadInfo, ...] = ()
-    budget_hints: dict[str, int] = field(default_factory=dict)
+    woken_members: tuple[str, ...] = ()
+    blocked_members: tuple[BlockedMemberInfo, ...] = ()
     post_commit_events: tuple[PostCommitNotification, ...] = ()
 
 
+def serialize_send_message_response(result: DeliveryResult) -> dict[str, Any]:
+    """Serialize a ``DeliveryResult`` into the Member Plane ``POST /messages`` response."""
+    return {
+        "message": serialize_channel_message(result.message),
+        "message_id": result.message.message_id,
+        "channel_id": result.message.channel_id,
+        "seq": result.message.seq,
+        "created": result.created,
+        "woken_members": list(result.woken_members),
+    }
+
+
 def serialize_channel_message(msg: ChannelMessage) -> dict[str, Any]:
-    """Serialize a persisted ``ChannelMessage`` into the canonical API v3 ``MessageEnvelope``."""
+    """Serialize a ``ChannelMessage`` into the canonical Member-pure ``MessageEnvelope``."""
     from_obj: dict[str, Any] = {"kind": msg.from_kind, "id": msg.from_id}
     if msg.from_display_name is not None:
         from_obj["display_name"] = msg.from_display_name
 
-    metadata = dict(msg.metadata_json)
-    payload: dict[str, Any] = {
+    return {
         "message_id": msg.message_id,
         "channel_id": msg.channel_id,
         "seq": msg.seq,
         "idempotency_key": msg.idempotency_key,
         "from": from_obj,
-        "origin": msg.origin,
-        "causation_id": msg.causation_id,
-        "correlation_id": msg.correlation_id,
-        "mentions": list(msg.mentions),
+        "to": list(msg.to_members),
+        "reply_to": msg.reply_to,
+        "stream_id": msg.stream_id,
+        "hop_count": msg.hop_count,
+        "woken_members": list(msg.woken_members),
         "content": {
             "text": msg.body_text,
             "attachments": [dict(a) for a in msg.attachments_json],
         },
-        "metadata": metadata,
+        "metadata": dict(msg.metadata_json),
         "created_at": msg.created_at.isoformat(),
     }
-    if "turn_id" in metadata and metadata["turn_id"] is not None:
-        payload["turn_id"] = metadata["turn_id"]
-    return payload
 
 
 def serialize_thread_event(event: ThreadEvent) -> dict[str, Any]:
@@ -205,19 +212,22 @@ def serialize_thread_event(event: ThreadEvent) -> dict[str, Any]:
 async def publish_notifications_best_effort(
     redis: RedisClient | None,
     notifications: Sequence[PostCommitNotification],
-) -> None:
-    """Publish queued post-commit Redis notifications best-effort, logging any failures."""
+) -> int:
+    """Publish queued post-commit Redis notifications best-effort; returns published count."""
     if redis is None or not notifications:
-        return
+        return 0
+    published = 0
     for note in notifications:
         try:
             await redis.publish_json(note.topic, note.payload)
+            published += 1
         except Exception:
             logger.warning(
                 "Failed to publish post-commit notification to Redis topic %s",
                 note.topic,
                 exc_info=True,
             )
+    return published
 
 
 def build_thread_event_notifications(
@@ -232,7 +242,8 @@ def build_thread_event_notifications(
     Always emits ``live_event`` to ``thread_events_key(event.thread_id)``. When
     ``channel_id`` is provided and ``event.event_type`` is not a private
     ``transcript_*`` event, also fans out ``execution_step`` to
-    ``channel_stream_key(channel_id)``.
+    ``channel_stream_key(channel_id)`` (consumed exclusively by Control Plane
+    ``WS /v3/stream`` subscribers with ``include_execution_steps=True``).
     """
     effective_turn_id = turn_id if turn_id is not None else event.turn_id
     effective_causation = (
@@ -272,81 +283,81 @@ def build_thread_event_notifications(
 
 
 def _build_channel_live_frame(msg: ChannelMessage) -> PostCommitNotification:
-    serialized = serialize_channel_message(msg)
-    frame: dict[str, Any] = {
-        "type": "live_event",
-        "channel_id": msg.channel_id,
-        "seq": msg.seq,
-        "event": serialized,
-    }
-    turn_id = msg.metadata_json.get("turn_id")
-    if turn_id is not None:
-        frame["turn_id"] = turn_id
-    return PostCommitNotification(topic=channel_stream_key(msg.channel_id), payload=frame)
+    """Build the Member-pure ``live_event`` Redis frame for a committed ``ChannelMessage``."""
+    return PostCommitNotification(
+        topic=channel_stream_key(msg.channel_id),
+        payload={
+            "type": "live_event",
+            "channel_id": msg.channel_id,
+            "seq": msg.seq,
+            "event": serialize_channel_message(msg),
+        },
+    )
 
 
-def _normalize_mention_token(raw: str) -> str:
-    return raw.strip().lstrip("@").rstrip(_TRAILING_PUNCTUATION)
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt
 
 
-def _resolve_mentions_against_members(
+def _validate_structured_recipients(
     *,
-    explicit_mentions: Sequence[str],
-    body_text: str,
-    active_members: Sequence[ChannelMember],
+    channel_id: str,
+    raw_recipients: Sequence[str],
+    active_by_compact: Mapping[str, ChannelMember],
 ) -> list[str]:
-    """Resolve explicit and inline ``@<token>`` mentions against active ``kaly_channel_members``.
-
-    Matches exact ``ActorRef.compact()`` (e.g. ``thread:t_1``, ``user:chat_user``,
-    ``external_actor:host``) or a bare ``actor_id`` when uniquely matching a
-    single active member on the Channel. Never resolves against ``Thread.profile_id``.
-    """
-    exact_map: dict[str, str] = {}
-    bare_counts: dict[str, int] = {}
-    bare_to_compact: dict[str, str] = {}
-    for member in active_members:
-        compact = f"{member.actor_kind}:{member.actor_id}"
-        exact_map[compact] = compact
-        bare_counts[member.actor_id] = bare_counts.get(member.actor_id, 0) + 1
-        bare_to_compact[member.actor_id] = compact
-    unique_bare = {
-        actor_id: compact
-        for actor_id, compact in bare_to_compact.items()
-        if bare_counts.get(actor_id) == 1
-    }
-
-    raw_tokens: list[str] = list(explicit_mentions)
-    for match in _MENTION_PATTERN.finditer(body_text):
-        raw_tokens.append(match.group(1))
-
-    resolved: list[str] = []
+    """Deduplicate and validate canonical ``kind:id`` recipients against active members."""
+    validated: list[str] = []
     seen: set[str] = set()
-    for raw in raw_tokens:
-        token = _normalize_mention_token(raw)
-        if not token:
-            continue
-        matched = exact_map.get(token) or unique_bare.get(token)
-        if matched is None or matched in seen:
-            continue
-        seen.add(matched)
-        resolved.append(matched)
-    return resolved
+    for raw in raw_recipients:
+        cleaned = raw.strip()
+        kind, sep, actor_id = cleaned.partition(":")
+        if not sep or not kind or not actor_id or cleaned not in active_by_compact:
+            raise BadRequestError(
+                f"Recipient '{raw}' is not an active member of Channel '{channel_id}'",
+                code="invalid_recipient",
+                details={"channel_id": channel_id, "recipient": raw},
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            validated.append(cleaned)
+    return validated
 
 
 class MessageRouter:
-    """Homogeneous M:N Channel bus router enforcing uniform write gating and anti-loop rules.
+    """Three-stage Channel bus router enforcing structured addressing and anti-loop rules.
 
     ``MessageRouter`` holds only an optional ``RedisClient`` for post-commit
-    Pub/Sub fan-out and is completely stateless across requests.
+    Pub/Sub fan-out and anti-loop tuning constants; it is completely stateless
+    across requests.
     """
 
-    def __init__(self, redis: RedisClient | None = None) -> None:
+    def __init__(
+        self,
+        redis: RedisClient | None = None,
+        *,
+        max_wake_hops: int = 16,
+        auto_wake_idle_reset_seconds: int = 300,
+    ) -> None:
         self._redis = redis
+        self._max_wake_hops = max(1, max_wake_hops)
+        self._auto_wake_idle_reset_seconds = max(0, auto_wake_idle_reset_seconds)
 
     @property
     def redis(self) -> RedisClient | None:
         """Optional ``RedisClient`` used for post-commit Pub/Sub fan-out."""
         return self._redis
+
+    @property
+    def max_wake_hops(self) -> int:
+        """Maximum causal wake chain depth before subsequent auto-wakes are blocked."""
+        return self._max_wake_hops
+
+    @property
+    def auto_wake_idle_reset_seconds(self) -> int:
+        """Channel quiet window in seconds before a root event recharges non-paused pools."""
+        return self._auto_wake_idle_reset_seconds
 
     async def deliver(
         self,
@@ -364,21 +375,31 @@ class MessageRouter:
         Raises:
             NotFoundError: Target Channel (or fenced sender Thread) does not exist.
             TombstonedError: Target Channel or woken Thread scope is tombstoned.
-            ForbiddenError: Sender is not a writable (``member | moderator``)
-                member of ``channel_id`` (``channel_write_forbidden``).
+            ForbiddenError: Channel belongs to a different namespace than
+                ``expected_namespace`` (``cross_namespace_forbidden``), sender
+                is not a member of ``channel_id`` (``channel_access_forbidden``
+                when ``expected_namespace`` is supplied, else
+                ``channel_write_forbidden``), or sender lacks a writable
+                ``member | moderator`` role (``channel_write_forbidden``).
+            BadRequestError: ``to`` contains a non-member or non-canonical entry
+                (``invalid_recipient``), or ``reply_to`` does not belong to
+                ``channel_id`` (``invalid_reply_target``).
             FencingError: ``expected_thread_fencing`` token no longer matches.
             ConflictError: Target Channel is archived (``channel_retired``) or
                 ``idempotency_key`` conflicts across Channels (``duplicate``).
         """
-        channel, existing = await repositories.prepare_channel_for_message_append(
+        effective_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+
+        # Stage 1: Lock Channel, verify namespace/tombstones, then sender membership/write access
+        # BEFORE resolving idempotency_key so unauthorized callers never probe cross-channel keys.
+        channel, _ = await repositories.prepare_channel_for_message_append(
             session,
             channel_id=payload.channel_id,
-            idempotency_key=payload.idempotency_key,
+            idempotency_key=None,
+            expected_namespace=payload.expected_namespace,
+            require_active=False,
         )
-        if existing is not None:
-            return DeliveryResult(message=existing, created=False)
 
-        # 1 query on kaly_channel_members + 1 batch scalar query on member Thread statuses.
         members = await repositories.list_channel_members(session, payload.channel_id)
         member_thread_ids = [m.actor_id for m in members if m.actor_kind == "thread"]
         thread_status_by_id: dict[str, str] = {}
@@ -393,88 +414,151 @@ class MessageRouter:
             ).all()
             thread_status_by_id = {tid: status for tid, status in thread_rows}
 
-        # Single in-memory pass:
-        # 1. Uniform write gate (zero exceptions)
-        # 2. Active member list for @mention resolution
-        # 3. Eligible auto_wake candidate Threads
-        sender_writable = False
+        sender_compact = payload.from_actor.compact()
         active_members: list[ChannelMember] = []
+        active_by_compact: dict[str, ChannelMember] = {}
         eligible_wake_order: list[str] = []
-        eligible_roles_by_tid: dict[str, str] = {}
-        self_thread_id = payload.from_actor.id if payload.from_actor.kind == "thread" else None
+        eligible_roles: dict[str, str] = {}
 
         for member in members:
             if member.actor_kind == "thread":
                 status = thread_status_by_id.get(member.actor_id)
                 if status is None or status == "archived":
                     continue
+            compact = f"{member.actor_kind}:{member.actor_id}"
             active_members.append(member)
+            active_by_compact[compact] = member
             if (
-                member.actor_kind == payload.from_actor.kind
-                and member.actor_id == payload.from_actor.id
-                and member.role in _WRITABLE_ROLES
-            ):
-                sender_writable = True
-            if (
-                member.actor_kind == "thread"
-                and member.role in _WRITABLE_ROLES
+                member.role in WRITABLE_CHANNEL_ROLES
                 and member.auto_wake
-                and member.actor_id != self_thread_id
+                and compact != sender_compact
             ):
-                eligible_wake_order.append(member.actor_id)
-                eligible_roles_by_tid[member.actor_id] = member.role
+                eligible_wake_order.append(compact)
+                eligible_roles[compact] = member.role
 
-        if not sender_writable:
+        sender_member = active_by_compact.get(sender_compact)
+        if sender_member is None:
+            error_code = (
+                "channel_access_forbidden"
+                if payload.expected_namespace is not None
+                else "channel_write_forbidden"
+            )
             raise ForbiddenError(
-                f"Actor '{payload.from_actor.compact()}' is not a writable member of "
-                f"Channel '{payload.channel_id}'",
-                code="channel_write_forbidden",
+                f"Actor '{sender_compact}' is not a member of Channel '{payload.channel_id}'",
+                code=error_code,
                 details={
                     "channel_id": payload.channel_id,
                     "actor_kind": payload.from_actor.kind,
                     "actor_id": payload.from_actor.id,
                 },
             )
+        if sender_member.role not in WRITABLE_CHANNEL_ROLES:
+            raise ForbiddenError(
+                f"Actor '{sender_compact}' does not have write access to "
+                f"Channel '{payload.channel_id}'",
+                code="channel_write_forbidden",
+                details={
+                    "channel_id": payload.channel_id,
+                    "actor_kind": payload.from_actor.kind,
+                    "actor_id": payload.from_actor.id,
+                    "role": sender_member.role,
+                },
+            )
 
-        resolved_mentions = _resolve_mentions_against_members(
-            explicit_mentions=payload.mentions,
-            body_text=payload.content.text,
-            active_members=active_members,
+        if payload.idempotency_key is not None:
+            existing = await repositories.find_channel_message_by_idempotency_key(
+                session,
+                channel_id=payload.channel_id,
+                idempotency_key=payload.idempotency_key,
+            )
+            if existing is not None:
+                return DeliveryResult(
+                    message=existing,
+                    created=False,
+                    woken_members=tuple(existing.woken_members),
+                )
+
+        if channel.status != "active":
+            raise ConflictError(
+                f"Channel '{payload.channel_id}' is archived",
+                code="channel_retired",
+                details={"channel_id": payload.channel_id},
+            )
+
+        prev_channel_updated_at = _ensure_utc(channel.updated_at)
+
+        validated_to = _validate_structured_recipients(
+            channel_id=payload.channel_id,
+            raw_recipients=payload.to,
+            active_by_compact=active_by_compact,
         )
 
-        # Compute routed wake candidates according to dispatch_policy.
-        eligible_set = set(eligible_wake_order)
-        mentioned_eligible_tids: list[str] = []
-        for compact in resolved_mentions:
-            if compact.startswith("thread:"):
-                tid = compact.removeprefix("thread:")
-                if tid in eligible_set and tid not in mentioned_eligible_tids:
-                    mentioned_eligible_tids.append(tid)
+        parent_msg: ChannelMessage | None = None
+        if payload.reply_to is not None:
+            parent_msg = await repositories.get_channel_message(session, payload.reply_to)
+            if parent_msg is None or parent_msg.channel_id != payload.channel_id:
+                raise BadRequestError(
+                    f"reply_to message '{payload.reply_to}' not found in "
+                    f"Channel '{payload.channel_id}'",
+                    code="invalid_reply_target",
+                    details={
+                        "channel_id": payload.channel_id,
+                        "reply_to": payload.reply_to,
+                    },
+                )
 
-        routed_woken_tids: list[str] = []
-        if channel.dispatch_policy == "mention_only":
-            if mentioned_eligible_tids:
-                routed_woken_tids = list(mentioned_eligible_tids)
+        if payload.from_actor.kind == "user":
+            hop_count = 0
+        else:
+            reply_hop = (parent_msg.hop_count + 1) if parent_msg is not None else 0
+            unacked_wake_hop = (
+                await session.execute(
+                    select(sa.func.max(col(ChannelMessage.hop_count))).where(
+                        col(ChannelMessage.channel_id) == payload.channel_id,
+                        col(ChannelMessage.seq) > sender_member.last_consumed_seq,
+                        col(ChannelMessage.woken_members).contains([sender_compact]),
+                    )
+                )
+            ).scalar_one_or_none()
+            hop_count = max(
+                reply_hop,
+                max(0, payload.min_hop_count),
+                (unacked_wake_hop + 1) if unacked_wake_hop is not None else 0,
+            )
+
+        # Stage 2: Attention routing (`targeted` | `moderator` | `broadcast`).
+        eligible_set = set(eligible_wake_order)
+        parent_compact = (
+            f"{parent_msg.from_kind}:{parent_msg.from_id}" if parent_msg is not None else None
+        )
+        explicit_eligible = [c for c in validated_to if c in eligible_set]
+
+        routed_candidates: list[str] = []
+        if channel.dispatch_policy == "targeted":
+            if validated_to:
+                routed_candidates = list(explicit_eligible)
+            elif parent_compact is not None:
+                if parent_compact in eligible_set:
+                    routed_candidates = [parent_compact]
             elif (
-                payload.origin == "user"
+                hop_count == 0
                 and channel.default_responder is not None
                 and channel.default_responder in eligible_set
             ):
-                routed_woken_tids = [channel.default_responder]
+                routed_candidates = [channel.default_responder]
         elif channel.dispatch_policy == "moderator":
-            moderator_tids = [
-                tid
-                for tid in eligible_wake_order
-                if eligible_roles_by_tid.get(tid) == "moderator"
+            moderators = [
+                c for c in eligible_wake_order if eligible_roles.get(c) == "moderator"
             ]
-            mentioned_member_tids = [
-                tid
-                for tid in mentioned_eligible_tids
-                if eligible_roles_by_tid.get(tid) == "member"
-            ]
-            routed_woken_tids = list(dict.fromkeys([*moderator_tids, *mentioned_member_tids]))
+            if validated_to:
+                explicit_targets = explicit_eligible
+            elif parent_compact is not None and parent_compact in eligible_set:
+                explicit_targets = [parent_compact]
+            else:
+                explicit_targets = []
+            routed_candidates = list(dict.fromkeys([*moderators, *explicit_targets]))
         elif channel.dispatch_policy == "broadcast":
-            routed_woken_tids = list(eligible_wake_order)
+            routed_candidates = list(eligible_wake_order)
 
         # Canonical ascending lock acquisition across sender (if fenced) and woken Threads.
         sender_fencing_tid = (
@@ -482,7 +566,9 @@ class MessageRouter:
             if payload.expected_thread_fencing is not None
             else None
         )
-        lock_tid_set: set[str] = set(routed_woken_tids)
+        lock_tid_set: set[str] = {
+            c.removeprefix("thread:") for c in routed_candidates if c.startswith("thread:")
+        }
         if sender_fencing_tid is not None:
             lock_tid_set.add(sender_fencing_tid)
         thread_lock_ids = sorted(lock_tid_set)
@@ -495,6 +581,7 @@ class MessageRouter:
                     .where(col(Thread.thread_id).in_(thread_lock_ids))
                     .order_by(col(Thread.thread_id).asc())
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             ).scalars().all()
             locked_threads = {t.thread_id: t for t in locked_rows}
@@ -517,13 +604,162 @@ class MessageRouter:
                     },
                 )
 
-        # Filter out any woken Thread that transitioned to archived concurrently before locking.
-        active_routed_tids = [
-            tid
-            for tid in routed_woken_tids
-            if tid in locked_threads and locked_threads[tid].status != "archived"
+        # Filter out any routed Thread that transitioned to archived concurrently before locking.
+        active_candidates: list[str] = []
+        for compact in routed_candidates:
+            if compact.startswith("thread:"):
+                tid = compact.removeprefix("thread:")
+                locked_t = locked_threads.get(tid)
+                if locked_t is None or locked_t.status == "archived":
+                    continue
+            active_candidates.append(compact)
+
+        # Hop cap & ResourceGroup anti-loop credit gate (LD-11).
+        blocked_by_compact: dict[str, BlockedMemberInfo] = {}
+
+        if hop_count >= self._max_wake_hops:
+            for compact in active_candidates:
+                blocked_by_compact[compact] = BlockedMemberInfo(
+                    member=compact,
+                    reason="max_wake_hops_exceeded",
+                    remaining_credits=None,
+                )
+        else:
+            candidate_rg_by_compact: dict[str, str | None] = {}
+            touched_rg_ids: set[str] = {channel.resource_group_id}
+            for compact in active_candidates:
+                kind, _, actor_id = compact.partition(":")
+                if kind == "user":
+                    candidate_rg_by_compact[compact] = None
+                elif kind == "thread":
+                    rg_id = locked_threads[actor_id].resource_group_id
+                    candidate_rg_by_compact[compact] = rg_id
+                    touched_rg_ids.add(rg_id)
+                else:
+                    candidate_rg_by_compact[compact] = channel.resource_group_id
+
+            rg_rows = (
+                await session.execute(
+                    select(
+                        col(ResourceGroup.resource_group_id),
+                        col(ResourceGroup.credit_pool_group_id),
+                        col(ResourceGroup.auto_wake_paused),
+                        col(ResourceGroup.auto_wake_credits),
+                    ).where(col(ResourceGroup.resource_group_id).in_(sorted(touched_rg_ids)))
+                )
+            ).all()
+            pool_by_rg = {rg_id: pool_id for rg_id, pool_id, _, _ in rg_rows}
+            rg_paused_by_id = {rg_id: paused for rg_id, _, paused, _ in rg_rows}
+            rg_credits_by_id = {rg_id: credits for rg_id, _, _, credits in rg_rows}
+
+            missing_pool_ids = sorted(
+                {pool_id for pool_id in pool_by_rg.values() if pool_id not in rg_paused_by_id}
+            )
+            if missing_pool_ids:
+                pool_rows = (
+                    await session.execute(
+                        select(
+                            col(ResourceGroup.resource_group_id),
+                            col(ResourceGroup.auto_wake_paused),
+                            col(ResourceGroup.auto_wake_credits),
+                        ).where(col(ResourceGroup.resource_group_id).in_(missing_pool_ids))
+                    )
+                ).all()
+                for pool_id, paused, credits in pool_rows:
+                    rg_paused_by_id[pool_id] = paused
+                    rg_credits_by_id[pool_id] = credits
+
+            is_user_sender = payload.from_actor.kind == "user"
+            is_quiet_channel_root = (
+                hop_count == 0
+                and (effective_now - prev_channel_updated_at).total_seconds()
+                >= self._auto_wake_idle_reset_seconds
+            )
+
+            if is_user_sender or is_quiet_channel_root:
+                distinct_pools = sorted(
+                    {pool_by_rg.get(rg_id, rg_id) for rg_id in touched_rg_ids}
+                )
+                recharged_by_pool: dict[str, ResourceGroup] = {}
+                for pool_id in distinct_pools:
+                    recharged_by_pool[pool_id] = await repositories.reset_auto_wake_credits(
+                        session,
+                        pool_id,
+                        respect_paused=not is_user_sender,
+                        now=effective_now,
+                    )
+                if not is_user_sender:
+                    # Quiet-channel root events recharge non-paused pools without
+                    # bypassing an explicit auto_wake_paused kill switch or a
+                    # zero auto_wake_credit_limit.
+                    for compact in active_candidates:
+                        target_rg_id = candidate_rg_by_compact[compact]
+                        if target_rg_id is None:
+                            continue
+                        pool_id = pool_by_rg.get(target_rg_id, target_rg_id)
+                        recharged_rg = recharged_by_pool.get(pool_id)
+                        is_paused = (
+                            bool(rg_paused_by_id.get(target_rg_id))
+                            or bool(rg_paused_by_id.get(pool_id))
+                            or (recharged_rg is not None and recharged_rg.auto_wake_paused)
+                        )
+                        if is_paused:
+                            blocked_by_compact[compact] = BlockedMemberInfo(
+                                member=compact,
+                                reason="auto_wake_paused",
+                                remaining_credits=(
+                                    recharged_rg.auto_wake_credits
+                                    if recharged_rg is not None
+                                    else rg_credits_by_id.get(pool_id)
+                                ),
+                            )
+                        elif (
+                            recharged_rg is not None
+                            and recharged_rg.auto_wake_credit_limit is not None
+                            and (recharged_rg.auto_wake_credits or 0) <= 0
+                        ):
+                            blocked_by_compact[compact] = BlockedMemberInfo(
+                                member=compact,
+                                reason="auto_wake_exhausted",
+                                remaining_credits=0,
+                            )
+            else:
+                non_user_candidates = [
+                    c for c in active_candidates if candidate_rg_by_compact[c] is not None
+                ]
+                ordered_by_pool = sorted(
+                    non_user_candidates,
+                    key=lambda compact: (
+                        pool_by_rg.get(
+                            candidate_rg_by_compact[compact] or "",
+                            candidate_rg_by_compact[compact] or "",
+                        ),
+                        compact,
+                    ),
+                )
+                for compact in ordered_by_pool:
+                    target_rg_id = candidate_rg_by_compact[compact]
+                    assert target_rg_id is not None
+                    credit_res = await repositories.decrement_auto_wake_credit(
+                        session, target_rg_id, now=effective_now
+                    )
+                    if not credit_res.allowed:
+                        blocked_by_compact[compact] = BlockedMemberInfo(
+                            member=compact,
+                            reason=credit_res.reason or "auto_wake_exhausted",
+                            remaining_credits=credit_res.remaining_credits,
+                        )
+
+        unblocked_woken_compacts = [
+            compact for compact in active_candidates if compact not in blocked_by_compact
+        ]
+        blocked_members = [
+            blocked_by_compact[compact]
+            for compact in active_candidates
+            if compact in blocked_by_compact
         ]
 
+        # Stage 3: Persist ChannelMessage and enqueue parallel Thread inbox & callback outbox.
         append_res = await repositories.insert_channel_message_locked(
             session,
             channel=channel,
@@ -531,96 +767,37 @@ class MessageRouter:
             from_id=payload.from_actor.id,
             from_display_name=payload.from_actor.display_name,
             body_text=payload.content.text,
-            origin=payload.origin,
+            to_members=validated_to,
+            reply_to=payload.reply_to,
+            stream_id=payload.stream_id,
+            hop_count=hop_count,
+            woken_members=unblocked_woken_compacts,
             idempotency_key=payload.idempotency_key,
-            causation_id=payload.causation_id,
-            correlation_id=payload.correlation_id,
-            mentions=resolved_mentions,
             attachments_json=payload.content.attachments,
             metadata_json=payload.metadata,
-            now=now,
+            now=effective_now,
         )
         primary = append_res.message
         notifications: list[PostCommitNotification] = [_build_channel_live_frame(primary)]
 
-        # Resolve credit_pool_group_id for all touched ResourceGroups to update in ascending order.
-        touched_rg_ids = {channel.resource_group_id} | {
-            locked_threads[tid].resource_group_id for tid in active_routed_tids
-        }
-        pool_by_rg: dict[str, str] = {}
-        if touched_rg_ids:
-            rg_pool_rows = (
-                await session.execute(
-                    select(
-                        col(ResourceGroup.resource_group_id),
-                        col(ResourceGroup.credit_pool_group_id),
-                    ).where(col(ResourceGroup.resource_group_id).in_(sorted(touched_rg_ids)))
-                )
-            ).all()
-            pool_by_rg = {rg_id: pool_id for rg_id, pool_id in rg_pool_rows}
-
-        blocked_by_tid: dict[str, BlockedThreadInfo] = {}
-        budget_hints: dict[str, int] = {}
-
-        if payload.origin == "user":
-            distinct_pools = sorted(
-                {pool_by_rg.get(rg_id, rg_id) for rg_id in touched_rg_ids}
-            )
-            for pool_id in distinct_pools:
-                await repositories.reset_auto_wake_credits(session, pool_id, now=now)
-        else:
-            # Decrement credits in ascending credit_pool_group_id order to prevent pool deadlocks.
-            tids_by_pool = sorted(
-                active_routed_tids,
-                key=lambda tid: (
-                    pool_by_rg.get(
-                        locked_threads[tid].resource_group_id,
-                        locked_threads[tid].resource_group_id,
-                    ),
-                    tid,
-                ),
-            )
-            for tid in tids_by_pool:
-                target_rg_id = locked_threads[tid].resource_group_id
-                credit_res = await repositories.decrement_auto_wake_credit(
-                    session, target_rg_id, now=now
-                )
-                if not credit_res.allowed:
-                    blocked_by_tid[tid] = BlockedThreadInfo(
-                        thread_id=tid,
-                        reason=credit_res.reason or "auto_wake_exhausted",
-                        remaining_credits=credit_res.remaining_credits,
-                    )
-                    continue
-                if (
-                    credit_res.remaining_credits is not None
-                    and credit_res.remaining_credits <= _LOW_BUDGET_HINT_THRESHOLD
-                ):
-                    budget_hints[tid] = credit_res.remaining_credits
-
         deliveries: list[InboxDelivery] = []
-        woken_thread_ids: list[str] = []
-        blocked_threads: list[BlockedThreadInfo] = []
         checked_tombstone_rgs: set[str] = {channel.resource_group_id}
 
-        for tid in active_routed_tids:
-            if tid in blocked_by_tid:
-                blocked_threads.append(blocked_by_tid[tid])
+        for compact in unblocked_woken_compacts:
+            if not compact.startswith("thread:"):
                 continue
+            tid = compact.removeprefix("thread:")
             target_thread = locked_threads[tid]
             need_tombstone_check = target_thread.resource_group_id not in checked_tombstone_rgs
             delivery = await repositories.enqueue_inbox_delivery_locked(
                 session,
                 thread=target_thread,
                 channel_message_id=primary.message_id,
-                input_id=payload.input_id,
-                when=payload.when,
                 check_tombstone=need_tombstone_check,
-                now=now,
+                now=effective_now,
             )
             checked_tombstone_rgs.add(target_thread.resource_group_id)
             deliveries.append(delivery)
-            woken_thread_ids.append(tid)
 
             notifications.append(
                 PostCommitNotification(
@@ -633,17 +810,70 @@ class MessageRouter:
                     },
                 )
             )
-            nudge_kind = _CONTROL_NUDGE_BY_WHEN.get(payload.when)
-            if nudge_kind is not None:
+            notifications.append(
+                PostCommitNotification(
+                    topic=thread_control_key(tid),
+                    payload={
+                        "type": "steer",
+                        "thread_id": tid,
+                        "channel_id": payload.channel_id,
+                        "message_id": primary.message_id,
+                        "delivery_id": delivery.delivery_id,
+                    },
+                )
+            )
+
+        # Zero-delay MemberCallback outbox enqueue for matching non-thread Channel members.
+        non_thread_pairs = [
+            (m.actor_kind, m.actor_id)
+            for m in active_members
+            if m.actor_kind != "thread" and f"{m.actor_kind}:{m.actor_id}" != sender_compact
+        ]
+        if non_thread_pairs:
+            cb_rows = (
+                await session.execute(
+                    select(MemberCallback).where(
+                        col(MemberCallback.namespace) == channel.namespace,
+                        sa.tuple_(
+                            col(MemberCallback.actor_kind),
+                            col(MemberCallback.actor_id),
+                        ).in_(non_thread_pairs),
+                    )
+                )
+            ).scalars().all()
+
+            unblocked_set = set(unblocked_woken_compacts)
+            enqueued_any_callback = False
+            for cb in cb_rows:
+                if cb.channel_ids is not None and payload.channel_id not in cb.channel_ids:
+                    continue
+                cb_compact = f"{cb.actor_kind}:{cb.actor_id}"
+                if cb.mode == "wake":
+                    if cb_compact not in unblocked_set:
+                        continue
+                    trigger = "wake"
+                else:
+                    trigger = "message"
+                await repositories.enqueue_member_callback_delivery(
+                    session,
+                    namespace=channel.namespace,
+                    actor_kind=cb.actor_kind,
+                    actor_id=cb.actor_id,
+                    channel_id=payload.channel_id,
+                    channel_message_id=primary.message_id,
+                    trigger=trigger,
+                    now=effective_now,
+                )
+                enqueued_any_callback = True
+
+            if enqueued_any_callback:
                 notifications.append(
                     PostCommitNotification(
-                        topic=thread_control_key(tid),
+                        topic=MEMBER_CALLBACK_WAKE_CHANNEL,
                         payload={
-                            "type": nudge_kind,
-                            "thread_id": tid,
+                            "type": "wake",
                             "channel_id": payload.channel_id,
                             "message_id": primary.message_id,
-                            "delivery_id": delivery.delivery_id,
                         },
                     )
                 )
@@ -652,9 +882,8 @@ class MessageRouter:
             message=primary,
             created=True,
             deliveries=tuple(deliveries),
-            woken_thread_ids=tuple(woken_thread_ids),
-            blocked_threads=tuple(blocked_threads),
-            budget_hints=budget_hints,
+            woken_members=tuple(unblocked_woken_compacts),
+            blocked_members=tuple(blocked_members),
             post_commit_events=tuple(notifications),
         )
 
@@ -669,7 +898,7 @@ class MessageRouter:
 
 __all__ = [
     "ActorRef",
-    "BlockedThreadInfo",
+    "BlockedMemberInfo",
     "DeliverInput",
     "DeliveryResult",
     "MessageContent",
@@ -678,5 +907,6 @@ __all__ = [
     "build_thread_event_notifications",
     "publish_notifications_best_effort",
     "serialize_channel_message",
+    "serialize_send_message_response",
     "serialize_thread_event",
 ]

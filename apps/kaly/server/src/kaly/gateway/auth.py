@@ -23,6 +23,17 @@ from .deps import GatewayDepsDep
 from .errors import GatewayHTTPError
 
 WS_CLOSE_UNAUTHORIZED = 4001
+WS_CLOSE_FORBIDDEN = 4003
+
+
+def extract_bearer_token(authorization_header: str | None) -> str | None:
+    """Extract the raw token from an ``Authorization: Bearer <token>`` header, or ``None``."""
+    if not authorization_header:
+        return None
+    parts = authorization_header.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    return parts[1].strip() or None
 
 
 def verify_bearer_token(
@@ -32,12 +43,10 @@ def verify_bearer_token(
     """Verify ``Authorization: Bearer <token>`` against ``expected_token`` in constant time."""
     if not expected_token:
         return True
-    if not authorization_header:
+    token = extract_bearer_token(authorization_header)
+    if token is None:
         return False
-    parts = authorization_header.strip().split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        return False
-    return hmac.compare_digest(parts[1], expected_token)
+    return hmac.compare_digest(token, expected_token)
 
 
 async def require_gateway_auth(
@@ -54,6 +63,23 @@ async def require_gateway_auth(
         )
 
 
+async def reject_ws_upgrade(
+    websocket: WebSocket,
+    *,
+    code: str,
+    message: str,
+    close_code: int,
+) -> None:
+    """Accept a connecting WebSocket, emit a structured JSON ``error`` frame, and close it."""
+    if websocket.application_state == WebSocketState.CONNECTING:
+        await websocket.accept()
+    with suppress(RuntimeError, WebSocketDisconnect):
+        await websocket.send_json({"type": "error", "code": code, "message": message})
+    if websocket.application_state != WebSocketState.DISCONNECTED:
+        with suppress(RuntimeError, WebSocketDisconnect):
+            await websocket.close(code=close_code, reason=code)
+
+
 async def authenticate_ws_upgrade(
     websocket: WebSocket,
     expected_token: str | None,
@@ -68,25 +94,21 @@ async def authenticate_ws_upgrade(
     if verify_bearer_token(websocket.headers.get("authorization"), expected_token):
         return True
 
-    if websocket.application_state == WebSocketState.CONNECTING:
-        await websocket.accept()
-    with suppress(RuntimeError, WebSocketDisconnect):
-        await websocket.send_json(
-            {
-                "type": "error",
-                "code": "unauthorized",
-                "message": "Missing or invalid Bearer token",
-            }
-        )
-    if websocket.application_state != WebSocketState.DISCONNECTED:
-        with suppress(RuntimeError, WebSocketDisconnect):
-            await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="unauthorized")
+    await reject_ws_upgrade(
+        websocket,
+        code="unauthorized",
+        message="Missing or invalid Bearer token",
+        close_code=WS_CLOSE_UNAUTHORIZED,
+    )
     return False
 
 
 __all__ = [
+    "WS_CLOSE_FORBIDDEN",
     "WS_CLOSE_UNAUTHORIZED",
     "authenticate_ws_upgrade",
+    "extract_bearer_token",
+    "reject_ws_upgrade",
     "require_gateway_auth",
     "verify_bearer_token",
 ]
