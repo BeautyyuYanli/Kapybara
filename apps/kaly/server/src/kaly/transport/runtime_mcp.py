@@ -33,6 +33,11 @@ from kaly.storage.ids import new_id
 from ._asgi import (
     ClientDisconnectedError,
     PayloadTooLargeError,
+    extract_mcp_tool_call_id,
+    header_value,
+    make_mcp_tool_result,
+    mcp_rpc_error,
+    mcp_rpc_result,
     read_bounded_body,
     require_tunnel_context,
 )
@@ -44,11 +49,10 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 
 STANDARD_RUNTIME_TOOLS: frozenset[str] = frozenset(
     {
+        "reply",
         "deliver_draft",
-        "list_joined_channels",
-        "list_channel_members",
-        "read_channel_messages",
-        "search_channel_messages",
+        "discard_draft",
+        "list_sources",
         "list_attached_machines",
         "machine_keep_awake",
     }
@@ -66,88 +70,59 @@ POLICY_GATED_RUNTIME_TOOLS: frozenset[str] = frozenset(
 )
 
 BUILTIN_RUNTIME_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
+    "reply": {
+        "name": "reply",
+        "description": (
+            "Send a formal reply to a writable bound Switchboard source_id "
+            "(e.g. 'channel:<id>' or 'direct:<id>')."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_id": {
+                    "type": "string",
+                    "description": "Target bound writable Switchboard source_id.",
+                },
+                "content": {"type": "string"},
+                "attachments": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["source_id", "content"],
+        },
+    },
     "deliver_draft": {
         "name": "deliver_draft",
         "description": (
-            "Deliver a staged draft message to a joined writable Channel via EgressGate."
+            "Deliver a staged draft message to a writable bound Switchboard source_id "
+            "via SwitchboardEgressGate."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "draft_id": {"type": "string"},
-                "channel_id": {
+                "source_id": {
                     "type": "string",
-                    "description": "Target joined writable Channel ID.",
-                },
-                "to": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        "Optional canonical recipient members (e.g. 'thread:<id>', 'user:<id>')."
-                    ),
-                },
-                "reply_to": {
-                    "type": "string",
-                    "description": "Optional message_id in the target Channel to reply to.",
+                    "description": "Target bound writable Switchboard source_id.",
                 },
             },
-            "required": ["draft_id", "channel_id"],
+            "required": ["draft_id", "source_id"],
         },
     },
-    "list_joined_channels": {
-        "name": "list_joined_channels",
+    "discard_draft": {
+        "name": "discard_draft",
+        "description": "Discard a previously staged draft without delivering it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"draft_id": {"type": "string"}},
+            "required": ["draft_id"],
+        },
+    },
+    "list_sources": {
+        "name": "list_sources",
         "description": (
-            "List all Channels currently joined by the active Thread with role, auto_wake, "
-            "last_consumed_seq, and status."
+            "List all Switchboard sources currently bound on the active Thread Endpoint "
+            "(source_id, display_name, writable, coalesce_low, sink_kind)."
         ),
         "inputSchema": {"type": "object", "properties": {}},
-    },
-    "list_channel_members": {
-        "name": "list_channel_members",
-        "description": (
-            "List all members (actor_kind, actor_id, role, auto_wake) of a Channel joined by "
-            "the active Thread."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"channel_id": {"type": "string"}},
-            "required": ["channel_id"],
-        },
-    },
-    "read_channel_messages": {
-        "name": "read_channel_messages",
-        "description": (
-            "Read committed messages from a Channel joined by the active Thread (read-only; "
-            "never advances last_consumed_seq)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "channel_id": {"type": "string"},
-                "after_seq": {"type": "integer", "minimum": 0, "default": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
-                "woken_only": {"type": "boolean", "default": False},
-                "unread_only": {"type": "boolean", "default": False},
-            },
-            "required": ["channel_id"],
-        },
-    },
-    "search_channel_messages": {
-        "name": "search_channel_messages",
-        "description": (
-            "Full-text search messages scoped to a joined Channel or all Channels joined by "
-            "the active Thread."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "channel_id": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
-                "woken_only": {"type": "boolean", "default": False},
-            },
-            "required": ["query"],
-        },
     },
     "list_attached_machines": {
         "name": "list_attached_machines",
@@ -297,6 +272,11 @@ class RuntimeToolExecutor(Protocol):
     ``extra_tool_definitions() -> Sequence[Mapping[str, Any]]`` returning full MCP
     tool descriptors (``{"name", "description", "inputSchema"}``) to advertise
     additional tools beyond the built-in catalog.
+
+    Implementations that also satisfy ``TrajectoryAwareRuntimeToolExecutor``
+    receive caller-correlated ``tool_call_id``s (extracted from ``X-Tool-Call-Id``,
+    ``params.tool_call_id``, or ``params._meta.tool_call_id``) and policy-denial
+    callbacks so ``kaly_thread_events`` captures complete MCP tool trajectories.
     """
 
     async def call_tool(
@@ -312,6 +292,33 @@ class RuntimeToolExecutor(Protocol):
         object. Raised exceptions are caught by ``RuntimeMcpApp`` and wrapped into
         ``CallToolResult(isError=True, {"error": "tool_execution_error", ...})``.
         """
+        ...
+
+
+@runtime_checkable
+class TrajectoryAwareRuntimeToolExecutor(RuntimeToolExecutor, Protocol):
+    """Extended ``RuntimeToolExecutor`` supporting caller-correlated IDs and denial hooks."""
+
+    async def record_policy_denied(
+        self,
+        ctx: TunnelContext,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        *,
+        tool_call_id: str | None = None,
+    ) -> None:
+        """Record a fail-closed ``policy_denied`` tool invocation before refusal."""
+        ...
+
+    async def call_tool_with_id(
+        self,
+        ctx: TunnelContext,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        *,
+        tool_call_id: str | None = None,
+    ) -> Any:
+        """Execute an authorized runtime tool call correlated with ``tool_call_id``."""
         ...
 
 
@@ -446,41 +453,6 @@ def _resolve_tool_policy(
     )
 
 
-def _rpc_result(req_id: Any, result: Any) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": req_id, "result": result}
-
-
-def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
-
-
-def _make_tool_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
-    if (
-        isinstance(payload, Mapping)
-        and isinstance(payload.get("content"), list)
-        and "isError" in payload
-    ):
-        result = dict(payload)
-        result["isError"] = bool(payload.get("isError")) or is_error
-        return result
-    if isinstance(payload, str):
-        text = payload
-    else:
-        text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-    return {
-        "content": [{"type": "text", "text": text}],
-        "isError": is_error,
-    }
-
-
-def _header_value(scope: Mapping[str, Any], name: str) -> str | None:
-    target = name.lower().encode("latin-1")
-    for raw_k, raw_v in scope.get("headers") or []:
-        if raw_k.lower() == target:
-            return raw_v.decode("latin-1")
-    return None
-
-
 async def _wait_disconnect(receive: ASGIReceive) -> None:
     while True:
         event = await receive()
@@ -558,7 +530,7 @@ class RuntimeMcpApp:
     def _validate_session_header(
         self, scope: Mapping[str, Any], ctx: TunnelContext
     ) -> tuple[bool, str | None]:
-        sid = _header_value(scope, "mcp-session-id")
+        sid = header_value(scope, "mcp-session-id")
         if not sid:
             return True, None
         session = self._sessions.get(sid)
@@ -592,13 +564,13 @@ class RuntimeMcpApp:
             message = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             await send_json_response(
-                send, 400, _rpc_error(None, -32700, "Parse error: invalid JSON")
+                send, 400, mcp_rpc_error(None, -32700, "Parse error: invalid JSON")
             )
             return
 
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             msg_id = message.get("id") if isinstance(message, dict) else None
-            await send_json_response(send, 400, _rpc_error(msg_id, -32600, "Invalid Request"))
+            await send_json_response(send, 400, mcp_rpc_error(msg_id, -32600, "Invalid Request"))
             return
 
         rpc_method = message.get("method")
@@ -606,7 +578,7 @@ class RuntimeMcpApp:
             await send_json_response(
                 send,
                 400,
-                _rpc_error(message.get("id"), -32600, "Invalid Request: missing method"),
+                mcp_rpc_error(message.get("id"), -32600, "Invalid Request: missing method"),
             )
             return
 
@@ -634,7 +606,7 @@ class RuntimeMcpApp:
             sid = new_id("mcps")
             self._sessions[sid] = _McpSession(session_id=sid, tunnel_id=ctx.tunnel_id)
             extra_headers.append((b"mcp-session-id", sid.encode("ascii")))
-            response_obj = _rpc_result(
+            response_obj = mcp_rpc_result(
                 req_id,
                 {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -653,15 +625,15 @@ class RuntimeMcpApp:
                 return
 
             if rpc_method == "ping":
-                response_obj = _rpc_result(req_id, {})
+                response_obj = mcp_rpc_result(req_id, {})
             elif rpc_method == "tools/list":
-                response_obj = _rpc_result(req_id, {"tools": self._build_tools_list(ctx)})
+                response_obj = mcp_rpc_result(req_id, {"tools": self._build_tools_list(ctx)})
             elif rpc_method == "tools/call":
-                response_obj = await self._handle_tools_call(ctx, req_id, params_map)
+                response_obj = await self._handle_tools_call(scope, ctx, req_id, params_map)
             else:
-                response_obj = _rpc_error(req_id, -32601, f"Method not found: {rpc_method}")
+                response_obj = mcp_rpc_error(req_id, -32601, f"Method not found: {rpc_method}")
 
-        accept = (_header_value(scope, "accept") or "").lower()
+        accept = (header_value(scope, "accept") or "").lower()
         wants_sse_only = "text/event-stream" in accept and "application/json" not in accept
         if wants_sse_only:
             data_str = json.dumps(response_obj, separators=(",", ":"), ensure_ascii=False)
@@ -692,45 +664,61 @@ class RuntimeMcpApp:
 
     async def _handle_tools_call(
         self,
+        scope: Mapping[str, Any],
         ctx: TunnelContext,
         req_id: Any,
         params: Mapping[str, Any],
     ) -> dict[str, Any]:
         tool_name = params.get("name")
         if not isinstance(tool_name, str) or not tool_name:
-            return _rpc_error(req_id, -32602, "Invalid params: 'name' must be a string")
+            return mcp_rpc_error(req_id, -32602, "Invalid params: 'name' must be a string")
         raw_args = params.get("arguments")
         if raw_args is None:
             arguments: Mapping[str, Any] = {}
         elif isinstance(raw_args, Mapping):
             arguments = raw_args
         else:
-            return _rpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object")
+            return mcp_rpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object")
+
+        tool_call_id = extract_mcp_tool_call_id(scope, params)
 
         known_tools = set(_BUILTIN_TOOL_DEFINITIONS)
         known_tools.update(str(d["name"]) for d in self._collect_extra_tool_definitions())
         known_tools.update(ctx.tool_policies.keys())
         if tool_name not in known_tools:
-            return _rpc_result(
+            return mcp_rpc_result(
                 req_id,
-                _make_tool_result({"error": "unknown_tool", "tool_name": tool_name}, is_error=True),
+                make_mcp_tool_result(
+                    {"error": "unknown_tool", "tool_name": tool_name}, is_error=True
+                ),
             )
 
         decision = _resolve_tool_policy(ctx, tool_name, arguments)
         if decision == "deny":
-            return _rpc_result(
+            if isinstance(self._executor, TrajectoryAwareRuntimeToolExecutor):
+                await self._executor.record_policy_denied(
+                    ctx, tool_name, arguments, tool_call_id=tool_call_id
+                )
+            return mcp_rpc_result(
                 req_id,
-                _make_tool_result(
+                make_mcp_tool_result(
                     {"error": "policy_denied", "tool_name": tool_name}, is_error=True
                 ),
             )
 
         try:
-            outcome = await self._executor.call_tool(ctx, tool_name, arguments)
+            if tool_call_id is not None and isinstance(
+                self._executor, TrajectoryAwareRuntimeToolExecutor
+            ):
+                outcome = await self._executor.call_tool_with_id(
+                    ctx, tool_name, arguments, tool_call_id=tool_call_id
+                )
+            else:
+                outcome = await self._executor.call_tool(ctx, tool_name, arguments)
         except Exception as exc:
-            return _rpc_result(
+            return mcp_rpc_result(
                 req_id,
-                _make_tool_result(
+                make_mcp_tool_result(
                     {
                         "error": "tool_execution_error",
                         "tool_name": tool_name,
@@ -740,9 +728,9 @@ class RuntimeMcpApp:
                 ),
             )
 
-        return _rpc_result(
+        return mcp_rpc_result(
             req_id,
-            _make_tool_result(outcome, is_error=is_tool_error_result(outcome)),
+            make_mcp_tool_result(outcome, is_error=is_tool_error_result(outcome)),
         )
 
     async def _handle_get_sse(
@@ -808,7 +796,7 @@ class RuntimeMcpApp:
         ctx: TunnelContext,
         send: ASGISend,
     ) -> None:
-        sid = _header_value(scope, "mcp-session-id")
+        sid = header_value(scope, "mcp-session-id")
         if sid:
             existing = self._sessions.get(sid)
             if existing is not None and existing.tunnel_id == ctx.tunnel_id:
@@ -824,6 +812,7 @@ __all__ = [
     "RuntimeMcpApp",
     "RuntimeToolExecutor",
     "STANDARD_RUNTIME_TOOLS",
+    "TrajectoryAwareRuntimeToolExecutor",
     "is_tool_error_result",
     "resolve_effective_tool_policy",
 ]

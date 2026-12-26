@@ -13,7 +13,11 @@ Member Plane (``WS /v3/member/stream``):
      impersonation with ``4003``.
 2. **Subscribe-before-replay lossless handoff**:
    - Control Plane accepts ``channel``, ``thread``, and ``resource_group``
-     targets, plus opt-in ``include_execution_steps=True``.
+     targets, plus opt-in ``include_execution_steps=True``. On ``thread``
+     subscriptions, live frames include durable ``live_event`` records,
+     ``ephemeral_delta`` chunks (with optional ``endpoint_id``, ``source_id``,
+     and ``stream_id`` fields), and committed direct-source
+     ``switchboard_reply`` frames.
    - Member Plane accepts strictly ``channel`` (supporting ``after_seq: int |
      "unread"`` and ``woken_only: bool``; rejecting ``include_execution_steps``
      via ``extra="forbid"`` and never forwarding ``execution_step`` frames) and
@@ -58,7 +62,7 @@ from pydantic import (
 from sqlmodel import col, select
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from kaly.egress.router import serialize_channel_message, serialize_thread_event
+from kaly.egress.router import serialize_channel_message
 from kaly.member.principal import MemberPrincipal
 from kaly.member.service import MemberDeltaKind, publish_channel_delta
 from kaly.spi.plumbing import KalyMetrics
@@ -71,6 +75,7 @@ from kaly.storage.models import (
     ResourceGroup,
     Thread,
     ThreadEvent,
+    serialize_thread_event,
 )
 from kaly.storage.redis import (
     RedisClient,
@@ -1309,14 +1314,32 @@ class _StreamConnection:
                 if frame_type == "ephemeral_delta":
                     if not sub.include_ephemeral:
                         return True
+                    delta_out: dict[str, Any] = {
+                        "type": "ephemeral_delta",
+                        "sub_id": sub.sub_id,
+                        "thread_id": payload.get("thread_id", sub.target_id),
+                        "turn_id": payload.get("turn_id"),
+                        "part_index": payload.get("part_index", 0),
+                        "delta": payload.get("delta"),
+                    }
+                    for opt_key in ("endpoint_id", "source_id", "stream_id"):
+                        if opt_key in payload and payload[opt_key] is not None:
+                            delta_out[opt_key] = payload[opt_key]
+                    return self.enqueue_frame(delta_out)
+                if frame_type == "switchboard_reply":
                     return self.enqueue_frame(
                         {
-                            "type": "ephemeral_delta",
+                            "type": "switchboard_reply",
                             "sub_id": sub.sub_id,
+                            "reply_id": payload.get("reply_id"),
+                            "endpoint_id": payload.get("endpoint_id"),
+                            "source_id": payload.get("source_id"),
                             "thread_id": payload.get("thread_id", sub.target_id),
-                            "turn_id": payload.get("turn_id"),
-                            "part_index": payload.get("part_index", 0),
-                            "delta": payload.get("delta"),
+                            "stream_id": payload.get("stream_id"),
+                            "idempotency_key": payload.get("idempotency_key"),
+                            "content": payload.get("content"),
+                            "metadata": payload.get("metadata"),
+                            "created_at": payload.get("created_at"),
                         }
                     )
                 return True

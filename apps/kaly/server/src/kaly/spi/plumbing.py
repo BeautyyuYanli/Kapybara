@@ -20,6 +20,7 @@ four runtime subsystems:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import functools
 import hashlib
@@ -122,7 +123,7 @@ async def write_artifact_blob(
     data: bytes,
     filename: str,
     mime: str,
-    http_client: httpx.AsyncClient,
+    http_client: httpx.AsyncClient | None = None,
 ) -> str:
     """Persist ``data`` to ``artifact_store`` (local direct I/O or presigned URL upload)."""
     local_writer = _get_local_blob_io(artifact_store, "write_blob")
@@ -151,13 +152,21 @@ async def write_artifact_blob(
     artifact_uri = descriptor["artifact_uri"]
     upload_url = descriptor["upload_url"]
     method = descriptor.get("method", "PUT").upper()
-    resp = await http_client.request(
-        method,
-        upload_url,
-        content=data,
-        headers={"Content-Type": mime},
-    )
-    resp.raise_for_status()
+    async with contextlib.AsyncExitStack() as stack:
+        client = (
+            http_client
+            if http_client is not None
+            else await stack.enter_async_context(
+                httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0))
+            )
+        )
+        resp = await client.request(
+            method,
+            upload_url,
+            content=data,
+            headers={"Content-Type": mime},
+        )
+        resp.raise_for_status()
     return artifact_uri
 
 

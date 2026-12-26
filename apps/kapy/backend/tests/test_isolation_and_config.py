@@ -86,6 +86,21 @@ def test_pyproject_has_no_kaly_or_redis_dependencies() -> None:
         assert forbidden not in dep_names, f"Unexpected dep: {forbidden}"
 
 
+def test_kapy_backend_dockerfile_forbids_kaly_integration_and_opensol() -> None:
+    """Assert deploy/docker/kapy-backend.Dockerfile never installs Kaly kernel or opensol."""
+    dockerfile = BACKEND_DIR.parents[2] / "deploy" / "docker" / "kapy-backend.Dockerfile"
+    active_lines = [
+        line
+        for line in dockerfile.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    active_text = "\n".join(active_lines)
+    for forbidden in ("apps/kaly", "kapy_integration", "kapy-integration", "opensol"):
+        assert forbidden not in active_text, (
+            f"Forbidden install reference '{forbidden}' in {dockerfile}"
+        )
+
+
 def test_settings_env_parsing_and_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify KAPY_* env parsing, defaults, URL normalization, and CORS formats."""
     for key in (

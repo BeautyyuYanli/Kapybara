@@ -1,8 +1,22 @@
 """Worker-side ``/mcp/ext/{server_id}`` zero-secrets upstream MCP forwarding proxy.
 
-Implements Design 06 §2.2 and Proposal §3.5:
+Implements Design 06 §2.2–2.3 and Proposal §3.5:
 - Resolves ``server_id`` strictly from ``TunnelContext.mcp_servers`` (``404`` if
   unconfigured).
+- Enforces binary ``TunnelContext.tool_policies`` on JSON-RPC 2.0 ``tools/call``
+  requests before forwarding upstream (default ``"allow"``; explicit ``"deny"``
+  fails closed with ``CallToolResult(isError=True, {"error": "policy_denied"})``),
+  resolving keys in precedence order:
+  ``{server_id}:{tool_name}``, ``{server_id}__{tool_name}``,
+  ``{server_id}.{tool_name}``, ``{server_id}/{tool_name}``,
+  ``ext_mcp:{server_id}:{tool_name}``, ``{server_id}:*``, ``{tool_name}``.
+- Correlates caller ``tool_call_id`` in precedence ``X-Tool-Call-Id`` >
+  ``params.tool_call_id`` > ``params._meta.tool_call_id`` (falling back to a
+  fresh ``ext_tc_*`` ID) and notifies an optional ``ExternalMcpObserver`` so
+  ``OarTurnDriver`` records two-phase ``ToolEffect`` and faithful ``tool_call``
+  / ``tool_result`` (``origin="ext_mcp"``) trajectory events without buffering
+  streams (teeing at most ``_MAX_OBSERVED_RESPONSE_BYTES`` = 4 MiB of response
+  body for outcome decoding).
 - Strips sandbox-supplied auth and forwarding/hop-by-hop headers before upstream
   forwarding, then applies headers in precedence order:
   1. Filtered non-sensitive client headers (with ``accept-encoding: identity``).
@@ -17,27 +31,168 @@ Implements Design 06 §2.2 and Proposal §3.5:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
 
 from kaly.spi.plumbing import ManagedAsyncClient
+from kaly.storage.ids import new_id
 
 from ._asgi import (
     STRIPPED_REQUEST_HEADERS,
     ClientDisconnectedError,
     PayloadTooLargeError,
+    extract_mcp_tool_call_id,
     filter_request_headers,
+    make_mcp_tool_result,
+    mcp_rpc_result,
     read_bounded_body,
     require_tunnel_context,
     stream_upstream_http,
 )
-from .context import ExternalMcpServerConfig
+from .context import ExternalMcpServerConfig, ToolPolicyDecision, TunnelContext
 from .reverse_h2 import ASGIReceive, ASGISend
 from .router import send_json_response
 
 _ALLOWED_METHODS: frozenset[str] = frozenset({"POST", "GET", "DELETE"})
+_MAX_OBSERVED_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+@runtime_checkable
+class ExternalMcpObserver(Protocol):
+    """Optional trajectory & ``ToolEffect`` observer for proxied ``/mcp/ext/*`` tool calls."""
+
+    async def on_tool_denied(
+        self,
+        ctx: TunnelContext,
+        *,
+        server_id: str,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        tool_call_id: str,
+    ) -> None:
+        """Record a ``policy_denied`` external MCP tool call."""
+        ...
+
+    async def on_tool_start(
+        self,
+        ctx: TunnelContext,
+        *,
+        server_id: str,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        tool_call_id: str,
+    ) -> None:
+        """Record ``ToolEffect(started)`` + ``tool_call(origin='ext_mcp')`` before forwarding."""
+        ...
+
+    async def on_tool_finish(
+        self,
+        ctx: TunnelContext,
+        *,
+        server_id: str,
+        tool_name: str,
+        tool_call_id: str,
+        status: Literal["completed", "failed"],
+        output: Any,
+    ) -> None:
+        """Record ``ToolEffect`` finish + ``tool_result`` after upstream completes or fails."""
+        ...
+
+
+def _parse_ext_tools_call(
+    scope: Mapping[str, Any], body: bytes
+) -> tuple[Any, str, dict[str, Any], str] | None:
+    """Return ``(req_id, tool_name, arguments, tool_call_id)`` if ``body`` is ``tools/call``."""
+    if not body:
+        return None
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, Mapping) or parsed.get("method") != "tools/call":
+        return None
+    params = parsed.get("params")
+    if not isinstance(params, Mapping):
+        return None
+    tool_name = params.get("name")
+    if not isinstance(tool_name, str) or not tool_name:
+        return None
+    raw_args = params.get("arguments")
+    arguments = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+    tool_call_id = extract_mcp_tool_call_id(scope, params) or new_id("ext_tc")
+    return parsed.get("id"), tool_name, arguments, tool_call_id
+
+
+def _resolve_ext_tool_policy(
+    ctx: TunnelContext, server_id: str, tool_name: str
+) -> ToolPolicyDecision:
+    """Resolve binary policy for an external MCP tool (defaults to ``"allow"``).
+
+    Evaluates ``ctx.tool_policies`` in precedence order:
+    1. ``"{server_id}:{tool_name}"``
+    2. ``"{server_id}__{tool_name}"``
+    3. ``"{server_id}.{tool_name}"``
+    4. ``"{server_id}/{tool_name}"``
+    5. ``"ext_mcp:{server_id}:{tool_name}"``
+    6. ``"{server_id}:*"``
+    7. ``"{tool_name}"``
+    """
+    policies = ctx.tool_policies
+    for key in (
+        f"{server_id}:{tool_name}",
+        f"{server_id}__{tool_name}",
+        f"{server_id}.{tool_name}",
+        f"{server_id}/{tool_name}",
+        f"ext_mcp:{server_id}:{tool_name}",
+        f"{server_id}:*",
+        tool_name,
+    ):
+        raw = policies.get(key)
+        if raw in ("allow", "deny"):
+            return raw  # type: ignore[return-value]
+    return "allow"
+
+
+def _extract_ext_mcp_outcome(
+    status_code: int, raw_body: bytes
+) -> tuple[Literal["completed", "failed"], Any]:
+    """Decode captured JSON/SSE MCP response into ``(status, output)``."""
+    text = raw_body.decode("utf-8", errors="replace").strip()
+    decoded: Any = None
+    if text:
+        try:
+            decoded = json.loads(text)
+        except ValueError:
+            # Handle Streamable HTTP SSE single/multi-event payload (`data: {...}`).
+            for line in reversed(text.splitlines()):
+                stripped = line.strip()
+                if stripped.startswith("data:"):
+                    candidate = stripped.removeprefix("data:").strip()
+                    try:
+                        decoded = json.loads(candidate)
+                        break
+                    except ValueError:
+                        continue
+
+    if status_code >= 400 or status_code == 0:
+        fallback_err: Any = (
+            decoded if decoded is not None else {"status_code": status_code, "body": text}
+        )
+        return "failed", fallback_err
+
+    if isinstance(decoded, Mapping):
+        if "error" in decoded and decoded["error"] is not None:
+            return "failed", decoded["error"]
+        result = decoded.get("result")
+        if isinstance(result, Mapping):
+            is_err = bool(result.get("isError"))
+            return ("failed" if is_err else "completed"), dict(result)
+        return "completed", dict(decoded)
+
+    return "completed", text
 
 
 def _lookup_credential(credentials: Mapping[str, Any], key: str) -> Any:
@@ -101,9 +256,11 @@ class ExternalMcpProxyApp:
         self,
         *,
         client: httpx.AsyncClient | None = None,
+        observer: ExternalMcpObserver | None = None,
         max_request_body_bytes: int = 4 * 1024 * 1024,
         default_timeout_seconds: float = 60.0,
     ) -> None:
+        self._observer = observer
         self._max_request_body_bytes = max_request_body_bytes
         self._default_timeout_seconds = max(1.0, default_timeout_seconds)
         self._http = ManagedAsyncClient(
@@ -170,6 +327,29 @@ class ExternalMcpProxyApp:
                 )
                 return
 
+        parsed_call = _parse_ext_tools_call(scope, body) if method == "POST" else None
+        if parsed_call is not None:
+            req_id, tool_name, arguments, tool_call_id = parsed_call
+            if _resolve_ext_tool_policy(ctx, server_id, tool_name) == "deny":
+                if self._observer is not None:
+                    await self._observer.on_tool_denied(
+                        ctx,
+                        server_id=server_id,
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        tool_call_id=tool_call_id,
+                    )
+                denied_payload = {
+                    "error": "policy_denied",
+                    "tool_name": f"{server_id}:{tool_name}",
+                }
+                await send_json_response(
+                    send,
+                    200,
+                    mcp_rpc_result(req_id, make_mcp_tool_result(denied_payload, is_error=True)),
+                )
+                return
+
         upstream_headers = filter_request_headers(scope, STRIPPED_REQUEST_HEADERS)
         # Prevent upstream gzip buffering on SSE streams.
         upstream_headers["accept-encoding"] = "identity"
@@ -209,15 +389,76 @@ class ExternalMcpProxyApp:
             pool=10.0,
         )
 
-        await stream_upstream_http(
-            self._http.get(),
-            method=method,
-            target_url=target_url,
-            headers=upstream_headers,
-            body=body,
-            send=send,
-            request_timeout=req_timeout,
-            error_label="upstream MCP",
+        if parsed_call is None or self._observer is None:
+            await stream_upstream_http(
+                self._http.get(),
+                method=method,
+                target_url=target_url,
+                headers=upstream_headers,
+                body=body,
+                send=send,
+                request_timeout=req_timeout,
+                error_label="upstream MCP",
+            )
+            return
+
+        _req_id, tool_name, arguments, tool_call_id = parsed_call
+        await self._observer.on_tool_start(
+            ctx,
+            server_id=server_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            tool_call_id=tool_call_id,
+        )
+
+        captured_status = 0
+        captured_chunks: list[bytes] = []
+        captured_bytes = 0
+
+        async def _tee_send(message: dict[str, Any]) -> None:
+            nonlocal captured_status, captured_bytes
+            if message.get("type") == "http.response.start":
+                captured_status = int(message.get("status") or 0)
+            elif message.get("type") == "http.response.body":
+                part = bytes(message.get("body") or b"")
+                if part and captured_bytes < _MAX_OBSERVED_RESPONSE_BYTES:
+                    remaining = _MAX_OBSERVED_RESPONSE_BYTES - captured_bytes
+                    captured_chunks.append(part[:remaining])
+                    captured_bytes += min(len(part), remaining)
+            await send(message)
+
+        try:
+            await stream_upstream_http(
+                self._http.get(),
+                method=method,
+                target_url=target_url,
+                headers=upstream_headers,
+                body=body,
+                send=_tee_send,
+                request_timeout=req_timeout,
+                error_label="upstream MCP",
+            )
+        except Exception as exc:
+            await self._observer.on_tool_finish(
+                ctx,
+                server_id=server_id,
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                status="failed",
+                output={"error": "upstream_mcp_error", "message": str(exc)},
+            )
+            raise
+
+        status, outcome_output = _extract_ext_mcp_outcome(
+            captured_status, b"".join(captured_chunks)
+        )
+        await self._observer.on_tool_finish(
+            ctx,
+            server_id=server_id,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            status=status,
+            output=outcome_output,
         )
 
     async def aclose(self) -> None:
@@ -225,4 +466,4 @@ class ExternalMcpProxyApp:
         await self._http.aclose()
 
 
-__all__ = ["ExternalMcpProxyApp"]
+__all__ = ["ExternalMcpObserver", "ExternalMcpProxyApp"]

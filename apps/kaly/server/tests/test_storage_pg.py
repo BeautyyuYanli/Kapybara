@@ -1,4 +1,4 @@
-"""PostgreSQL integration tests for all 16 tables, constraints, FTS, SKIP LOCKED, and fencing."""
+"""PostgreSQL integration tests for all 18 tables, constraints, FTS, SKIP LOCKED, and fencing."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
+from kaly.loop.wake_hook import ThreadWakeHook
 from kaly.storage import repositories as repo
 from kaly.storage.db import Database
 from kaly.storage.errors import (
@@ -26,20 +27,24 @@ from kaly.storage.models import (
     ChannelMember,
     ChannelMessage,
     ControlSignal,
-    InboxDelivery,
     Machine,
     ResourceGroup,
+    SwitchboardEndpoint,
+    SwitchboardInboxItem,
+    SwitchboardSource,
     Thread,
     ThreadCheckpoint,
     ThreadMachine,
     Tombstone,
     target_metadata,
 )
+from kaly.switchboard.models import SwitchboardEnqueueInput
+from kaly.switchboard.service import SwitchboardService
 
-from .conftest import make_alembic_config
+from .conftest import enqueue_test_thread_input, make_alembic_config
 
 
-async def test_schema_contains_all_16_tables_and_partial_indexes(pg_database: Database) -> None:
+async def test_schema_contains_all_18_tables_and_partial_indexes(pg_database: Database) -> None:
     assert await pg_database.ping() is True
     async with pg_database.engine.connect() as conn:
         tables = set(
@@ -68,10 +73,14 @@ async def test_schema_contains_all_16_tables_and_partial_indexes(pg_database: Da
         )
 
     assert tables == set(target_metadata.tables.keys())
-    assert len(tables) == 16
+    assert len(tables) == 18
     assert "kaly_snapshots" in tables
     assert "kaly_member_callbacks" in tables
     assert "kaly_member_callback_deliveries" in tables
+    assert "kaly_switchboard_endpoints" in tables
+    assert "kaly_switchboard_sources" in tables
+    assert "kaly_switchboard_inbox" in tables
+    assert "kaly_inbox_deliveries" not in tables
     assert "kaly_pending_actions" not in tables
     expected_special_indexes = {
         "ix_kaly_threads_pending_wake",
@@ -80,14 +89,17 @@ async def test_schema_contains_all_16_tables_and_partial_indexes(pg_database: Da
         "ix_kaly_cmsg_to",
         "ix_kaly_cmsg_woken_members",
         "ix_kaly_cmsg_channel_reply_to",
-        "ix_kaly_tev_thread_transcript_seq",
-        "ix_kaly_inbox_thread_status_created",
+        "uq_kaly_swinb_endpoint_idem",
+        "ix_kaly_swinb_ext_msg",
+        "ix_kaly_swinb_pending_src_seq",
+        "ix_kaly_swinb_pending_due",
         "ix_kaly_machines_retired_gc",
         "ix_kaly_threads_running_lease",
         "ix_kaly_cmsg_search_vector",
         "ix_kaly_mcbd_claim",
     }
     assert expected_special_indexes.issubset(indexes)
+    assert "ix_kaly_tev_thread_transcript_seq" not in indexes
 
 
 def test_alembic_downgrade_upgrade_and_check_roundtrip(pg_url: str) -> None:
@@ -225,6 +237,21 @@ def test_alembic_0002_populated_rows_constraints_and_detached_downgrade(pg_url: 
         sync_cleanup = sa.create_engine(sync_url)
         try:
             with sync_cleanup.begin() as conn:
+                conn.execute(
+                    sa.text(
+                        "DELETE FROM kaly_switchboard_inbox WHERE endpoint_id = 'thread:th_mig'"
+                    )
+                )
+                conn.execute(
+                    sa.text(
+                        "DELETE FROM kaly_switchboard_sources WHERE endpoint_id = 'thread:th_mig'"
+                    )
+                )
+                conn.execute(
+                    sa.text(
+                        "DELETE FROM kaly_switchboard_endpoints WHERE endpoint_id = 'thread:th_mig'"
+                    )
+                )
                 conn.execute(
                     sa.text(
                         "DELETE FROM kaly_thread_checkpoints WHERE thread_id = 'th_mig'"
@@ -384,7 +411,20 @@ def test_alembic_0003_populated_rows_upgrade_and_downgrade_roundtrip(pg_url: str
         try:
             with sync_cleanup.begin() as conn:
                 conn.execute(
-                    sa.text("DELETE FROM kaly_inbox_deliveries WHERE target_thread_id = 'th_mig3'")
+                    sa.text(
+                        "DELETE FROM kaly_switchboard_inbox WHERE endpoint_id = 'thread:th_mig3'"
+                    )
+                )
+                conn.execute(
+                    sa.text(
+                        "DELETE FROM kaly_switchboard_sources WHERE endpoint_id = 'thread:th_mig3'"
+                    )
+                )
+                conn.execute(
+                    sa.text(
+                        "DELETE FROM kaly_switchboard_endpoints "
+                        "WHERE endpoint_id = 'thread:th_mig3'"
+                    )
                 )
                 conn.execute(
                     sa.text("DELETE FROM kaly_thread_checkpoints WHERE thread_id = 'th_mig3'")
@@ -528,6 +568,113 @@ async def test_db_constraints_enforced_by_postgresql(pg_database: Database) -> N
         with pytest.raises(IntegrityError) as exc_obs_aw:
             await session.flush()
         assert "ck_kaly_cm_auto_wake" in str(exc_obs_aw.value)
+        await session.rollback()
+
+    # 5. ChannelMember wake_priority & ambient_delivery CHECK constraints.
+    async with pg_database.session() as session:
+        session.add(
+            ChannelMember(
+                channel_id=ch.channel_id,
+                actor_kind="thread",
+                actor_id=th.thread_id,
+                thread_id=th.thread_id,
+                role="member",
+                wake_priority="low",  # type: ignore[arg-type]
+            )
+        )
+        with pytest.raises(IntegrityError) as exc_wp:
+            await session.flush()
+        assert "ck_kaly_cm_wake_priority" in str(exc_wp.value)
+        await session.rollback()
+
+    async with pg_database.session() as session:
+        session.add(
+            ChannelMember(
+                channel_id=ch.channel_id,
+                actor_kind="thread",
+                actor_id=th.thread_id,
+                thread_id=th.thread_id,
+                role="member",
+                ambient_delivery="stream",  # type: ignore[arg-type]
+            )
+        )
+        with pytest.raises(IntegrityError) as exc_amb:
+            await session.flush()
+        assert "ck_kaly_cm_ambient_delivery" in str(exc_amb.value)
+        await session.rollback()
+
+    # 6. SwitchboardEndpoint & SwitchboardInboxItem CHECK & partial-unique constraints.
+    ep_id = f"thread:{th.thread_id}"
+    async with pg_database.session() as session:
+        ep = await session.get(SwitchboardEndpoint, ep_id)
+        assert ep is not None
+        ep.low_max_defer_seconds = 0
+        with pytest.raises(IntegrityError) as exc_defer:
+            await session.flush()
+        assert "ck_kaly_swep_low_max_defer_pos" in str(exc_defer.value)
+        await session.rollback()
+
+    for bad_item, expected_ck in (
+        (
+            SwitchboardInboxItem(
+                inbox_id=new_id("inb"),
+                endpoint_id=ep_id,
+                inbox_seq=1,
+                source_id="direct:chk",
+                priority="urgent",  # type: ignore[arg-type]
+            ),
+            "ck_kaly_swinb_priority",
+        ),
+        (
+            SwitchboardInboxItem(
+                inbox_id=new_id("inb"),
+                endpoint_id=ep_id,
+                inbox_seq=1,
+                source_id="direct:chk",
+                status="bogus",  # type: ignore[arg-type]
+            ),
+            "ck_kaly_swinb_status",
+        ),
+        (
+            SwitchboardInboxItem(
+                inbox_id=new_id("inb"),
+                endpoint_id=ep_id,
+                inbox_seq=0,
+                source_id="direct:chk",
+            ),
+            "ck_kaly_swinb_seq_pos",
+        ),
+    ):
+        async with pg_database.session() as session:
+            session.add(bad_item)
+            with pytest.raises(IntegrityError) as exc_inb:
+                await session.flush()
+            assert expected_ck in str(exc_inb.value)
+            await session.rollback()
+
+    async with pg_database.session() as session:
+        session.add(
+            SwitchboardInboxItem(
+                inbox_id=new_id("inb"),
+                endpoint_id=ep_id,
+                inbox_seq=1,
+                source_id="direct:chk",
+                idempotency_key="dup-idem",
+            )
+        )
+        await session.flush()
+        session.add(
+            SwitchboardInboxItem(
+                inbox_id=new_id("inb"),
+                endpoint_id=ep_id,
+                inbox_seq=2,
+                source_id="direct:chk",
+                idempotency_key="dup-idem",
+            )
+        )
+        with pytest.raises(IntegrityError) as exc_idem:
+            await session.flush()
+        assert "uq_kaly_swinb_endpoint_idem" in str(exc_idem.value)
         await session.rollback()
 
 
@@ -868,9 +1015,10 @@ async def test_same_namespace_cross_group_mount_borrower_retire_owner_retire_and
             from_id="u_1",
             body_text="wake borrower",
         )
-        await repo.enqueue_inbox_delivery(
+        await enqueue_test_thread_input(
             session,
-            target_thread_id=th_borrower.thread_id,
+            thread_id=th_borrower.thread_id,
+            channel_id=ch_borrower.channel_id,
             channel_message_id=msg_b.message.message_id,
         )
         claimed = await repo.claim_pending_threads(session, worker_id="w-1", batch_size=5)
@@ -1149,27 +1297,27 @@ async def test_skip_locked_concurrent_claim_fencing_and_reaper(pg_database: Data
             now=t0 - timedelta(seconds=15),
         )
         mid = msg.message.message_id
-        await repo.enqueue_inbox_delivery(
+        await enqueue_test_thread_input(
             setup,
-            target_thread_id=th1.thread_id,
+            thread_id=th1.thread_id,
             channel_message_id=mid,
             now=t0 - timedelta(seconds=10),
         )
-        await repo.enqueue_inbox_delivery(
+        await enqueue_test_thread_input(
             setup,
-            target_thread_id=th2.thread_id,
+            thread_id=th2.thread_id,
             channel_message_id=mid,
             now=t0 - timedelta(seconds=5),
         )
-        await repo.enqueue_inbox_delivery(
+        await enqueue_test_thread_input(
             setup,
-            target_thread_id=th_live.thread_id,
+            thread_id=th_live.thread_id,
             channel_message_id=mid,
             now=t0 - timedelta(seconds=3),
         )
-        await repo.enqueue_inbox_delivery(
+        await enqueue_test_thread_input(
             setup,
-            target_thread_id=th_future.thread_id,
+            thread_id=th_future.thread_id,
             channel_message_id=mid,
             now=t0 - timedelta(seconds=1),
         )
@@ -1350,9 +1498,9 @@ async def test_anti_loop_credit_pool_clamping_and_cascade_cancel(
         from_id="u_1",
         body_text="go",
     )
-    await repo.enqueue_inbox_delivery(
+    await enqueue_test_thread_input(
         db_session,
-        target_thread_id=th.thread_id,
+        thread_id=th.thread_id,
         channel_message_id=msg_unb.message.message_id,
     )
     await repo.claim_pending_threads(db_session, worker_id="w-1", batch_size=5)
@@ -1408,13 +1556,66 @@ async def test_archive_channel_and_thread_are_strictly_orthogonal(
         msg = await repo.append_channel_message(
             s, channel_id=ch.channel_id, from_kind="user", from_id="u_1", body_text="hi"
         )
-        await repo.enqueue_inbox_delivery(
-            s, target_thread_id=t2.thread_id, channel_message_id=msg.message.message_id
+        await enqueue_test_thread_input(
+            s,
+            thread_id=t1.thread_id,
+            channel_id=ch.channel_id,
+            channel_message_id=msg.message.message_id,
+        )
+        await enqueue_test_thread_input(
+            s,
+            thread_id=t2.thread_id,
+            channel_id=ch.channel_id,
+            channel_message_id=msg.message.message_id,
         )
         claimed = await repo.claim_pending_threads(s, worker_id="w-1", batch_size=5)
-        t2_token = claimed[0].fencing_token
+        claimed_by_tid = {t.thread_id: t for t in claimed}
+        t2_token = claimed_by_tid[t2.thread_id].fencing_token
+        # Release t1 to idle with pending work so archive_channel drops it & resyncs wake.
+        await repo.release_lease(
+            s,
+            thread_id=t1.thread_id,
+            expected_token=claimed_by_tid[t1.thread_id].fencing_token,
+            status="idle",
+            has_pending_work=True,
+        )
+
+        # Flipping member <-> observer via upsert_channel_member syncs SwitchboardSource.writable.
+        await repo.upsert_channel_member(
+            s,
+            channel_id=ch.channel_id,
+            actor_kind="thread",
+            actor_id=t1.thread_id,
+            role="observer",
+            auto_wake=False,
+        )
+        src_ro = await s.get(
+            SwitchboardSource, (f"thread:{t1.thread_id}", f"channel:{ch.channel_id}")
+        )
+        assert src_ro is not None and src_ro.writable is False
+        await repo.upsert_channel_member(
+            s,
+            channel_id=ch.channel_id,
+            actor_kind="thread",
+            actor_id=t1.thread_id,
+            role="member",
+            auto_wake=True,
+        )
+        src_rw = await s.get(
+            SwitchboardSource, (f"thread:{t1.thread_id}", f"channel:{ch.channel_id}")
+        )
+        assert src_rw is not None and src_rw.writable is True
+
+        # Enqueue an additional pending item on t2 before archive_thread.
+        await enqueue_test_thread_input(
+            s,
+            thread_id=t2.thread_id,
+            channel_id=ch.channel_id,
+            text="dropped on thread archive",
+        )
 
         # Archiving running Thread t2 force-cancels, detaches its membership & mount,
+        # retires its SwitchboardEndpoint, drops its sources & pending items,
         # and NEVER archives or mutates Channel ch.
         arch_t2 = await repo.archive_thread(s, t2.thread_id)
         assert arch_t2.cancelled is True
@@ -1425,6 +1626,7 @@ async def test_archive_channel_and_thread_are_strictly_orthogonal(
         assert ch_mid is not None and ch_mid.status == "active"
 
         # Archiving Channel ch detaches remaining Thread t1 without archiving t1,
+        # drops t1's channel:<ch> source & pending inbox items, resyncs t1.has_pending_work=False,
         # and preserves non-Thread member history (user:u_1).
         arch_ch = await repo.archive_channel(s, ch.channel_id)
         assert arch_ch.detached_thread_ids == (t1.thread_id,)
@@ -1436,10 +1638,48 @@ async def test_archive_channel_and_thread_are_strictly_orthogonal(
         t2_after = await repo.get_thread(verify, t2.thread_id)
         assert ch_after is not None and ch_after.status == "archived"
         assert t1_after is not None and t1_after.status == "idle"
+        assert t1_after.has_pending_work is False
         assert t2_after is not None and t2_after.status == "archived"
         assert t2_after.lease_owner is None
         remaining_members = await repo.list_channel_members(verify, ch.channel_id)
         assert [(m.actor_kind, m.actor_id) for m in remaining_members] == [("user", "u_1")]
+
+        # Switchboard cascades: t2 endpoint retired + 0 sources + dropped inbox;
+        # t1 endpoint still active + channel source removed + pending items dropped!
+        ep_t2 = await verify.get(SwitchboardEndpoint, f"thread:{t2.thread_id}")
+        assert ep_t2 is not None and ep_t2.status == "retired"
+        assert (
+            await verify.execute(
+                select(SwitchboardSource).where(
+                    col(SwitchboardSource.endpoint_id) == f"thread:{t2.thread_id}"
+                )
+            )
+        ).scalars().all() == []
+        t2_inb = (
+            await verify.execute(
+                select(SwitchboardInboxItem).where(
+                    col(SwitchboardInboxItem.endpoint_id) == f"thread:{t2.thread_id}"
+                )
+            )
+        ).scalars().all()
+        assert t2_inb and all(i.status == "dropped" for i in t2_inb)
+
+        ep_t1 = await verify.get(SwitchboardEndpoint, f"thread:{t1.thread_id}")
+        assert ep_t1 is not None and ep_t1.status == "active"
+        assert (
+            await verify.get(
+                SwitchboardSource, (f"thread:{t1.thread_id}", f"channel:{ch.channel_id}")
+            )
+            is None
+        )
+        t1_inb = (
+            await verify.execute(
+                select(SwitchboardInboxItem).where(
+                    col(SwitchboardInboxItem.endpoint_id) == f"thread:{t1.thread_id}"
+                )
+            )
+        ).scalars().all()
+        assert t1_inb and all(i.status == "dropped" for i in t1_inb)
 
 
 async def test_messaging_structured_to_fts_and_full_stage3_purge(pg_database: Database) -> None:
@@ -1544,7 +1784,10 @@ async def test_messaging_structured_to_fts_and_full_stage3_purge(pg_database: Da
         th2 = await repo.create_thread(
             s,
             resource_group_id=rg2.resource_group_id,
-            channel_memberships=[repo.ChannelMembershipSpec(channel_id=ch2.channel_id)],
+            channel_memberships=[
+                repo.ChannelMembershipSpec(channel_id=ch1.channel_id),
+                repo.ChannelMembershipSpec(channel_id=ch2.channel_id),
+            ],
         )
         m_rg1 = await repo.create_machine(
             s,
@@ -1568,8 +1811,17 @@ async def test_messaging_structured_to_fts_and_full_stage3_purge(pg_database: Da
             harness_type="oar",
             host_machine_id=m_rg1.machine_id,
         )
-        await repo.enqueue_inbox_delivery(
-            s, target_thread_id=th1.thread_id, channel_message_id=res1.message.message_id
+        await enqueue_test_thread_input(
+            s,
+            thread_id=th1.thread_id,
+            channel_id=ch1.channel_id,
+            channel_message_id=res1.message.message_id,
+        )
+        await enqueue_test_thread_input(
+            s,
+            thread_id=th2.thread_id,
+            channel_id=ch1.channel_id,
+            channel_message_id=res1.message.message_id,
         )
 
         # Archiving an independent channel blocks further writes with channel_retired
@@ -1631,9 +1883,10 @@ async def test_messaging_structured_to_fts_and_full_stage3_purge(pg_database: Da
         assert counts["threads"] == 1
         assert counts["machines"] == 1
         assert counts["channel_messages"] == 1
-        assert counts["inbox_deliveries"] == 1
-        # Deletes BOTH (ch1, th1) and cross-RG (ch2, th1) while preserving (ch2, th2).
-        assert counts["channel_members"] == 2
+        assert counts["switchboard_inbox"] == 2
+        assert counts["switchboard_endpoints"] == 1
+        # Deletes (ch1, th1), cross-RG (ch1, th2), and (ch2, th1); preserves (ch2, th2).
+        assert counts["channel_members"] == 3
         await s.commit()
 
     # Verify all deletions, external checkpoint invalidation, dangling-member cleanup, and
@@ -1644,9 +1897,44 @@ async def test_messaging_structured_to_fts_and_full_stage3_purge(pg_database: Da
         assert await verify.get(Thread, th1.thread_id) is None
         assert await verify.get(Machine, m_rg1.machine_id) is None
         assert await verify.get(ChannelMessage, res1.message.message_id) is None
+        assert await verify.get(SwitchboardEndpoint, f"thread:{th1.thread_id}") is None
+        # Cross-RG surviving thread th2 had its channel:<ch1> source & pending inbox cleaned
+        # and its wake state resynced cleanly when rg1 was retired & purged!
+        th2_after = await repo.get_thread(verify, th2.thread_id)
+        assert th2_after is not None and th2_after.has_pending_work is False
+        assert (
+            await verify.get(
+                SwitchboardSource, (f"thread:{th2.thread_id}", f"channel:{ch1.channel_id}")
+            )
+            is None
+        )
+        assert (
+            await verify.get(
+                SwitchboardSource, (f"thread:{th2.thread_id}", f"channel:{ch2.channel_id}")
+            )
+            is not None
+        )
+        th2_ch1_inb = (
+            await verify.execute(
+                select(SwitchboardInboxItem).where(
+                    col(SwitchboardInboxItem.endpoint_id) == f"thread:{th2.thread_id}",
+                    col(SwitchboardInboxItem.source_id) == f"channel:{ch1.channel_id}",
+                )
+            )
+        ).scalars().all()
+        assert th2_ch1_inb == []
         assert (
             await verify.execute(
-                select(InboxDelivery).where(col(InboxDelivery.target_thread_id) == th1.thread_id)
+                select(SwitchboardSource).where(
+                    col(SwitchboardSource.endpoint_id) == f"thread:{th1.thread_id}"
+                )
+            )
+        ).scalars().all() == []
+        assert (
+            await verify.execute(
+                select(SwitchboardInboxItem).where(
+                    col(SwitchboardInboxItem.endpoint_id) == f"thread:{th1.thread_id}"
+                )
             )
         ).scalars().all() == []
         dangling_members = (
@@ -1699,51 +1987,75 @@ async def test_inbox_fifo_control_and_namespace_purge(
             s, channel_id=ch.channel_id, from_kind="user", from_id="u_1", body_text="m4", now=t0
         )
 
-        await repo.enqueue_inbox_delivery(
+        sb = SwitchboardService(wake_hook=ThreadWakeHook())
+        ep_id = f"thread:{th.thread_id}"
+        await sb.bind_source(
             s,
-            target_thread_id=th.thread_id,
-            channel_message_id=m1.message.message_id,
+            endpoint_id=ep_id,
+            source_id=f"channel:{ch.channel_id}",
+            sink_kind="channel",
+            allow_channel_prefix=True,
+        )
+        enq1 = await sb.enqueue(
+            s,
+            SwitchboardEnqueueInput(
+                endpoint_id=ep_id,
+                source_id=f"channel:{ch.channel_id}",
+                body_text="m1",
+                external_message_id=m1.message.message_id,
+            ),
             now=t0,
         )
-        dlv_first = await repo.enqueue_inbox_delivery(
+        enq2 = await sb.enqueue(
             s,
-            target_thread_id=th.thread_id,
-            channel_message_id=m2.message.message_id,
+            SwitchboardEnqueueInput(
+                endpoint_id=ep_id,
+                source_id=f"channel:{ch.channel_id}",
+                body_text="m2",
+                external_message_id=m2.message.message_id,
+            ),
             now=t0 + timedelta(seconds=1),
         )
-        dlv_second = await repo.enqueue_inbox_delivery(
+        enq3 = await sb.enqueue(
             s,
-            target_thread_id=th.thread_id,
-            channel_message_id=m3.message.message_id,
+            SwitchboardEnqueueInput(
+                endpoint_id=ep_id,
+                source_id=f"channel:{ch.channel_id}",
+                body_text="m3",
+                external_message_id=m3.message.message_id,
+            ),
             now=t0 + timedelta(seconds=2),
         )
-        assert (
-            await repo.withdraw_inbox_delivery(
-                s, thread_id=th.thread_id, message_id=m1.message.message_id
-            )
-            == 1
+        wd_res = await sb.withdraw(
+            s,
+            ep_id,
+            external_message_id=m1.message.message_id,
         )
+        assert wd_res.withdrawn_count == 1
+        assert enq1.item.inbox_id != enq2.item.inbox_id
 
         claimed = await repo.claim_pending_threads(s, worker_id="w-1", batch_size=5, now=t0)
         token = claimed[0].fencing_token
 
-        consumed = await repo.consume_inbox_deliveries(
-            s, thread_id=th.thread_id, expected_token=token
-        )
-        # Strictly FIFO ordered by created_at ASC.
-        assert [d.delivery_id for d in consumed] == [dlv_first.delivery_id, dlv_second.delivery_id]
+        batch = await sb.claim_next_run_batch(s, ep_id, now=t0 + timedelta(seconds=2))
+        assert batch is not None
+        # Strictly FIFO ordered by inbox_seq ASC.
+        assert [it.inbox_id for it in batch.items] == [enq2.item.inbox_id, enq3.item.inbox_id]
 
-        await repo.enqueue_inbox_delivery(
+        await sb.enqueue(
             s,
-            target_thread_id=th.thread_id,
-            channel_message_id=m4.message.message_id,
+            SwitchboardEnqueueInput(
+                endpoint_id=ep_id,
+                source_id=f"channel:{ch.channel_id}",
+                body_text="m4",
+                external_message_id=m4.message.message_id,
+            ),
             now=t0 + timedelta(seconds=3),
         )
-        dropped = await repo.drop_pending_deliveries(
+        dropped = await sb.drop_pending_items(
             s,
-            thread_id=th.thread_id,
+            ep_id,
             drop_reason="admission_denied",
-            expected_token=token,
         )
         assert len(dropped) == 1
         assert dropped[0].status == "dropped"
@@ -1769,7 +2081,8 @@ async def test_inbox_fifo_control_and_namespace_purge(
         assert purge_counts["resource_groups"] == 1
         assert purge_counts["threads"] == 1
         assert purge_counts["control_signals"] == 1
-        assert purge_counts["inbox_deliveries"] == 4
+        assert purge_counts["switchboard_inbox"] == 4
+        assert purge_counts["switchboard_endpoints"] == 1
         await s.commit()
 
     async with pg_database.session() as verify:

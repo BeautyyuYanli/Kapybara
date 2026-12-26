@@ -9,12 +9,42 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from redis.asyncio import Redis
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PostCommitNotification:
+    """Single Redis Pub/Sub notification queued for publication strictly after PG commit."""
+
+    topic: str
+    payload: dict[str, Any]
+
+
+async def publish_notifications_best_effort(
+    redis: RedisClient | None,
+    notifications: Sequence[PostCommitNotification],
+) -> int:
+    """Publish queued post-commit Redis notifications best-effort; returns published count."""
+    if redis is None or not notifications:
+        return 0
+    published = 0
+    for note in notifications:
+        try:
+            await redis.publish_json(note.topic, note.payload)
+            published += 1
+        except Exception:
+            logger.warning(
+                "Failed to publish post-commit notification to Redis topic %s",
+                note.topic,
+                exc_info=True,
+            )
+    return published
 
 WAKE_CHANNEL = "kaly:wake"
 MACHINE_REVOCATIONS_CHANNEL = "kaly:machine:revocations"
@@ -156,9 +186,11 @@ __all__ = [
     "MACHINE_REVOCATIONS_CHANNEL",
     "MEMBER_CALLBACK_WAKE_CHANNEL",
     "WAKE_CHANNEL",
+    "PostCommitNotification",
     "RedisClient",
     "channel_stream_key",
     "member_control_key",
+    "publish_notifications_best_effort",
     "thread_control_key",
     "thread_events_key",
 ]

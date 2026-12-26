@@ -113,8 +113,13 @@ class ModelStreamChunk:
     """Normalized streaming delta emitted by a ``StreamingModelGateway``.
 
     Populated fields depend on ``kind``:
-    - ``"text_delta"``: ``text`` carries the incremental assistant text delta.
-    - ``"thinking_delta"``: ``text`` carries the incremental reasoning/thinking delta.
+    - ``"text_delta"``: ``text`` carries the incremental assistant text delta;
+      ``thought_signature`` may carry an optional provider-opaque signature
+      attached to a Gemini text (or empty-text) part.
+    - ``"thinking_delta"``: ``text`` carries the incremental reasoning/thinking
+      delta; ``thought_signature`` carries optional provider-opaque reasoning
+      signatures (e.g. Anthropic ``signature_delta`` or Gemini ``thoughtSignature``)
+      that may be emitted alongside text or as a standalone signature-only chunk.
     - ``"tool_call_delta"``: ``tool_call_index`` identifies the tool slot;
       ``tool_call_id`` and ``tool_name`` are populated on call start (or when
       supplied by the provider), ``arguments_delta`` carries incremental JSON
@@ -168,7 +173,9 @@ class ModelGateway(Protocol):
 
         Implementations consume ephemeral credentials strictly from ``credentials``
         (never persisting them or mutating process environment) and return
-        ``{"content", "tool_calls", "usage", "finish_reason", "raw"}``.
+        ``{"content", "thinking", "thought_signature", "tool_calls", "usage",
+        "finish_reason", "raw"}`` (where ``"thinking"`` and ``"thought_signature"``
+        are optional ``str | None`` reasoning metadata when emitted by the provider).
         """
         ...
 

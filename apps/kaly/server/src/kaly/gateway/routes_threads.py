@@ -4,6 +4,8 @@ Endpoints (Design 05 §1.3):
 - ``POST /v3/threads``
 - ``GET /v3/threads/{thread_id}``
 - ``GET /v3/threads/{thread_id}/events``
+- ``POST /v3/threads/{thread_id}/inbox``
+- ``POST /v3/threads/{thread_id}/poll``
 - ``POST /v3/threads/{thread_id}/machines``
 - ``DELETE /v3/threads/{thread_id}/machines/{machine_id}``
 - ``POST /v3/threads/{thread_id}/cancel``
@@ -26,12 +28,20 @@ from fastapi import APIRouter, Body, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
-from kaly.egress.router import serialize_thread_event
 from kaly.machine.registry import extract_static_machine_capabilities
 from kaly.storage import repositories
 from kaly.storage.errors import ConflictError, NotFoundError
-from kaly.storage.models import ChannelMember, Machine, Thread, ThreadMachine
+from kaly.storage.models import (
+    ChannelMember,
+    Machine,
+    SwitchboardEndpoint,
+    SwitchboardSource,
+    Thread,
+    ThreadMachine,
+    serialize_thread_event,
+)
 from kaly.storage.redis import WAKE_CHANNEL, thread_control_key
+from kaly.switchboard.models import serialize_switchboard_source
 
 from .auth import require_gateway_auth
 from .deps import (
@@ -43,11 +53,17 @@ from .deps import (
     publish_subscription_control,
     safe_publish_json,
 )
+from .routes_switchboard import (
+    enqueue_endpoint_inbox_committed,
+    poll_endpoint_committed,
+    withdraw_endpoint_inbox_committed,
+)
 from .schemas import (
     ArchiveThreadRequest,
     CancelThreadRequest,
     CreateThreadRequest,
     MountMachineRequest,
+    SwitchboardInboxEnqueueRequest,
     ThreadSignalRequest,
     WithdrawInputRequest,
 )
@@ -91,6 +107,8 @@ def serialize_thread_channel_membership(member: ChannelMember) -> dict[str, Any]
         "channel_id": member.channel_id,
         "role": member.role,
         "auto_wake": member.auto_wake,
+        "wake_priority": member.wake_priority,
+        "ambient_delivery": member.ambient_delivery,
         "last_consumed_seq": member.last_consumed_seq,
         "created_at": member.created_at.isoformat(),
         "updated_at": member.updated_at.isoformat(),
@@ -103,8 +121,10 @@ def serialize_thread_detail(
     mounts: Sequence[ThreadMachine] = (),
     machines_by_id: Mapping[str, Machine] = {},
     memberships: Sequence[ChannelMember] = (),
+    endpoint: SwitchboardEndpoint | None = None,
+    sources: Sequence[SwitchboardSource] = (),
 ) -> dict[str, Any]:
-    """Serialize a standalone ``Thread`` together with its Channel memberships and mounts."""
+    """Serialize a ``Thread`` together with Switchboard sources, memberships, and mounts."""
     return {
         "thread_id": thread.thread_id,
         "namespace": thread.namespace,
@@ -114,9 +134,13 @@ def serialize_thread_detail(
         "has_pending_work": thread.has_pending_work,
         "last_seq": thread.last_seq,
         "last_config_hash": thread.last_config_hash,
+        "low_max_defer_seconds": (
+            endpoint.low_max_defer_seconds if endpoint is not None else None
+        ),
         "harness_config": (
             dict(thread.harness_config) if thread.harness_config is not None else None
         ),
+        "sources": [serialize_switchboard_source(s) for s in sources],
         "channel_memberships": [
             serialize_thread_channel_membership(m) for m in memberships
         ],
@@ -168,11 +192,29 @@ async def _load_thread_detail(session: AsyncSession, thread: Thread) -> dict[str
         )
         machines_by_id = {m.machine_id: m for m in rows}
     memberships = await repositories.list_thread_channels(session, thread.thread_id)
+    endpoint_id = f"thread:{thread.thread_id}"
+    endpoint = await session.get(SwitchboardEndpoint, endpoint_id)
+    sources = list(
+        (
+            await session.execute(
+                select(SwitchboardSource)
+                .where(col(SwitchboardSource.endpoint_id) == endpoint_id)
+                .order_by(
+                    col(SwitchboardSource.created_at).asc(),
+                    col(SwitchboardSource.source_id).asc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
     return serialize_thread_detail(
         thread,
         mounts=mounts,
         machines_by_id=machines_by_id,
         memberships=memberships,
+        endpoint=endpoint,
+        sources=sources,
     )
 
 
@@ -193,12 +235,25 @@ async def create_thread(
     body: CreateThreadRequest,
     session: DbSessionDep,
 ) -> dict[str, Any]:
-    """Create a standalone ``Thread`` and atomically apply initial memberships and mounts."""
+    """Create a ``Thread`` and atomically apply initial sources, memberships, and mounts."""
+    source_specs = [
+        repositories.SwitchboardSourceSpec(
+            source_id=s.source_id,
+            display_name=s.display_name,
+            writable=s.writable,
+            coalesce_low=s.coalesce_low,
+            sink_kind=s.sink_kind,
+            sink_config_json=s.sink_config,
+        )
+        for s in body.sources
+    ]
     membership_specs = [
         repositories.ChannelMembershipSpec(
             channel_id=m.channel_id,
             role=m.role,
             auto_wake=m.auto_wake,
+            wake_priority=m.wake_priority or "normal",
+            ambient_delivery=m.ambient_delivery or "context_on_wake",
         )
         for m in body.channel_memberships
     ]
@@ -219,6 +274,8 @@ async def create_thread(
         profile_id=body.profile_id,
         harness_config=body.harness_config,
         inline_runtime_config=body.inline_runtime_config,
+        low_max_defer_seconds=body.low_max_defer_seconds,
+        sources=source_specs,
         channel_memberships=membership_specs,
         machine_mounts=mount_specs,
     )
@@ -232,7 +289,7 @@ async def get_thread(
     thread_id: str,
     session: DbSessionDep,
 ) -> dict[str, Any]:
-    """Read logical ``Thread`` status, ``channel_memberships``, and mounted ``machines``."""
+    """Read ``Thread`` status, ``sources``, ``channel_memberships``, and mounted ``machines``."""
     thread = await repositories.get_thread(session, thread_id)
     if thread is None:
         raise NotFoundError(f"Thread '{thread_id}' not found", details={"thread_id": thread_id})
@@ -246,8 +303,9 @@ async def list_thread_events(
     after_seq: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     event_types: Annotated[list[str] | None, Query()] = None,
+    turn_id: Annotated[str | None, Query()] = None,
 ) -> dict[str, Any]:
-    """Paginate durable ``ThreadEvent`` rows for ``thread_id`` with optional ``event_types``."""
+    """Paginate durable ``ThreadEvent`` rows for ``thread_id`` with optional filters."""
     exists = (
         await session.execute(
             select(col(Thread.thread_id)).where(col(Thread.thread_id) == thread_id)
@@ -256,18 +314,47 @@ async def list_thread_events(
     if exists is None:
         raise NotFoundError(f"Thread '{thread_id}' not found", details={"thread_id": thread_id})
     parsed_types = _parse_event_types_query(event_types)
+    cleaned_turn_id = turn_id.strip() if isinstance(turn_id, str) and turn_id.strip() else None
     events = await repositories.list_thread_events(
         session,
         thread_id,
         after_seq=after_seq,
         limit=limit,
         event_types=parsed_types,
+        turn_id=cleaned_turn_id,
     )
     return {
         "thread_id": thread_id,
         "events": [serialize_thread_event(e) for e in events],
         "last_seq": events[-1].seq if events else after_seq,
     }
+
+
+@router.post("/threads/{thread_id}/inbox")
+async def enqueue_thread_inbox(
+    thread_id: str,
+    body: SwitchboardInboxEnqueueRequest,
+    session: DbSessionDep,
+    deps: GatewayDepsDep,
+) -> dict[str, Any]:
+    """Convenience alias delegating to Switchboard ``/endpoints/thread:{id}/inbox``."""
+    await _require_thread_guard(session, thread_id, reject_archived=True)
+    payload = await enqueue_endpoint_inbox_committed(
+        session, deps, f"thread:{thread_id}", body
+    )
+    return {"thread_id": thread_id, **payload}
+
+
+@router.post("/threads/{thread_id}/poll")
+async def poll_thread(
+    thread_id: str,
+    session: DbSessionDep,
+    deps: GatewayDepsDep,
+) -> dict[str, Any]:
+    """Convenience alias delegating to Switchboard ``/endpoints/thread:{id}/poll``."""
+    await _require_thread_guard(session, thread_id, reject_archived=True)
+    payload = await poll_endpoint_committed(session, deps, f"thread:{thread_id}")
+    return {"thread_id": thread_id, **payload}
 
 
 @router.post("/threads/{thread_id}/machines", status_code=201)
@@ -354,17 +441,17 @@ async def withdraw_thread_input(
     thread_id: str,
     body: WithdrawInputRequest,
     session: DbSessionDep,
+    deps: GatewayDepsDep,
 ) -> dict[str, Any]:
-    """Withdraw pending unconsumed inbox deliveries matching ``message_id``."""
+    """Withdraw pending unconsumed Switchboard inbox items for ``thread_id``."""
     await _require_thread_guard(session, thread_id, reject_archived=False)
-    count = await repositories.withdraw_inbox_delivery(
-        session, thread_id=thread_id, message_id=body.message_id
+    payload = await withdraw_endpoint_inbox_committed(
+        session, deps, f"thread:{thread_id}", body
     )
-    await session.commit()
     return {
         "thread_id": thread_id,
-        "message_id": body.message_id,
-        "withdrawn_count": count,
+        **payload,
+        "message_id": body.message_id or payload["external_message_id"],
     }
 
 

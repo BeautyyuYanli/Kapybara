@@ -37,6 +37,8 @@ _STRICT_ALLOWED_JSON_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/v3/threads"),
         ("GET", "/v3/threads/th_1"),
         ("GET", "/v3/threads/th_1/events"),
+        ("POST", "/v3/threads/th_1/inbox"),
+        ("POST", "/v3/threads/th_1/poll"),
         ("POST", "/v3/threads/th_1/machines"),
         ("DELETE", "/v3/threads/th_1/machines/m_1"),
         ("POST", "/v3/threads/th_1/cancel"),
@@ -44,6 +46,13 @@ _STRICT_ALLOWED_JSON_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/v3/threads/th_1/compact"),
         ("POST", "/v3/threads/th_1/rebuild-context"),
         ("POST", "/v3/threads/th_1/archive"),
+        ("GET", "/v3/switchboard/endpoints/thread:th_1"),
+        ("PATCH", "/v3/switchboard/endpoints/thread:th_1"),
+        ("POST", "/v3/switchboard/endpoints/thread:th_1/sources"),
+        ("DELETE", "/v3/switchboard/endpoints/thread:th_1/sources"),
+        ("POST", "/v3/switchboard/endpoints/thread:th_1/inbox"),
+        ("POST", "/v3/switchboard/endpoints/thread:th_1/poll"),
+        ("POST", "/v3/switchboard/endpoints/thread:th_1/withdraw"),
         ("GET", "/v3/machine-backends"),
         ("POST", "/v3/resource-groups/rg_1/machines"),
         ("GET", "/v3/resource-groups/rg_1/machines"),
@@ -369,6 +378,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
                 "from": {"kind": "user", "id": "u_1", "display_name": "Alice"},
                 "to": ["thread:th_1"],
                 "reply_to": "msg_prev_0",
+                "priority_hint": "high",
                 "content": {"text": "hi"},
                 "metadata": {"source": "ui"},
             },
@@ -386,6 +396,7 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             "content": {"text": "hi"},
             "to": ["thread:th_1"],
             "reply_to": "msg_prev_0",
+            "priority_hint": "high",
             "display_name": "Alice",
             "idempotency_key": "k1",
             "metadata": {"source": "ui"},
@@ -455,14 +466,86 @@ def test_all_kaly_v3_proxy_endpoints_and_bookmark_sync(tmp_path: Path) -> None:
             params=[
                 ("after_seq", "3"),
                 ("limit", "20"),
-                ("event_types", "transcript_input,transcript_output"),
+                ("event_types", "input_ingested,reply_committed"),
+                ("turn_id", "turn_abc"),
             ],
             expected_params=[
                 ("after_seq", "3"),
                 ("limit", "20"),
-                ("event_types", "transcript_input"),
-                ("event_types", "transcript_output"),
+                ("event_types", "input_ingested"),
+                ("event_types", "reply_committed"),
+                ("turn_id", "turn_abc"),
             ],
+        )
+        _assert_proxied(
+            client,
+            calls,
+            method="POST",
+            api_path="/api/threads/th_1/inbox",
+            expected_v3_path="/v3/threads/th_1/inbox",
+            json_body={"source_id": "direct:cli", "priority": "low", "content": {"text": "hi"}},
+        )
+        _assert_proxied(
+            client,
+            calls,
+            method="POST",
+            api_path="/api/threads/th_1/poll",
+            expected_v3_path="/v3/threads/th_1/poll",
+        )
+        # Switchboard v1 endpoints proxy
+        _assert_proxied(
+            client,
+            calls,
+            method="GET",
+            api_path="/api/switchboard/endpoints/thread:th_1",
+            expected_v3_path="/v3/switchboard/endpoints/thread:th_1",
+        )
+        _assert_proxied(
+            client,
+            calls,
+            method="PATCH",
+            api_path="/api/switchboard/endpoints/thread:th_1",
+            expected_v3_path="/v3/switchboard/endpoints/thread:th_1",
+            json_body={"low_max_defer_seconds": 120},
+        )
+        _assert_proxied(
+            client,
+            calls,
+            method="POST",
+            api_path="/api/switchboard/endpoints/thread:th_1/sources",
+            expected_v3_path="/v3/switchboard/endpoints/thread:th_1/sources",
+            json_body={"source_id": "direct:cli", "coalesce_low": False},
+        )
+        _assert_proxied(
+            client,
+            calls,
+            method="DELETE",
+            api_path="/api/switchboard/endpoints/thread:th_1/sources",
+            expected_v3_path="/v3/switchboard/endpoints/thread:th_1/sources",
+            params=[("source_id", "direct:cli")],
+        )
+        _assert_proxied(
+            client,
+            calls,
+            method="POST",
+            api_path="/api/switchboard/endpoints/thread:th_1/inbox",
+            expected_v3_path="/v3/switchboard/endpoints/thread:th_1/inbox",
+            json_body={"source_id": "direct:cli", "priority": "high", "content": {"text": "now"}},
+        )
+        _assert_proxied(
+            client,
+            calls,
+            method="POST",
+            api_path="/api/switchboard/endpoints/thread:th_1/poll",
+            expected_v3_path="/v3/switchboard/endpoints/thread:th_1/poll",
+        )
+        _assert_proxied(
+            client,
+            calls,
+            method="POST",
+            api_path="/api/switchboard/endpoints/thread:th_1/withdraw",
+            expected_v3_path="/v3/switchboard/endpoints/thread:th_1/withdraw",
+            json_body={"inbox_id": "inb_1"},
         )
         _assert_proxied(
             client,

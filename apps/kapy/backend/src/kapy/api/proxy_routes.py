@@ -1,9 +1,11 @@
 """Frontend Kaly API v3 proxy routes (``/api/*``) and ``WS /api/stream``.
 
 Control Plane HTTP routes forward JSON and raw binary payloads directly to
-``KalyHTTPClient``, while ``POST /api/channels/{channel_id}/deliver`` delegates
-through ``kaly_member.MemberClient`` (Control Plane on-behalf-of headers) to
-Kaly's Member Plane ``POST /v3/member/channels/{channel_id}/messages``.
+``KalyHTTPClient`` (including ``/api/switchboard/*`` and Thread ``/inbox`` /
+``/poll`` endpoints), while ``POST /api/channels/{channel_id}/deliver``
+delegates through ``kaly_member.MemberClient`` (Control Plane on-behalf-of
+headers) to Kaly's Member Plane ``POST /v3/member/channels/{channel_id}/messages``
+(supporting ``priority_hint`` and ``stream_id``).
 
 Local bookmark synchronization side effects:
 - ``POST /api/channels`` strips and validates optional ``title`` (``<= 255``
@@ -29,7 +31,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from kaly_member import MemberClient, MemberCredentials
+from kaly_member import MemberClient, MemberCredentials, PriorityHint
 from kapy.config import KapySettings
 from kapy.kaly_client import (
     KalyHTTPClient,
@@ -314,6 +316,7 @@ class _DeliverChannelMessageBody(BaseModel):
     reply_to: str | None = None
     stream_id: str | None = None
     idempotency_key: str | None = None
+    priority_hint: PriorityHint | None = None
     metadata: dict[str, Any] | None = None
 
     @field_validator("from_actor")
@@ -407,6 +410,7 @@ async def deliver_channel_message(
         stream_id=parsed.stream_id,
         display_name=display_name,
         idempotency_key=parsed.idempotency_key,
+        priority_hint=parsed.priority_hint,
         metadata=parsed.metadata,
     )
     return response.model_dump(by_alias=True)
@@ -438,6 +442,72 @@ async def archive_channel(
 
 
 # ------------------------------------------------------------------
+# Switchboard v1
+# ------------------------------------------------------------------
+
+
+@http_router.get("/switchboard/endpoints/{endpoint_id}")
+async def get_switchboard_endpoint(
+    endpoint_id: str,
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.get_switchboard_endpoint(endpoint_id)
+
+
+@http_router.patch("/switchboard/endpoints/{endpoint_id}")
+async def patch_switchboard_endpoint(
+    endpoint_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.patch_switchboard_endpoint(endpoint_id, payload)
+
+
+@http_router.post("/switchboard/endpoints/{endpoint_id}/sources")
+async def bind_switchboard_source(
+    endpoint_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.bind_switchboard_source(endpoint_id, payload)
+
+
+@http_router.delete("/switchboard/endpoints/{endpoint_id}/sources")
+async def unbind_switchboard_source(
+    endpoint_id: str,
+    source_id: Annotated[str, Query(min_length=1)],
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.unbind_switchboard_source(endpoint_id, source_id=source_id)
+
+
+@http_router.post("/switchboard/endpoints/{endpoint_id}/inbox")
+async def enqueue_switchboard_inbox(
+    endpoint_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.enqueue_switchboard_inbox(endpoint_id, payload)
+
+
+@http_router.post("/switchboard/endpoints/{endpoint_id}/poll")
+async def poll_switchboard_endpoint(
+    endpoint_id: str,
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.poll_switchboard_endpoint(endpoint_id)
+
+
+@http_router.post("/switchboard/endpoints/{endpoint_id}/withdraw")
+async def withdraw_switchboard_inbox(
+    endpoint_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.withdraw_switchboard_inbox(endpoint_id, payload)
+
+
+# ------------------------------------------------------------------
 # Threads
 # ------------------------------------------------------------------
 
@@ -466,13 +536,32 @@ async def list_thread_events(
     after_seq: Annotated[int | None, Query()] = None,
     limit: Annotated[int | None, Query()] = None,
     event_types: Annotated[list[str] | None, Query()] = None,
+    turn_id: Annotated[str | None, Query()] = None,
 ) -> Any:
     return await client.list_thread_events(
         thread_id,
         after_seq=after_seq,
         limit=limit,
         event_types=_normalize_query_csv(event_types),
+        turn_id=turn_id,
     )
+
+
+@http_router.post("/threads/{thread_id}/inbox")
+async def enqueue_thread_inbox(
+    thread_id: str,
+    payload: JsonObjectBody,
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.enqueue_thread_inbox(thread_id, payload)
+
+
+@http_router.post("/threads/{thread_id}/poll")
+async def poll_thread(
+    thread_id: str,
+    client: Annotated[KalyHTTPClient, Depends(get_kaly_client)],
+) -> Any:
+    return await client.poll_thread(thread_id)
 
 
 @http_router.post("/threads/{thread_id}/machines")

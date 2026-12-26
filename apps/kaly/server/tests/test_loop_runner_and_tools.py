@@ -15,16 +15,15 @@ Channel/Thread invariants against live PostgreSQL + Redis:
 4. Multi-message FIFO batch ingestion, mid-turn steering & low-budget auto-wake hint,
    dual-mode ``cooperative`` (including grace degradation & pending-work preservation)
    & ``force`` cancel (with deterministic pub/sub readiness & telemetry/callbacks),
-   mid-turn ``steer``/``interrupt`` (with draft reset + preserved ``reply_to``),
+   mid-turn ``steer``/``interrupt`` (with draft reset + preserved ``reply`` context),
    ``withdraw``, ``input_dropped``, ``revocation_check -> denied``, ``admission_denied`` /
    ``AdmissionTransientError`` backoff, separate ``loop_detected`` & ``request_limit_exceeded``
    & timeout guardrails, and ``VIOLATION_HOLD`` recovery/exhaustion + ``DONE`` suppression.
 5. Complete runtime tool suite coverage (``create_machine`` + compensating destroy,
    ``attach_machine``, ``detach_machine``, ``retire_machine``, ``list_attached_machines``,
    ``machine_exec``, ``machine_files_{list,read,write}``, ``machine_keep_awake``,
-   ``machine_snapshot``, ``reply_to``, ``list_joined_channels``, ``list_channel_members``,
-   ``discard_draft``, ``upload_artifact``/``download_artifact``,
-   ``read_channel_messages``, ``search_channel_messages``, and ``machine_lost``).
+   ``machine_snapshot``, ``reply``, ``list_sources``,
+   ``discard_draft``, ``upload_artifact``/``download_artifact``, and ``machine_lost``).
 """
 
 from __future__ import annotations
@@ -38,19 +37,19 @@ from typing import Any
 
 import pytest
 
-from kaly.egress.gate import EgressGate
 from kaly.egress.router import ActorRef, DeliverInput, MessageContent, MessageRouter
 from kaly.gateway.errors import GatewayHTTPError
 from kaly.gateway.machine_dispatch import UnconfiguredMachineCommandDispatcher
 from kaly.loop.checkpoint import (
     ContinuableSnapshot,
-    ingest_inbox_deliveries,
+    claim_and_record_next_batch,
     make_text_message,
     make_tool_call_part,
     record_tool_effect_started,
 )
 from kaly.loop.runner import ThreadLoopRunner
 from kaly.loop.tools import KalyRuntimeToolExecutor
+from kaly.loop.wake_hook import ThreadWakeHook
 from kaly.machine.backend import DaemonDialConfig, MachineBackendProfile
 from kaly.machine.keepalive import KeepAwakeManager
 from kaly.machine.opensol_runtime import OpenSolMachineRuntime
@@ -69,15 +68,18 @@ from kaly.spi.standalone import LocalFsArtifactStore
 from kaly.storage import repositories
 from kaly.storage.db import Database
 from kaly.storage.errors import ConflictError, ForbiddenError
-from kaly.storage.models import ChannelMember
+from kaly.storage.models import SwitchboardPriority
 from kaly.storage.redis import (
     RedisClient,
     channel_stream_key,
     thread_control_key,
     thread_events_key,
 )
+from kaly.switchboard.service import SwitchboardService
 from kaly.transport.context import TunnelContext
 from kaly.worker.machine_rpc import LocalMachineCommandDispatcher
+
+from .conftest import make_switchboard_stack
 
 # ---------------------------------------------------------------------------
 # Deterministic Test Doubles & Pub/Sub Readiness Helpers
@@ -272,6 +274,7 @@ async def _deliver_text(
     content: str,
     from_actor: ActorRef | None = None,
     min_hop_count: int = 0,
+    priority_hint: SwitchboardPriority | None = None,
 ) -> str:
     async with db.session() as session:
         res = await router.deliver(
@@ -282,6 +285,7 @@ async def _deliver_text(
                 to=(f"thread:{thread_id}",),
                 content=MessageContent(text=content),
                 min_hop_count=min_hop_count,
+                priority_hint=priority_hint,
             ),
         )
         await session.commit()
@@ -338,15 +342,17 @@ def _build_runner(
     RecordingTelemetry,
     RecordingCallbacks,
 ]:
-    router = MessageRouter(redis)
-    egress_gate = EgressGate(router=router, redis=redis)
+    telemetry = RecordingTelemetry()
+    callbacks = RecordingCallbacks()
+    sb = make_switchboard_stack(redis, actor_callbacks=callbacks)
+    router = sb.router
+    egress_gate = sb.egress_gate
     admission_provider = ScriptedAdmissionProvider(admission_handler)
     admission_guard = AdmissionGuard(admission_provider)
     model_gateway = ScriptedStreamingGateway(steps)
-    telemetry = RecordingTelemetry()
-    callbacks = RecordingCallbacks()
     tool_executor = KalyRuntimeToolExecutor(
         database=db,
+        switchboard=sb.switchboard,
         egress_gate=egress_gate,
         machine_dispatcher=machine_dispatcher or UnconfiguredMachineCommandDispatcher(),
         artifact_store=artifact_store,
@@ -357,6 +363,7 @@ def _build_runner(
     runner = ThreadLoopRunner(
         database=db,
         redis=redis,
+        switchboard=sb.switchboard,
         admission_guard=admission_guard,
         model_gateway=model_gateway,
         egress_gate=egress_gate,
@@ -477,7 +484,7 @@ async def test_full_turn_lifecycle_streaming_tool_effect_and_commit(
         f"Duplicate execution_step WS frames published: {seen_step_keys}"
     )
     assert [et for et, _ in seen_step_keys].count("turn_started") == 1
-    assert [et for et, _ in seen_step_keys].count("model_response") == 2
+    assert [et for et, _ in seen_step_keys].count("assistant_step") == 2
 
     async with pg_database.session() as session:
         msgs = await repositories.list_channel_messages(session, ch_id, after_seq=0, limit=20)
@@ -576,8 +583,19 @@ async def test_fifo_batch_ingest_mid_turn_steer_and_low_budget_hint(
         th1 = await repositories.get_thread(s, th_id)
         assert th1 is not None and th1.has_pending_work is False
 
-    # Case 2: Mid-turn steer injects cleanly while a tool is running, and non-user wake
-    # decrements credit pool without duplicating earlier inputs.
+    # Case 2: High-priority mid-turn steer injects cleanly while a tool is running, and non-user
+    # wake decrements credit pool without duplicating earlier inputs.
+    async with pg_database.session() as s:
+        await repositories.upsert_channel_member(
+            s,
+            channel_id=ch_id,
+            actor_kind="thread",
+            actor_id=th_id,
+            role="member",
+            wake_priority="high",
+        )
+        await s.commit()
+
     tool_entered = asyncio.Event()
     tool_release = asyncio.Event()
 
@@ -704,7 +722,7 @@ async def test_interruption_recovery_config_change_and_provider_sanitization(
             state="interrupted",
             locality="control_plane",
             snapshot_payload=snap.to_dict(),
-            last_transcript_event_seq=0,
+            last_folded_event_seq=0,
             config_hash="cfg_anthropic_v1",
         )
         await repositories.release_lease(
@@ -1130,6 +1148,7 @@ async def test_policy_deny_multichannel_addressing_and_auto_wake_blocked(
             auto_wake=False,
         )
         # Peer thread in ch_a with auto_wake=True on a 0-credit RG -> triggers auto_wake_blocked!
+        await repositories.update_channel(session, ch_a_id, dispatch_policy="broadcast")
         peer_blocked = await repositories.create_thread(
             session,
             resource_group_id=rg_id,
@@ -1164,26 +1183,28 @@ async def test_policy_deny_multichannel_addressing_and_auto_wake_blocked(
         steps=[
             _tool_step(
                 ("tc_deny", "forbidden_tool", {}),
-                ("tc_joined", "list_joined_channels", {}),
+                ("tc_sources", "list_sources", {}),
                 (
                     "tc_obs_fail",
-                    "reply_to",
-                    {"channel_id": ch_obs.channel_id, "content": "Observer cannot write"},
+                    "reply",
+                    {
+                        "source_id": f"channel:{ch_obs.channel_id}",
+                        "content": "Observer cannot write",
+                    },
                 ),
                 (
                     "tc_cross",
-                    "reply_to",
+                    "reply",
                     {
-                        "channel_id": ch_b.channel_id,
+                        "source_id": f"channel:{ch_b.channel_id}",
                         "content": "Posted cleanly to channel B!",
                     },
                 ),
                 (
                     "tc_ping_blocked",
-                    "reply_to",
+                    "reply",
                     {
-                        "channel_id": ch_a_id,
-                        "to": [f"thread:{peer_blocked.thread_id}"],
+                        "source_id": f"channel:{ch_a_id}",
                         "content": "Ping peer on channel A.",
                     },
                 ),
@@ -1210,18 +1231,18 @@ async def test_policy_deny_multichannel_addressing_and_auto_wake_blocked(
         if m.get("role") == "tool" and m.get("tool_call_id")
     }
     assert tool_returns["tc_deny"]["error"] == "policy_denied"
-    joined_roles = {
-        entry["channel_id"]: entry["role"]
-        for entry in tool_returns["tc_joined"]["channels"]
+    bound_writable = {
+        entry["source_id"]: entry["writable"]
+        for entry in tool_returns["tc_sources"]["sources"]
     }
-    assert joined_roles == {
-        ch_a_id: "member",
-        ch_b.channel_id: "member",
-        ch_obs.channel_id: "observer",
+    assert bound_writable == {
+        f"channel:{ch_a_id}": True,
+        f"channel:{ch_b.channel_id}": True,
+        f"channel:{ch_obs.channel_id}": False,
     }
     assert tool_returns["tc_obs_fail"]["error"] == "tool_execution_error"
-    assert "does not have write access" in tool_returns["tc_obs_fail"]["message"]
     assert ch_obs.channel_id in tool_returns["tc_obs_fail"]["message"]
+    assert "read-only" in tool_returns["tc_obs_fail"]["message"].lower()
 
     async with pg_database.session() as session:
         msgs_obs = await repositories.list_channel_messages(
@@ -1234,7 +1255,7 @@ async def test_policy_deny_multichannel_addressing_and_auto_wake_blocked(
         msgs_a = await repositories.list_channel_messages(session, ch_a_id, after_seq=0)
         assert not any("Posted cleanly to channel B!" in m.body_text for m in msgs_a)
         assert any(
-            m.from_id == th_id and f"thread:{peer_blocked.thread_id}" in m.to_members
+            m.from_id == th_id and m.body_text == "Ping peer on channel A."
             for m in msgs_a
         )
         # Sender th_id gets auto_wake_blocked ThreadEvent since RG credits == 0!
@@ -1345,8 +1366,8 @@ async def test_cooperative_and_force_cancel_with_grace_degradation(
         effs = await repositories.list_tool_effects(session, th_id)
         assert effs[0].status == "completed"
         # Clean queued delivery before Case B.
-        await repositories.drop_pending_deliveries(
-            session, thread_id=th_id, drop_reason="test_cleanup"
+        await SwitchboardService(wake_hook=ThreadWakeHook()).drop_pending_items(
+            session, f"thread:{th_id}", drop_reason="test_cleanup"
         )
         th_a.has_pending_work = False
         await session.commit()
@@ -1496,6 +1517,7 @@ async def test_mid_turn_steer_interrupt_reset_withdraw_and_input_dropped(
                 from_actor=ActorRef(kind="user", id="user_1"),
                 to=(f"thread:{th_id}",),
                 content=MessageContent(text="STEER_NEW_DIRECTION"),
+                priority_hint="high",
             ),
         )
         drop_res = await router.deliver(
@@ -1505,12 +1527,15 @@ async def test_mid_turn_steer_interrupt_reset_withdraw_and_input_dropped(
                 from_actor=ActorRef(kind="user", id="user_1"),
                 to=(f"thread:{th_id}",),
                 content=MessageContent(text="SHOULD_BE_WITHDRAWN"),
+                priority_hint="high",
             ),
         )
-        withdrawn_count = await repositories.withdraw_inbox_delivery(
-            session, thread_id=th_id, message_id=drop_res.message.message_id
+        wd_res = await SwitchboardService(wake_hook=ThreadWakeHook()).withdraw(
+            session,
+            f"thread:{th_id}",
+            external_message_id=drop_res.message.message_id,
         )
-        assert withdrawn_count == 1
+        assert wd_res.withdrawn_count == 1
         await session.commit()
     await router.publish_notifications(steer_res)
     tool_proceed.set()
@@ -1523,7 +1548,7 @@ async def test_mid_turn_steer_interrupt_reset_withdraw_and_input_dropped(
     assert "SHOULD_BE_WITHDRAWN" not in step2_json
 
     # Test 2: Text+tool step emits `reset` ephemeral_delta, and mid-turn steer escalates
-    # turn_min_hop_count on BOTH subsequent reply_to tool calls AND final plain-text commit!
+    # hop_count via sink_context on BOTH subsequent `reply` tool calls AND final plain-text commit!
     async with pg_database.session() as session:
         await repositories.upsert_channel_member(
             session,
@@ -1532,6 +1557,14 @@ async def test_mid_turn_steer_interrupt_reset_withdraw_and_input_dropped(
             actor_id="peer_bot",
             role="member",
             auto_wake=True,
+        )
+        await repositories.upsert_channel_member(
+            session,
+            channel_id=ch_id,
+            actor_kind="thread",
+            actor_id=th_id,
+            role="member",
+            wake_priority="high",
         )
         await session.commit()
 
@@ -1572,7 +1605,11 @@ async def test_mid_turn_steer_interrupt_reset_withdraw_and_input_dropped(
         steps=[
             text_then_tool_stream,
             _tool_step(
-                ("tc_rt", "reply_to", {"channel_id": ch_id, "content": "COMMITTED_PROGRESS"})
+                (
+                    "tc_rt",
+                    "reply",
+                    {"source_id": f"channel:{ch_id}", "content": "COMMITTED_PROGRESS"},
+                )
             ),
             _text_step("Final reply after escalated steer!"),
         ],
@@ -1704,7 +1741,7 @@ async def test_admission_egress_recovery_exhaustion_done_and_separate_guardrails
     redis_client: RedisClient,
 ) -> None:
     rg_id, ch_id, th_id = await _setup_thread(pg_database)
-    # Join a second channel so multi-channel turns have default_channel_id=None (strict addressing).
+    # Join a second channel so multi-source turns have default_source_id=None (strict addressing).
     async with pg_database.session() as session:
         ch2 = await repositories.create_channel(
             session,
@@ -1722,7 +1759,6 @@ async def test_admission_egress_recovery_exhaustion_done_and_separate_guardrails
             auto_wake=True,
         )
         await session.commit()
-    ch2_id = ch2.channel_id
 
     # 1. AdmissionTransientError -> sets next_wake_at & keeps has_pending_work=True.
     runner_t, router, _, _, _, _ = _build_runner(
@@ -1765,8 +1801,8 @@ async def test_admission_egress_recovery_exhaustion_done_and_separate_guardrails
         assert any(e.event_type == "admission_denied" and e.turn_id == out_d.turn_id for e in evs)
         assert any(e.event_type == "input_dropped" and e.turn_id == out_d.turn_id for e in evs)
 
-    # 3. Egress VIOLATION_HOLD recovery via deliver_draft + silent DONE suppression.
-    #    Deliver on BOTH ch_id and ch2_id so origin_channel_id=None -> default_channel_id=None!
+    # 3. Egress VIOLATION_HOLD recovery via deliver_draft + silent DONE suppression
+    #    (two bound writable sources => default_source_id=None).
     async def _deliver_draft_step(
         _pc: Mapping[str, Any], _cred: Mapping[str, Any], payload: Mapping[str, Any]
     ) -> AsyncIterator[ModelStreamChunk]:
@@ -1779,7 +1815,7 @@ async def test_admission_egress_recovery_exhaustion_done_and_separate_guardrails
             tool_call_index=0,
             tool_call_id="tc_deliver_draft",
             tool_name="deliver_draft",
-            arguments_delta=json.dumps({"draft_id": draft_id, "channel_id": ch_id}),
+            arguments_delta=json.dumps({"draft_id": draft_id, "source_id": f"channel:{ch_id}"}),
         )
         yield ModelStreamChunk(kind="done", finish_reason="tool_calls")
 
@@ -1792,9 +1828,6 @@ async def test_admission_egress_recovery_exhaustion_done_and_separate_guardrails
             ephemeral_credentials={"api_key": "sk-eg"},
         ),
         steps=[_text_step("Missing header draft reply!"), _deliver_draft_step, _text_step("DONE")],
-    )
-    await _deliver_text(
-        pg_database, router_eg, channel_id=ch2_id, thread_id=th_id, content="Ping from ch2"
     )
     _, tok_eg = await _deliver_and_claim(
         pg_database, router_eg, channel_id=ch_id, thread_id=th_id, content="Reply strictly"
@@ -2005,11 +2038,12 @@ async def test_runtime_tool_permissions_and_machine_lost_handling(
         async def read_file(self, **_kwargs: Any) -> dict[str, Any]:
             raise GatewayHTTPError(410, "machine_lost", "container vanished")
 
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    egress = sb.egress_gate
     telemetry = RecordingTelemetry()
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=LostMachineDispatcher(),
         telemetry=telemetry,
@@ -2026,89 +2060,28 @@ async def test_runtime_tool_permissions_and_machine_lost_handling(
     )
 
     try:
-        # Unjoined channel fails closed on read/search/list_channel_members!
-        with pytest.raises(ForbiddenError) as unjoined_read_exc:
-            await executor.call_tool(
-                ctx, "read_channel_messages", {"channel_id": ch_unjoined.channel_id}
-            )
-        assert unjoined_read_exc.value.code == "channel_access_forbidden"
+        # Channel-coupled tools are removed from the Thread kernel; calling them fails closed!
+        for removed_tool, removed_args in (
+            ("read_channel_messages", {"channel_id": ch_unjoined.channel_id}),
+            ("list_channel_members", {"channel_id": ch_unjoined.channel_id}),
+            ("search_channel_messages", {"query": "visible_mentioned", "channel_id": ch_id}),
+            ("list_joined_channels", {}),
+            ("reply_to", {"channel_id": ch_id, "content": "legacy"}),
+        ):
+            with pytest.raises(KeyError, match="Unknown runtime tool"):
+                await executor.call_tool(ctx, removed_tool, removed_args)
 
-        with pytest.raises(ForbiddenError) as unjoined_members_exc:
-            await executor.call_tool(
-                ctx, "list_channel_members", {"channel_id": ch_unjoined.channel_id}
-            )
-        assert unjoined_members_exc.value.code == "channel_access_forbidden"
+        # list_sources exposes only bound Switchboard sources; reply fails closed on unbound source.
+        sources_out = await executor.call_tool(ctx, "list_sources", {})
+        assert [s["source_id"] for s in sources_out["sources"]] == [f"channel:{ch_id}"]
 
-        with pytest.raises(ForbiddenError) as unjoined_search_exc:
-            await executor.call_tool(
-                ctx,
-                "search_channel_messages",
-                {"query": "unjoined_secret_marker_payload", "channel_id": ch_unjoined.channel_id},
-            )
-        assert unjoined_search_exc.value.code == "channel_access_forbidden"
-
-        # search_channel_messages(channel_id=None) scopes strictly to joined channels!
-        unjoined_all_search = await executor.call_tool(
-            ctx, "search_channel_messages", {"query": "unjoined_secret_marker_payload"}
-        )
-        assert unjoined_all_search["messages"] == []
-        joined_all_search = await executor.call_tool(
-            ctx, "search_channel_messages", {"query": "visible_mentioned"}
-        )
-        assert [m["content"]["text"] for m in joined_all_search["messages"]] == [
-            "visible_mentioned_this_thread"
-        ]
-
-        # read_channel_messages(unread_only=True) returns strictly seq > last_consumed_seq
-        # and is purely read-only (NEVER advances last_consumed_seq!).
-        async with pg_database.session() as session:
-            await repositories.advance_member_watermark(
-                session,
-                channel_id=ch_id,
-                actor_kind="thread",
-                actor_id=th_id,
-                expected_token=fencing_token,
-                last_consumed_seq=1,
-            )
-            await session.commit()
-        read_unread = await executor.call_tool(
-            ctx,
-            "read_channel_messages",
-            {"channel_id": ch_id, "unread_only": True},
-        )
-        assert [m["content"]["text"] for m in read_unread["messages"]] == [
-            "secret_mentioned_other_thread",
-            "visible_mentioned_this_thread",
-        ]
-        async with pg_database.session() as session:
-            mem_after_read = await session.get(ChannelMember, (ch_id, "thread", th_id))
-            assert mem_after_read is not None and mem_after_read.last_consumed_seq == 1
-
-        # Joined channel read with woken_only=True filters strictly by woken_members!
-        read_woken = await executor.call_tool(
-            ctx,
-            "read_channel_messages",
-            {"channel_id": ch_id, "after_seq": 0, "limit": 20, "woken_only": True},
-        )
-        assert [m["content"]["text"] for m in read_woken["messages"]] == [
-            "visible_mentioned_this_thread"
-        ]
-
-        # Negative AND positive controls for search_channel_messages(woken_only=True)!
-        assert (
+        with pytest.raises(ForbiddenError) as unbound_reply_exc:
             await executor.call_tool(
                 ctx,
-                "search_channel_messages",
-                {"query": "secret", "channel_id": ch_id, "woken_only": True},
+                "reply",
+                {"source_id": f"channel:{ch_unjoined.channel_id}", "content": "blocked"},
             )
-        )["messages"] == []
-        pos_search = await executor.call_tool(
-            ctx,
-            "search_channel_messages",
-            {"query": "visible_mentioned", "channel_id": ch_id, "woken_only": True},
-        )
-        assert len(pos_search["messages"]) == 1
-        assert pos_search["messages"][0]["content"]["text"] == "visible_mentioned_this_thread"
+        assert unbound_reply_exc.value.code == "source_not_bound"
 
         exec_ro_res = await executor.call_tool(
             ctx, "machine_exec", {"machine": "readonly_box", "cmd": "ls"}
@@ -2214,10 +2187,11 @@ async def test_all_runtime_tools_end_to_end(
         artifact_store=artifact_store,
         database=pg_database,
     )
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    egress = sb.egress_gate
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=dispatcher,
         artifact_store=artifact_store,
@@ -2331,6 +2305,7 @@ async def test_all_runtime_tools_end_to_end(
 
         ka_executor = KalyRuntimeToolExecutor(
             database=pg_database,
+            switchboard=sb.switchboard,
             egress_gate=egress,
             machine_dispatcher=_SupportedKeepAwakeDispatcher(),  # type: ignore[arg-type]
             artifact_store=artifact_store,
@@ -2404,26 +2379,24 @@ async def test_all_runtime_tools_end_to_end(
         dirs_final = {p.parent.name for p in machines_root.rglob("workspace") if p.is_dir()}
         assert dirs_final == set()
 
-        # 5. list_joined_channels, list_channel_members, reply_to (multi-channel), discard_draft.
-        joined = await executor.call_tool(ctx, "list_joined_channels", {})
-        assert {c["channel_id"] for c in joined["channels"]} == {ch_id, ch_ext.channel_id}
-
-        members_res = await executor.call_tool(
-            ctx, "list_channel_members", {"channel_id": ch_id}
-        )
-        assert any(m["actor_id"] == th_id for m in members_res["members"])
+        # 5. list_sources, reply (multi-source), discard_draft.
+        sources_list = await executor.call_tool(ctx, "list_sources", {})
+        assert {s["source_id"] for s in sources_list["sources"]} == {
+            f"channel:{ch_id}",
+            f"channel:{ch_ext.channel_id}",
+        }
 
         rt = await executor.call_tool(
-            ctx, "reply_to", {"channel_id": ch_id, "content": "Direct reply_to body"}
+            ctx, "reply", {"source_id": f"channel:{ch_id}", "content": "Direct reply body"}
         )
         assert rt["delivered"] is True
 
         rt_ext = await executor.call_tool(
             ctx,
-            "reply_to",
-            {"channel_id": ch_ext.channel_id, "content": "Second-channel hello"},
+            "reply",
+            {"source_id": f"channel:{ch_ext.channel_id}", "content": "Second-channel hello"},
         )
-        assert rt_ext["delivered"] is True and rt_ext["channel_id"] == ch_ext.channel_id
+        assert rt_ext["delivered"] is True and rt_ext["source_id"] == f"channel:{ch_ext.channel_id}"
         # Pure orthogonal channels: zero outbound_mirror on ch_id!
         async with pg_database.session() as session:
             home_msgs = await repositories.list_channel_messages(session, ch_id, after_seq=0)
@@ -2630,7 +2603,7 @@ async def test_rebuild_unresolved_tool_warning_no_double_inject_and_concurrent_m
     task_a = asyncio.create_task(runner_seq.run_turn(th_id, tok_a))
     await asyncio.wait_for(tool_entered.wait(), timeout=5.0)
 
-    # Post a concurrent non-mention channel message (no InboxDelivery for th_id) BEFORE
+    # Post a concurrent non-mention channel message (zero Switchboard wake for th_id) BEFORE
     # Turn A commits its own outbound reply.
     async with pg_database.session() as session:
         concurrent_res = await repositories.append_channel_message(
@@ -2684,10 +2657,12 @@ async def test_multiturn_frozen_tools_and_machine_state_update_delta_pg(
             ephemeral_credentials={"api_key": "sk-test"},
         )
     )
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    router = sb.router
+    egress = sb.egress_gate
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=LocalFsArtifactStore(data_dir=tmp_path / "art"),
@@ -2695,6 +2670,7 @@ async def test_multiturn_frozen_tools_and_machine_state_update_delta_pg(
     runner = ThreadLoopRunner(
         database=pg_database,
         redis=redis_client,
+        switchboard=sb.switchboard,
         admission_guard=AdmissionGuard(admission),
         model_gateway=gateway,
         egress_gate=egress,
@@ -2960,15 +2936,14 @@ async def test_missing_checkpoint_rebuild_interrupted_recovery_and_unfolded_tran
         content="first_inbound_before_first_ckpt_crash",
     )
     async with pg_database.session() as session:
-        th_row = await repositories.get_thread(session, th_id)
-        assert th_row is not None
-        ing = await ingest_inbox_deliveries(
+        ing = await claim_and_record_next_batch(
             session,
-            thread=th_row,
+            switchboard=SwitchboardService(redis=redis_client, wake_hook=ThreadWakeHook()),
+            thread_id=th_id,
             expected_token=tok1,
             turn_id="turn_crashed_first",
         )
-        assert len(ing.ingested_messages) == 1
+        assert ing is not None and len(ing.batch.items) == 1
         await repositories.append_thread_event(
             session,
             thread_id=th_id,
@@ -3031,16 +3006,14 @@ async def test_missing_checkpoint_rebuild_interrupted_recovery_and_unfolded_tran
             session,
             thread_id=th_id,
             expected_token=tok_inv_setup,
-            event_type="transcript_input",
+            event_type="input_ingested",
             payload_json={
-                "channel_id": ch_id,
-                "channel_message_id": "msg_inv_pre",
-                "channel_seq": 99,
-                "from": {"kind": "user", "id": "user_1", "display_name": "User"},
-                "origin": "user",
-                "mentions": [],
-                "text": "pre_crash_input_on_invalidated_ckpt",
-                "attachments": [],
+                "source_id": f"channel:{ch_id}",
+                "rendered_text": (
+                    f"[source: channel:{ch_id} | from: user:user_1]\n"
+                    "pre_crash_input_on_invalidated_ckpt"
+                ),
+                "items": [],
             },
         )
         await repositories.append_thread_event(
@@ -3078,8 +3051,8 @@ async def test_missing_checkpoint_rebuild_interrupted_recovery_and_unfolded_tran
             for e in evs_after_inv
         )
 
-    # 4. Post-checkpoint unfolded transcript_input / transcript_output catch-up (control_plane):
-    #    folded ONCE and advances last_transcript_event_seq!
+    # 4. Post-checkpoint unfolded input_ingested / reply_committed catch-up (control_plane):
+    #    folded ONCE and advances last_folded_event_seq!
     async with pg_database.session() as session:
         ckpt_before = await repositories.get_latest_checkpoint(session, th_id)
         assert ckpt_before is not None
@@ -3090,33 +3063,28 @@ async def test_missing_checkpoint_rebuild_interrupted_recovery_and_unfolded_tran
             session,
             thread_id=th_id,
             expected_token=cur_tok,
-            event_type="transcript_input",
+            event_type="input_ingested",
             payload_json={
-                "channel_id": ch_id,
-                "channel_message_id": "msg_unfolded_in",
-                "channel_seq": 101,
-                "from": {"kind": "user", "id": "user_1", "display_name": "User"},
-                "origin": "user",
-                "mentions": [],
-                "text": "CP_UNFOLDED_INPUT_MARKER",
-                "attachments": [],
+                "source_id": f"channel:{ch_id}",
+                "rendered_text": (
+                    f"[source: channel:{ch_id} | from: user:user_1]\n"
+                    "CP_UNFOLDED_INPUT_MARKER"
+                ),
+                "items": [],
             },
         )
         ev_unfolded_out = await repositories.append_thread_event(
             session,
             thread_id=th_id,
             expected_token=cur_tok,
-            event_type="transcript_output",
+            event_type="reply_committed",
             payload_json={
-                "channel_id": ch_id,
-                "channel_message_id": "msg_unfolded_out",
-                "channel_seq": 102,
-                "mentions": [],
+                "source_id": f"channel:{ch_id}",
                 "text": "CP_UNFOLDED_OUTPUT_MARKER",
                 "attachments": [],
             },
         )
-        assert ev_unfolded_out.seq > ckpt_before.last_transcript_event_seq
+        assert ev_unfolded_out.seq > ckpt_before.last_folded_event_seq
         await session.commit()
 
     _, tok4 = await _deliver_and_claim(
@@ -3130,7 +3098,7 @@ async def test_missing_checkpoint_rebuild_interrupted_recovery_and_unfolded_tran
     async with pg_database.session() as session:
         ckpt_after_4 = await repositories.get_latest_checkpoint(session, th_id)
         assert ckpt_after_4 is not None
-        assert ckpt_after_4.last_transcript_event_seq >= ev_unfolded_out.seq
+        assert ckpt_after_4.last_folded_event_seq >= ev_unfolded_out.seq
 
     # Subsequent turn MUST NOT duplicate-fold the already-folded transcript events!
     _, tok5 = await _deliver_and_claim(

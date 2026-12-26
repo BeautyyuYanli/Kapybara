@@ -11,8 +11,8 @@ Key enforced invariants:
   Thread immediately increments ``fencing_token`` and clears lease ownership so
   stale Workers can never resurrect ``archived`` Threads via ``release_lease``.
 - Canonical lock ordering: multi-entity operations acquire row locks strictly
-  in ``ResourceGroup (asc) -> Channel (asc) -> Thread (asc) -> Machine (asc)``
-  order to eliminate AB-BA deadlocks.
+  in ``ResourceGroup (asc) -> Channel (asc) -> SwitchboardEndpoint (asc) ->
+  Thread (asc) -> Machine (asc)`` order to eliminate AB-BA deadlocks.
 - Sole isolation boundary: ``namespace`` is Kaly's sole isolation boundary;
   ``ResourceGroup`` is strictly a flat lifecycle (fate-sharing reclamation) and
   anti-loop credit identifier (never a permission boundary). Any Thread may join
@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import SQLModel, col, select
 
 from .errors import (
+    BadRequestError,
     ConflictError,
     FencingError,
     ForbiddenError,
@@ -50,8 +51,10 @@ from .errors import (
 )
 from .ids import new_id
 from .models import (
+    VALID_CHANNEL_AMBIENT_DELIVERIES,
     VALID_CHANNEL_DISPATCH_POLICIES,
     VALID_CHANNEL_MEMBER_ROLES,
+    VALID_CHANNEL_WAKE_PRIORITIES,
     VALID_CHECKPOINT_LOCALITIES,
     VALID_CHECKPOINT_STATES,
     VALID_CONTROL_SIGNAL_KINDS,
@@ -63,20 +66,23 @@ from .models import (
     VALID_MEMBER_CALLBACK_TRIGGERS,
     VALID_MOUNT_PERMISSIONS,
     VALID_SNAPSHOT_FIDELITIES,
+    VALID_SWITCHBOARD_SINK_KINDS,
     VALID_TOMBSTONE_SCOPE_TYPES,
     VALID_TOOL_EFFECT_STATUSES,
     VALID_TOOL_IDEMPOTENCY_CLASSES,
+    WRITABLE_CHANNEL_ROLES,
     Channel,
+    ChannelAmbientDelivery,
     ChannelDispatchPolicy,
     ChannelMember,
     ChannelMemberRole,
     ChannelMessage,
+    ChannelWakePriority,
     CheckpointLocality,
     CheckpointState,
     ControlSignal,
     ControlSignalKind,
     HarnessType,
-    InboxDelivery,
     Machine,
     MachineAccessMode,
     MachineOwnershipMode,
@@ -89,6 +95,10 @@ from .models import (
     MountPermissions,
     ResourceGroup,
     SnapshotFidelity,
+    SwitchboardEndpoint,
+    SwitchboardInboxItem,
+    SwitchboardSinkKind,
+    SwitchboardSource,
     Thread,
     ThreadCheckpoint,
     ThreadEvent,
@@ -154,6 +164,255 @@ class RetireMachineResult:
     invalidated_checkpoint_count: int
 
 
+_WAKE_CONTROL_SIGNAL_KINDS: tuple[str, ...] = ("rebuild_context", "compact")
+
+
+def validate_switchboard_defer_seconds(low_max_defer_seconds: int | None) -> None:
+    """Validate ``low_max_defer_seconds`` (must be ``None`` or strictly positive)."""
+    if low_max_defer_seconds is not None and low_max_defer_seconds <= 0:
+        raise BadRequestError(
+            "low_max_defer_seconds must be > 0 or null",
+            code="invalid_defer_seconds",
+            details={"low_max_defer_seconds": low_max_defer_seconds},
+        )
+
+
+def validate_switchboard_source_id(
+    source_id: str,
+    *,
+    allow_channel_prefix: bool = False,
+) -> str:
+    """Normalize and validate a ``Switchboard v1`` ``source_id`` identifier."""
+    cleaned = source_id.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise BadRequestError(
+            "source_id must be a non-empty string without whitespace",
+            code="invalid_source_id",
+            details={"source_id": source_id},
+        )
+    if not allow_channel_prefix and cleaned.startswith("channel:"):
+        raise BadRequestError(
+            "Channel-backed sources ('channel:*') must be bound via Channel membership",
+            code="invalid_source_id",
+            details={"source_id": cleaned},
+        )
+    return cleaned
+
+
+def validate_switchboard_sink_kind(
+    sink_kind: str,
+    *,
+    allow_channel_sink: bool = False,
+) -> SwitchboardSinkKind:
+    """Validate a ``Switchboard v1`` ``sink_kind``, blocking ``channel`` on direct bindings."""
+    if sink_kind not in VALID_SWITCHBOARD_SINK_KINDS:
+        raise BadRequestError(
+            f"Invalid sink_kind '{sink_kind}'",
+            code="invalid_sink_kind",
+            details={"sink_kind": sink_kind},
+        )
+    if not allow_channel_sink and sink_kind == "channel":
+        raise BadRequestError(
+            "Direct source bindings cannot use sink_kind='channel'",
+            code="invalid_sink_kind",
+            details={"sink_kind": sink_kind},
+        )
+    return sink_kind  # type: ignore[return-value]
+
+
+def _clamp_wake_requested_at(existing: datetime | None, target: datetime) -> datetime:
+    target_utc = _utcnow(target)
+    if existing is None:
+        return target_utc
+    return min(_utcnow(existing), target_utc)
+
+
+async def compute_switchboard_schedule(
+    session: AsyncSession,
+    endpoint_id: str,
+    *,
+    now: datetime | None = None,
+) -> tuple[bool, datetime | None, int, int]:
+    """Compute ``(has_immediate, next_due_at, pending_total, pending_low_count)`` in SQL."""
+    ts = _utcnow(now)
+    row = (
+        await session.execute(
+            sa.select(
+                sa.func.count().label("pending_total"),
+                sa.func.count()
+                .filter(col(SwitchboardInboxItem.priority) == "low")
+                .label("pending_low_count"),
+                sa.func.bool_or(
+                    sa.or_(
+                        col(SwitchboardInboxItem.priority).in_(["high", "normal"]),
+                        sa.and_(
+                            col(SwitchboardInboxItem.due_at).is_not(None),
+                            col(SwitchboardInboxItem.due_at) <= ts,
+                        ),
+                    )
+                ).label("has_immediate"),
+                sa.func.min(col(SwitchboardInboxItem.due_at))
+                .filter(
+                    sa.and_(
+                        col(SwitchboardInboxItem.due_at).is_not(None),
+                        col(SwitchboardInboxItem.due_at) > ts,
+                    )
+                )
+                .label("next_due_at"),
+            ).where(
+                col(SwitchboardInboxItem.endpoint_id) == endpoint_id,
+                col(SwitchboardInboxItem.status) == "pending",
+            )
+        )
+    ).one()
+
+    pending_total = int(row.pending_total or 0)
+    pending_low_count = int(row.pending_low_count or 0)
+    has_immediate = bool(row.has_immediate)
+    raw_next_due: datetime | None = row.next_due_at
+    next_due = (
+        None
+        if has_immediate or raw_next_due is None
+        else _utcnow(raw_next_due)
+    )
+    return has_immediate, next_due, pending_total, pending_low_count
+
+
+async def _retire_endpoints_and_drop_pending(
+    session: AsyncSession,
+    endpoints: Sequence[SwitchboardEndpoint],
+    *,
+    ts: datetime,
+) -> None:
+    """Retire already-locked ``SwitchboardEndpoint`` rows and drop their pending inbox items."""
+    endpoint_ids: list[str] = []
+    for ep in endpoints:
+        endpoint_ids.append(ep.endpoint_id)
+        if ep.status != "retired":
+            ep.status = "retired"
+            ep.retired_at = ep.retired_at or ts
+            ep.updated_at = ts
+    if endpoint_ids:
+        await session.execute(
+            sa.update(SwitchboardInboxItem)
+            .where(
+                col(SwitchboardInboxItem.endpoint_id).in_(endpoint_ids),
+                col(SwitchboardInboxItem.status) == "pending",
+            )
+            .values(status="dropped", drop_reason="endpoint_retired")
+            .execution_options(synchronize_session="fetch")
+        )
+
+
+async def unbind_switchboard_sources_and_drop_pending(
+    session: AsyncSession,
+    *,
+    source_ids: Sequence[str],
+    endpoint_ids: Sequence[str] | None = None,
+    drop_reason: str,
+) -> tuple[int, tuple[str, ...]]:
+    """Unbind matching ``SwitchboardSource`` rows and drop pending inbox items.
+
+    Returns ``(removed_source_count, affected_endpoint_ids_with_dropped_items)``.
+    """
+    if not source_ids:
+        return 0, ()
+    src_list = list(source_ids)
+    del_preds: list[Any] = [col(SwitchboardSource.source_id).in_(src_list)]
+    upd_preds: list[Any] = [
+        col(SwitchboardInboxItem.source_id).in_(src_list),
+        col(SwitchboardInboxItem.status) == "pending",
+    ]
+    if endpoint_ids is not None:
+        ep_list = list(endpoint_ids)
+        if not ep_list:
+            return 0, ()
+        del_preds.append(col(SwitchboardSource.endpoint_id).in_(ep_list))
+        upd_preds.append(col(SwitchboardInboxItem.endpoint_id).in_(ep_list))
+
+    del_res = await session.execute(
+        sa.delete(SwitchboardSource)
+        .where(*del_preds)
+        .execution_options(synchronize_session="fetch")
+    )
+    dropped_eps = (
+        (
+            await session.execute(
+                sa.update(SwitchboardInboxItem)
+                .where(*upd_preds)
+                .values(status="dropped", drop_reason=drop_reason)
+                .returning(col(SwitchboardInboxItem.endpoint_id))
+                .execution_options(synchronize_session="fetch")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return _rowcount(del_res), tuple(sorted(set(dropped_eps)))
+
+
+async def _sync_locked_threads_wake_from_switchboard(
+    session: AsyncSession,
+    threads: Sequence[Thread],
+    *,
+    ts: datetime,
+) -> None:
+    """Recompute wake columns for already-locked ``idle``/``interrupted`` Threads after drop."""
+    candidates = [t for t in threads if t.status in ("idle", "interrupted")]
+    if not candidates:
+        return
+
+    candidate_ids = [t.thread_id for t in candidates]
+    signal_tids = set(
+        (
+            await session.execute(
+                select(col(ControlSignal.thread_id))
+                .where(
+                    col(ControlSignal.thread_id).in_(candidate_ids),
+                    col(ControlSignal.status) == "pending",
+                    col(ControlSignal.kind).in_(list(_WAKE_CONTROL_SIGNAL_KINDS)),
+                )
+                .distinct()
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    for thread in candidates:
+        has_immediate, next_due_at, _, _ = await compute_switchboard_schedule(
+            session, f"thread:{thread.thread_id}", now=ts
+        )
+        has_wake_signal = thread.thread_id in signal_tids
+        if has_immediate or has_wake_signal:
+            thread.has_pending_work = True
+            thread.next_wake_at = None
+            thread.wake_requested_at = _clamp_wake_requested_at(thread.wake_requested_at, ts)
+        elif next_due_at is not None:
+            thread.has_pending_work = True
+            thread.next_wake_at = next_due_at
+            thread.wake_requested_at = _clamp_wake_requested_at(
+                thread.wake_requested_at, next_due_at
+            )
+        else:
+            thread.has_pending_work = False
+            thread.next_wake_at = None
+            thread.wake_requested_at = None
+        thread.updated_at = ts
+
+
+@dataclass(frozen=True)
+class SwitchboardSourceSpec:
+    """Initial ``Switchboard v1`` source line bound during ``create_thread``."""
+
+    source_id: str
+    display_name: str | None = None
+    writable: bool = True
+    coalesce_low: bool = True
+    sink_kind: SwitchboardSinkKind = "direct"
+    sink_config_json: Mapping[str, Any] | None = None
+
+
 @dataclass(frozen=True)
 class MemberSpec:
     """Initial or upserted Channel membership specification."""
@@ -162,6 +421,8 @@ class MemberSpec:
     actor_id: str
     role: ChannelMemberRole = "member"
     auto_wake: bool | None = None
+    wake_priority: ChannelWakePriority = "normal"
+    ambient_delivery: ChannelAmbientDelivery = "context_on_wake"
 
 
 @dataclass(frozen=True)
@@ -171,6 +432,8 @@ class ChannelMembershipSpec:
     channel_id: str
     role: ChannelMemberRole = "member"
     auto_wake: bool | None = None
+    wake_priority: ChannelWakePriority = "normal"
+    ambient_delivery: ChannelAmbientDelivery = "context_on_wake"
 
 
 @dataclass(frozen=True)
@@ -500,7 +763,8 @@ async def purge_tombstoned_scope(
 
     Requires the tombstone to exist beforehand (raises ``NotFoundError``
     otherwise) so resurrection is fenced prior to physical deletion. Cleans up
-    all owned records (including scoped ``kaly_member_callback_deliveries`` and,
+    all owned records (including owned ``kaly_switchboard_endpoints`` cascading
+    ``sources`` and ``inbox``, scoped ``kaly_member_callback_deliveries`` and,
     for ``namespace`` tombstones, ``kaly_member_callbacks``), cross-channel
     ``kaly_channel_members`` entries referencing purged Threads, and invalidates
     any external ``machine_local`` Checkpoints referencing purged Machines.
@@ -536,7 +800,9 @@ async def purge_tombstoned_scope(
         "thread_checkpoints": 0,
         "thread_events": 0,
         "control_signals": 0,
-        "inbox_deliveries": 0,
+        "switchboard_inbox": 0,
+        "switchboard_sources": 0,
+        "switchboard_endpoints": 0,
         "member_callback_deliveries": 0,
         "member_callbacks": 0,
         "thread_machines": 0,
@@ -582,6 +848,17 @@ async def purge_tombstoned_scope(
             .scalars()
             .all()
         )
+        endpoint_ids = list(
+            (
+                await session.execute(
+                    select(col(SwitchboardEndpoint.endpoint_id)).where(
+                        col(SwitchboardEndpoint.resource_group_id).in_(rg_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
 
         # Invalidate and unlink any external machine_local checkpoints pointing at purged Machines.
         await _invalidate_machine_checkpoints(
@@ -606,22 +883,94 @@ async def purge_tombstoned_scope(
                 )
                 counts[key] += _rowcount(res)
 
-        # Remove deliveries targeting purged Threads OR referencing messages in purged Channels.
-        delivery_predicates: list[Any] = []
-        if thread_ids:
-            delivery_predicates.append(col(InboxDelivery.target_thread_id).in_(thread_ids))
-        if channel_ids:
-            purged_msg_subq = select(col(ChannelMessage.message_id)).where(
-                col(ChannelMessage.channel_id).in_(channel_ids)
+        # Purge Switchboard inbox/sources/endpoints owned by purged RGs AND detach
+        # any cross-group Switchboard sources/inbox items bound to purged Channels,
+        # resyncing wake state on surviving external Threads whose pending items were purged.
+        purged_channel_source_ids = [f"channel:{cid}" for cid in channel_ids]
+        owned_ep_set = set(endpoint_ids)
+        surviving_ext_ep_ids: list[str] = []
+        if purged_channel_source_ids:
+            ext_pending_eps = (
+                (
+                    await session.execute(
+                        select(col(SwitchboardInboxItem.endpoint_id))
+                        .distinct()
+                        .where(
+                            col(SwitchboardInboxItem.source_id).in_(purged_channel_source_ids),
+                            col(SwitchboardInboxItem.status) == "pending",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
             )
-            delivery_predicates.append(col(InboxDelivery.channel_message_id).in_(purged_msg_subq))
-        if delivery_predicates:
-            res_dlv = await session.execute(
-                sa.delete(InboxDelivery)
-                .where(sa.or_(*delivery_predicates))
+            surviving_ext_ep_ids = sorted(
+                ep_id for ep_id in ext_pending_eps if ep_id not in owned_ep_set
+            )
+        if surviving_ext_ep_ids:
+            await session.execute(
+                select(SwitchboardEndpoint)
+                .where(col(SwitchboardEndpoint.endpoint_id).in_(surviving_ext_ep_ids))
+                .order_by(col(SwitchboardEndpoint.endpoint_id).asc())
+                .with_for_update()
+            )
+        surviving_ext_thread_ids = sorted(
+            ep_id.removeprefix("thread:")
+            for ep_id in surviving_ext_ep_ids
+            if ep_id.startswith("thread:")
+        )
+        surviving_ext_threads: list[Thread] = []
+        if surviving_ext_thread_ids:
+            surviving_ext_threads = list(
+                (
+                    await session.execute(
+                        select(Thread)
+                        .where(col(Thread.thread_id).in_(surviving_ext_thread_ids))
+                        .order_by(col(Thread.thread_id).asc())
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        sw_inbox_predicates: list[Any] = []
+        sw_source_predicates: list[Any] = []
+        if endpoint_ids:
+            sw_inbox_predicates.append(col(SwitchboardInboxItem.endpoint_id).in_(endpoint_ids))
+            sw_source_predicates.append(col(SwitchboardSource.endpoint_id).in_(endpoint_ids))
+        if purged_channel_source_ids:
+            sw_inbox_predicates.append(
+                col(SwitchboardInboxItem.source_id).in_(purged_channel_source_ids)
+            )
+            sw_source_predicates.append(
+                col(SwitchboardSource.source_id).in_(purged_channel_source_ids)
+            )
+        if sw_inbox_predicates:
+            res_swinb = await session.execute(
+                sa.delete(SwitchboardInboxItem)
+                .where(sa.or_(*sw_inbox_predicates))
                 .execution_options(synchronize_session="fetch")
             )
-            counts["inbox_deliveries"] += _rowcount(res_dlv)
+            counts["switchboard_inbox"] += _rowcount(res_swinb)
+        if sw_source_predicates:
+            res_swsrc = await session.execute(
+                sa.delete(SwitchboardSource)
+                .where(sa.or_(*sw_source_predicates))
+                .execution_options(synchronize_session="fetch")
+            )
+            counts["switchboard_sources"] += _rowcount(res_swsrc)
+        if endpoint_ids:
+            res_swep = await session.execute(
+                sa.delete(SwitchboardEndpoint)
+                .where(col(SwitchboardEndpoint.endpoint_id).in_(endpoint_ids))
+                .execution_options(synchronize_session="fetch")
+            )
+            counts["switchboard_endpoints"] += _rowcount(res_swep)
+        if surviving_ext_threads:
+            await _sync_locked_threads_wake_from_switchboard(
+                session, surviving_ext_threads, ts=ts
+            )
 
         if channel_ids:
             res_mcbd_ch = await session.execute(
@@ -1003,6 +1352,14 @@ async def retire_resource_group(
       (preserving unrelated Threads/Channels in other ResourceGroups), without
       scanning or mutating ``kaly_channels.default_responder`` on external
       Channels (archived defaults are filtered at routing time).
+    - Retires owned ``SwitchboardEndpoint`` rows (dropping their pending inbox
+      items with ``drop_reason="endpoint_retired"``), unbinds retired
+      ``channel:<id>`` ``SwitchboardSource`` lines from surviving external
+      endpoints (dropping pending items with ``drop_reason="source_retired"``),
+      and resyncs ``has_pending_work``/``next_wake_at``/``wake_requested_at`` on
+      surviving external ``idle``/``interrupted`` Threads in canonical
+      ``ResourceGroup -> Channel -> SwitchboardEndpoint -> Thread -> Machine``
+      lock order.
     - Force-detaches all mounts on owned Machines (including cross-group borrowers)
       and invalidates any ``locality="machine_local"`` Checkpoints pointing at
       owned Machines.
@@ -1046,11 +1403,88 @@ async def retire_resource_group(
             ch.updated_at = ts
             archived_channel_ids.append(ch.channel_id)
 
-    threads = list(
+    owned_channel_sources = [f"channel:{cid}" for cid in owned_channel_ids]
+    external_ep_ids: set[str] = set()
+    if owned_channel_sources:
+        src_eps = (
+            (
+                await session.execute(
+                    select(col(SwitchboardSource.endpoint_id))
+                    .where(col(SwitchboardSource.source_id).in_(owned_channel_sources))
+                    .distinct()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        inb_eps = (
+            (
+                await session.execute(
+                    select(col(SwitchboardInboxItem.endpoint_id))
+                    .where(
+                        col(SwitchboardInboxItem.source_id).in_(owned_channel_sources),
+                        col(SwitchboardInboxItem.status) == "pending",
+                    )
+                    .distinct()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        external_ep_ids.update(src_eps)
+        external_ep_ids.update(inb_eps)
+
+    ep_predicate: Any = col(SwitchboardEndpoint.resource_group_id) == resource_group_id
+    if external_ep_ids:
+        ep_predicate = sa.or_(
+            ep_predicate,
+            col(SwitchboardEndpoint.endpoint_id).in_(sorted(external_ep_ids)),
+        )
+    locked_endpoints = list(
+        (
+            await session.execute(
+                select(SwitchboardEndpoint)
+                .where(ep_predicate)
+                .order_by(col(SwitchboardEndpoint.endpoint_id).asc())
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    owned_endpoints = [
+        ep for ep in locked_endpoints if ep.resource_group_id == resource_group_id
+    ]
+    active_surviving_eps = {
+        ep.endpoint_id: ep
+        for ep in locked_endpoints
+        if ep.resource_group_id != resource_group_id and ep.status == "active"
+    }
+
+    await _retire_endpoints_and_drop_pending(session, owned_endpoints, ts=ts)
+    _, dropped_channel_eps = await unbind_switchboard_sources_and_drop_pending(
+        session,
+        source_ids=owned_channel_sources,
+        drop_reason="source_retired",
+    )
+    surviving_resync_tids = sorted(
+        active_surviving_eps[ep_id].consumer_id
+        for ep_id in dropped_channel_eps
+        if ep_id in active_surviving_eps and active_surviving_eps[ep_id].consumer_kind == "thread"
+    )
+
+    thread_predicate: Any = col(Thread.resource_group_id) == resource_group_id
+    if surviving_resync_tids:
+        thread_predicate = sa.or_(
+            thread_predicate,
+            col(Thread.thread_id).in_(surviving_resync_tids),
+        )
+    locked_threads = list(
         (
             await session.execute(
                 select(Thread)
-                .where(col(Thread.resource_group_id) == resource_group_id)
+                .where(thread_predicate)
                 .order_by(col(Thread.thread_id).asc())
                 .with_for_update()
                 .execution_options(populate_existing=True)
@@ -1059,10 +1493,15 @@ async def retire_resource_group(
         .scalars()
         .all()
     )
+    threads = [t for t in locked_threads if t.resource_group_id == resource_group_id]
+    surviving_threads = [
+        t for t in locked_threads if t.resource_group_id != resource_group_id
+    ]
     owned_thread_ids = [t.thread_id for t in threads]
     archived_thread_ids, cancelled_thread_ids = _archive_threads(
         session, threads, cancel_reason="retired", ts=ts
     )
+    await _sync_locked_threads_wake_from_switchboard(session, surviving_threads, ts=ts)
 
     machines = list(
         (
@@ -1671,7 +2110,8 @@ async def create_channel(
     Seeds zero built-in members; ``default_responder`` is configured via
     ``update_channel`` after writable members join. Initial members are applied via
     ``upsert_channel_member`` under canonical lock ordering
-    (``ResourceGroup -> Channel -> referenced Threads asc``).
+    (``ResourceGroup -> Channel -> referenced SwitchboardEndpoints asc ->
+    referenced Threads asc``).
     """
     _require_valid_choice(dispatch_policy, VALID_CHANNEL_DISPATCH_POLICIES, "dispatch_policy")
     rg = await _require_active_rg(session, resource_group_id, action="create Channel in")
@@ -1706,6 +2146,8 @@ async def create_channel(
             actor_id=spec.actor_id,
             role=spec.role,
             auto_wake=spec.auto_wake,
+            wake_priority=spec.wake_priority,
+            ambient_delivery=spec.ambient_delivery,
             now=ts,
         )
     return channel
@@ -1814,9 +2256,14 @@ async def archive_channel(
     """Idempotently archive a Channel and detach its Thread memberships.
 
     Transitions only the ``Channel`` to ``archived`` (write-locked,
-    read-retained) and deletes ``kaly_channel_members`` rows with
-    ``thread_id IS NOT NULL`` (preserving historical non-Thread member roster).
-    Never archives attached ``Thread``s.
+    read-retained), deletes ``kaly_channel_members`` rows with
+    ``thread_id IS NOT NULL`` (preserving historical non-Thread member roster),
+    unbinds ``channel:<channel_id>`` from ``kaly_switchboard_sources``, marks
+    its pending ``SwitchboardInboxItem`` rows ``dropped(drop_reason="source_retired")``,
+    and resyncs ``has_pending_work``/``next_wake_at``/``wake_requested_at`` on
+    affected ``idle``/``interrupted`` Threads in canonical
+    ``Channel -> SwitchboardEndpoint -> Thread`` lock order. Never archives
+    attached ``Thread``s.
     """
     channel = await _get_or_404(
         session, Channel, channel_id, label="Channel", id_field="channel_id", for_update=True
@@ -1844,6 +2291,82 @@ async def archive_channel(
     )
     detached_thread_ids = tuple(sorted(tid for tid in detached_rows if tid is not None))
 
+    # Unbind `channel:<id>` from Switchboard v1 sources, drop pending inbox items,
+    # and resync affected idle/interrupted Threads in SwitchboardEndpoint -> Thread order.
+    channel_source_id = f"channel:{channel_id}"
+    candidate_ep_ids = sorted(
+        set(
+            (
+                await session.execute(
+                    select(col(SwitchboardSource.endpoint_id))
+                    .where(col(SwitchboardSource.source_id) == channel_source_id)
+                    .distinct()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        | set(
+            (
+                await session.execute(
+                    select(col(SwitchboardInboxItem.endpoint_id))
+                    .where(
+                        col(SwitchboardInboxItem.source_id) == channel_source_id,
+                        col(SwitchboardInboxItem.status) == "pending",
+                    )
+                    .distinct()
+                )
+            )
+            .scalars()
+            .all()
+        )
+    )
+    locked_eps = (
+        {
+            ep.endpoint_id: ep
+            for ep in (
+                await session.execute(
+                    select(SwitchboardEndpoint)
+                    .where(col(SwitchboardEndpoint.endpoint_id).in_(candidate_ep_ids))
+                    .order_by(col(SwitchboardEndpoint.endpoint_id).asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if candidate_ep_ids
+        else {}
+    )
+    _, dropped_ep_ids = await unbind_switchboard_sources_and_drop_pending(
+        session,
+        source_ids=(channel_source_id,),
+        drop_reason="source_retired",
+    )
+    resync_tids = sorted(
+        locked_eps[ep_id].consumer_id
+        for ep_id in dropped_ep_ids
+        if ep_id in locked_eps
+        and locked_eps[ep_id].status == "active"
+        and locked_eps[ep_id].consumer_kind == "thread"
+    )
+    if resync_tids:
+        resync_threads = list(
+            (
+                await session.execute(
+                    select(Thread)
+                    .where(col(Thread.thread_id).in_(resync_tids))
+                    .order_by(col(Thread.thread_id).asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        await _sync_locked_threads_wake_from_switchboard(session, resync_threads, ts=ts)
+
     await session.flush()
     return ArchiveChannelResult(
         channel=channel,
@@ -1859,31 +2382,41 @@ async def upsert_channel_member(
     actor_id: str,
     role: ChannelMemberRole = "member",
     auto_wake: bool | None = None,
+    wake_priority: ChannelWakePriority | _UnsetType = UNSET,
+    ambient_delivery: ChannelAmbientDelivery | _UnsetType = UNSET,
     now: datetime | None = None,
 ) -> ChannelMember:
     """Idempotently register or update an actor's membership in ``kaly_channel_members``.
 
     Contract details:
-    - Locks ``Channel`` (and ``Thread`` when ``actor_kind == "thread"``) in
-      canonical ``Channel -> Thread`` order.
+    - Locks ``Channel -> SwitchboardEndpoint -> Thread`` (when
+      ``actor_kind == "thread"``) in canonical order.
     - For ``actor_kind == "thread"``: enforces active non-tombstoned Thread and
-      strictly same ``namespace`` (``ForbiddenError(code="cross_namespace_forbidden")``).
+      strictly same ``namespace`` (``ForbiddenError(code="cross_namespace_forbidden")``),
+      and synchronizes ``SwitchboardSource(endpoint_id="thread:<id>",
+      source_id="channel:<cid>", sink_kind="channel", writable=role in WRITABLE)``.
     - For ``actor_kind != "thread"``: trusts host-supplied opaque identifiers
       without external auth (``thread_id = None``).
     - Validates explicit ``auto_wake=True`` against ``ck_kaly_cm_auto_wake``
       (``role IN ('member', 'moderator')``), raising ``ValueError`` (mapped to
       HTTP 422) otherwise.
-    - On insert: initializes ``last_consumed_seq = channel.last_seq`` (join-from-now)
+    - On insert: initializes ``last_consumed_seq = channel.last_seq`` (join-from-now),
+      defaults ``wake_priority="normal"`` and ``ambient_delivery="context_on_wake"``,
       and defaults ``auto_wake`` to ``False`` for ``actor_kind == "user"`` or
       ``role == "observer"``, and ``True`` for non-``user`` writable members.
-    - On conflict: preserves ``last_consumed_seq``, updates ``role`` and
-      ``auto_wake`` (forcing ``False`` on downgrade to ``observer``, defaulting to
-      ``actor_kind != "user"`` on upgrade from ``observer`` to ``member | moderator``,
-      and preserving existing ``auto_wake`` otherwise when omitted).
+    - On conflict: preserves ``last_consumed_seq``, updates ``role``, ``auto_wake``,
+      ``wake_priority``, and ``ambient_delivery`` (preserving existing values for
+      omitted ``UNSET`` fields).
     - Clears ``channel.default_responder = None`` if the matching ``kind:id`` member
       transitions to ``observer`` or ``auto_wake=False``.
     """
     _require_valid_choice(role, VALID_CHANNEL_MEMBER_ROLES, "role")
+    if not isinstance(wake_priority, _UnsetType):
+        _require_valid_choice(wake_priority, VALID_CHANNEL_WAKE_PRIORITIES, "wake_priority")
+    if not isinstance(ambient_delivery, _UnsetType):
+        _require_valid_choice(
+            ambient_delivery, VALID_CHANNEL_AMBIENT_DELIVERIES, "ambient_delivery"
+        )
     is_thread = actor_kind == "thread"
     if auto_wake is True and role not in ("member", "moderator"):
         raise ValueError("auto_wake=True is only permitted when role is 'member' or 'moderator'")
@@ -1901,8 +2434,17 @@ async def upsert_channel_member(
             details={"channel_id": channel_id},
         )
 
+    ts = _utcnow(now)
     thread_id_col: str | None = None
+    thread_endpoint_id: str | None = None
     if is_thread:
+        thread_endpoint_id = f"thread:{actor_id}"
+        ep = await session.get(
+            SwitchboardEndpoint,
+            thread_endpoint_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
         thread = await _get_or_404(
             session, Thread, actor_id, label="Thread", id_field="thread_id", for_update=True
         )
@@ -1926,15 +2468,34 @@ async def upsert_channel_member(
                     "channel_namespace": channel.namespace,
                 },
             )
+        if ep is None:
+            ep = SwitchboardEndpoint(
+                endpoint_id=thread_endpoint_id,
+                namespace=thread.namespace,
+                resource_group_id=thread.resource_group_id,
+                consumer_kind="thread",
+                consumer_id=thread.thread_id,
+                status="active",
+                protocol_version="v1",
+                created_at=ts,
+                updated_at=ts,
+            )
+            session.add(ep)
+            await session.flush()
         thread_id_col = actor_id
 
-    ts = _utcnow(now)
     existing = await session.get(ChannelMember, (channel_id, actor_kind, actor_id))
     if existing is None:
         resolved_auto_wake = (
             auto_wake
             if auto_wake is not None
             else (actor_kind != "user" and role in ("member", "moderator"))
+        )
+        resolved_wake_priority: str = (
+            "normal" if isinstance(wake_priority, _UnsetType) else wake_priority
+        )
+        resolved_ambient: str = (
+            "context_on_wake" if isinstance(ambient_delivery, _UnsetType) else ambient_delivery
         )
         member = ChannelMember(
             channel_id=channel_id,
@@ -1943,6 +2504,8 @@ async def upsert_channel_member(
             thread_id=thread_id_col,
             role=role,
             auto_wake=resolved_auto_wake,
+            wake_priority=resolved_wake_priority,
+            ambient_delivery=resolved_ambient,
             last_consumed_seq=channel.last_seq,
             created_at=ts,
             updated_at=ts,
@@ -1959,8 +2522,36 @@ async def upsert_channel_member(
             resolved_auto_wake = existing.auto_wake
         existing.role = role
         existing.auto_wake = resolved_auto_wake
+        if not isinstance(wake_priority, _UnsetType):
+            existing.wake_priority = wake_priority
+        if not isinstance(ambient_delivery, _UnsetType):
+            existing.ambient_delivery = ambient_delivery
         existing.updated_at = ts
         member = existing
+
+    if is_thread and thread_endpoint_id is not None:
+        source_id = f"channel:{channel_id}"
+        writable = role in WRITABLE_CHANNEL_ROLES
+        existing_src = await session.get(SwitchboardSource, (thread_endpoint_id, source_id))
+        if existing_src is None:
+            session.add(
+                SwitchboardSource(
+                    endpoint_id=thread_endpoint_id,
+                    source_id=source_id,
+                    display_name=None,
+                    writable=writable,
+                    coalesce_low=True,
+                    sink_kind="channel",
+                    sink_config_json={"channel_id": channel_id},
+                    created_at=ts,
+                    updated_at=ts,
+                )
+            )
+        else:
+            existing_src.writable = writable
+            existing_src.sink_kind = "channel"
+            existing_src.sink_config_json = {"channel_id": channel_id}
+            existing_src.updated_at = ts
 
     member_compact = f"{actor_kind}:{actor_id}"
     if channel.default_responder == member_compact and (
@@ -1981,7 +2572,7 @@ async def remove_channel_member(
     actor_id: str,
     now: datetime | None = None,
 ) -> bool:
-    """Lock ``Channel``, remove a membership row, and clear matching ``default_responder``."""
+    """Lock ``Channel``, remove a membership row, unbind Switchboard source, clear default."""
     channel = await _get_or_404(
         session, Channel, channel_id, label="Channel", id_field="channel_id", for_update=True
     )
@@ -1994,6 +2585,7 @@ async def remove_channel_member(
             code="channel_retired",
             details={"channel_id": channel_id},
         )
+    ts = _utcnow(now)
     res = await session.execute(
         sa.delete(ChannelMember)
         .where(
@@ -2004,9 +2596,33 @@ async def remove_channel_member(
         .execution_options(synchronize_session="fetch")
     )
     removed = _rowcount(res) > 0
+    if actor_kind == "thread":
+        endpoint_id = f"thread:{actor_id}"
+        source_id = f"channel:{channel_id}"
+        endpoint = await session.get(
+            SwitchboardEndpoint,
+            endpoint_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+        _, dropped_eps = await unbind_switchboard_sources_and_drop_pending(
+            session,
+            source_ids=(source_id,),
+            endpoint_ids=(endpoint_id,),
+            drop_reason="source_unbound",
+        )
+        if dropped_eps and endpoint is not None and endpoint.status == "active":
+            thread = await session.get(
+                Thread,
+                actor_id,
+                with_for_update=True,
+                populate_existing=True,
+            )
+            if thread is not None:
+                await _sync_locked_threads_wake_from_switchboard(session, (thread,), ts=ts)
     if channel.default_responder == f"{actor_kind}:{actor_id}":
         channel.default_responder = None
-        channel.updated_at = _utcnow(now)
+        channel.updated_at = ts
     await session.flush()
     return removed
 
@@ -2099,16 +2715,27 @@ async def create_thread(
     profile_id: str | None = None,
     harness_config: Mapping[str, Any] | None = None,
     inline_runtime_config: Mapping[str, Any] | None = None,
+    low_max_defer_seconds: int | None = None,
+    sources: Sequence[SwitchboardSourceSpec] = (),
     channel_memberships: Sequence[ChannelMembershipSpec] = (),
     machine_mounts: Sequence[MachineMountSpec] = (),
     now: datetime | None = None,
 ) -> Thread:
-    """Create a standalone Thread owned by ``resource_group_id`` with optional edges.
+    """Create a standalone Thread + SwitchboardEndpoint with optional sources and edges.
 
-    Applies ``channel_memberships`` and ``machine_mounts`` atomically within the
-    same transaction under canonical lock ordering:
-    ``ResourceGroup -> Channels (asc) -> Thread -> Machines (asc)``.
+    Applies initial ``sources``, ``channel_memberships``, and ``machine_mounts``
+    atomically within the same transaction under canonical lock ordering:
+    ``ResourceGroup -> Channels (asc) -> SwitchboardEndpoint -> Thread -> Machines (asc)``.
     """
+    validate_switchboard_defer_seconds(low_max_defer_seconds)
+    validated_sources: list[tuple[str, SwitchboardSourceSpec]] = []
+    for src in sources:
+        cleaned_sid = validate_switchboard_source_id(
+            src.source_id, allow_channel_prefix=False
+        )
+        validate_switchboard_sink_kind(src.sink_kind, allow_channel_sink=False)
+        validated_sources.append((cleaned_sid, src))
+
     rg = await _require_active_rg(session, resource_group_id, action="create Thread in")
     ts = _utcnow(now)
 
@@ -2151,8 +2778,49 @@ async def create_thread(
         created_at=ts,
         updated_at=ts,
     )
+    endpoint_id = f"thread:{tid}"
+    endpoint = SwitchboardEndpoint(
+        endpoint_id=endpoint_id,
+        namespace=rg.namespace,
+        resource_group_id=rg.resource_group_id,
+        consumer_kind="thread",
+        consumer_id=tid,
+        status="active",
+        protocol_version="v1",
+        last_inbox_seq=0,
+        max_consumed_inbox_seq=0,
+        low_max_defer_seconds=low_max_defer_seconds,
+        created_at=ts,
+        updated_at=ts,
+    )
     session.add(thread)
+    session.add(endpoint)
     await session.flush()
+
+    seen_sources: set[str] = set()
+    for sid, src_spec in validated_sources:
+        if sid in seen_sources:
+            continue
+        seen_sources.add(sid)
+        session.add(
+            SwitchboardSource(
+                endpoint_id=endpoint_id,
+                source_id=sid,
+                display_name=src_spec.display_name,
+                writable=src_spec.writable,
+                coalesce_low=src_spec.coalesce_low,
+                sink_kind=src_spec.sink_kind,
+                sink_config_json=(
+                    dict(src_spec.sink_config_json)
+                    if src_spec.sink_config_json is not None
+                    else {}
+                ),
+                created_at=ts,
+                updated_at=ts,
+            )
+        )
+    if seen_sources:
+        await session.flush()
 
     for mem_spec in channel_memberships:
         await upsert_channel_member(
@@ -2162,6 +2830,8 @@ async def create_thread(
             actor_id=thread.thread_id,
             role=mem_spec.role,
             auto_wake=mem_spec.auto_wake,
+            wake_priority=mem_spec.wake_priority,
+            ambient_delivery=mem_spec.ambient_delivery,
             now=ts,
         )
 
@@ -2252,20 +2922,33 @@ async def archive_thread(
     *,
     now: datetime | None = None,
 ) -> ArchiveThreadResult:
-    """Idempotently archive a single Thread and detach its Channel and Machine edges.
+    """Idempotently archive a single Thread, retire its SwitchboardEndpoint, and detach edges.
 
+    - Acquires locks in canonical ``SwitchboardEndpoint -> Thread`` order.
     - If running, emits ``cancel(mode="force", reason="archived")``, increments
       ``fencing_token``, and clears lease fields.
+    - Retires ``SwitchboardEndpoint("thread:<tid>")`` and marks pending inbox
+      items ``dropped(drop_reason="endpoint_retired")``.
     - Deletes ``kaly_channel_members`` rows with ``thread_id == tid``.
     - Deletes ``kaly_thread_machines`` rows with ``thread_id == tid`` returning
       detached ``machine_id``s.
     - Never scans, locks, or mutates ``kaly_channels``.
     """
+    endpoint_id = f"thread:{thread_id}"
+    endpoint = await session.get(
+        SwitchboardEndpoint,
+        endpoint_id,
+        with_for_update=True,
+        populate_existing=True,
+    )
     thread = await _get_or_404(
         session, Thread, thread_id, label="Thread", id_field="thread_id", for_update=True
     )
     ts = _utcnow(now)
     _, cancelled_ids = _archive_threads(session, [thread], cancel_reason="archived", ts=ts)
+
+    if endpoint is not None:
+        await _retire_endpoints_and_drop_pending(session, (endpoint,), ts=ts)
 
     await session.execute(
         sa.delete(ChannelMember)
@@ -2333,6 +3016,7 @@ async def claim_pending_threads(
         thread.status = "running"
         thread.lease_owner = worker_id
         thread.lease_expires_at = expires_at
+        thread.next_wake_at = None
         thread.fencing_token += 1
         thread.updated_at = ts
     await session.flush()
@@ -2486,7 +3170,8 @@ async def reap_expired_leases(
         thread.updated_at = ts
         if requeue:
             thread.has_pending_work = True
-            thread.wake_requested_at = thread.wake_requested_at or ts
+            thread.next_wake_at = None
+            thread.wake_requested_at = _clamp_wake_requested_at(thread.wake_requested_at, ts)
         thread.last_seq += 1
         session.add(
             ThreadEvent(
@@ -2548,8 +3233,9 @@ async def list_thread_events(
     after_seq: int = 0,
     limit: int = 100,
     event_types: Sequence[str] | None = None,
+    turn_id: str | None = None,
 ) -> list[ThreadEvent]:
-    """Read durable Thread events after ``after_seq`` with optional ``event_types`` filter."""
+    """Read durable Thread events after ``after_seq`` with optional type and ``turn_id`` filters."""
     stmt = select(ThreadEvent).where(
         col(ThreadEvent.thread_id) == thread_id,
         col(ThreadEvent.seq) > after_seq,
@@ -2558,6 +3244,8 @@ async def list_thread_events(
         if len(event_types) == 0:
             return []
         stmt = stmt.where(col(ThreadEvent.event_type).in_(list(event_types)))
+    if turn_id is not None:
+        stmt = stmt.where(col(ThreadEvent.turn_id) == turn_id)
     stmt = stmt.order_by(col(ThreadEvent.seq).asc()).limit(limit)
     return list((await session.execute(stmt)).scalars().all())
 
@@ -2571,7 +3259,7 @@ async def save_checkpoint(
     harness_type: HarnessType = "pydantic_ai",
     state: CheckpointState = "complete",
     config_hash: str | None = None,
-    last_transcript_event_seq: int | None = None,
+    last_folded_event_seq: int | None = None,
     snapshot_payload: Mapping[str, Any] | None = None,
     oar_runtime: str | None = None,
     harness_session_id: str | None = None,
@@ -2581,7 +3269,7 @@ async def save_checkpoint(
     last_machine_state_digest: str | None = None,
     now: datetime | None = None,
 ) -> ThreadCheckpoint:
-    """Persist a fenced Thread Checkpoint recording ``last_transcript_event_seq``."""
+    """Persist a fenced Thread Checkpoint recording ``last_folded_event_seq``."""
     _require_valid_choice(locality, VALID_CHECKPOINT_LOCALITIES, "locality")
     _require_valid_choice(harness_type, VALID_HARNESS_TYPES, "harness_type")
     _require_valid_choice(state, VALID_CHECKPOINT_STATES, "state")
@@ -2591,11 +3279,11 @@ async def save_checkpoint(
             code="invalid_state",
             details={"locality": locality, "host_machine_id": host_machine_id},
         )
-    if last_transcript_event_seq is not None and last_transcript_event_seq < 0:
+    if last_folded_event_seq is not None and last_folded_event_seq < 0:
         raise ConflictError(
-            "last_transcript_event_seq must be >= 0",
+            "last_folded_event_seq must be >= 0",
             code="invalid_state",
-            details={"last_transcript_event_seq": last_transcript_event_seq},
+            details={"last_folded_event_seq": last_folded_event_seq},
         )
 
     thread = await _lock_and_verify_fencing(session, thread_id, expected_token)
@@ -2610,7 +3298,7 @@ async def save_checkpoint(
 
     ts = _utcnow(now)
     watermark = (
-        last_transcript_event_seq if last_transcript_event_seq is not None else thread.last_seq
+        last_folded_event_seq if last_folded_event_seq is not None else thread.last_seq
     )
     thread.updated_at = ts
 
@@ -2622,7 +3310,7 @@ async def save_checkpoint(
         harness_type=harness_type,
         state=state,
         config_hash=config_hash,
-        last_transcript_event_seq=watermark,
+        last_folded_event_seq=watermark,
         snapshot_payload=dict(snapshot_payload) if snapshot_payload is not None else None,
         oar_runtime=oar_runtime,
         harness_session_id=harness_session_id,
@@ -3005,155 +3693,6 @@ async def search_channel_messages(
     return list((await session.execute(stmt)).scalars().all())
 
 
-async def enqueue_inbox_delivery_locked(
-    session: AsyncSession,
-    *,
-    thread: Thread,
-    channel_message_id: str,
-    check_tombstone: bool = True,
-    now: datetime | None = None,
-) -> InboxDelivery:
-    """Insert an ``InboxDelivery`` on an already-locked ``Thread`` and mark pending work."""
-    if check_tombstone:
-        await assert_not_tombstoned(
-            session, namespace=thread.namespace, resource_group_id=thread.resource_group_id
-        )
-    if thread.status == "archived":
-        raise ConflictError(
-            f"Thread '{thread.thread_id}' is archived",
-            code="target_archived",
-            details={"thread_id": thread.thread_id},
-        )
-
-    ts = _utcnow(now)
-    delivery = InboxDelivery(
-        delivery_id=new_id("dlv"),
-        target_thread_id=thread.thread_id,
-        channel_message_id=channel_message_id,
-        status="pending",
-        created_at=ts,
-    )
-    session.add(delivery)
-    thread.has_pending_work = True
-    thread.wake_requested_at = thread.wake_requested_at or ts
-    thread.updated_at = ts
-    await session.flush()
-    return delivery
-
-
-async def enqueue_inbox_delivery(
-    session: AsyncSession,
-    *,
-    target_thread_id: str,
-    channel_message_id: str,
-    now: datetime | None = None,
-) -> InboxDelivery:
-    """Insert a ChannelMessage inbox pointer and mark the target Thread as having pending work."""
-    thread = await _get_or_404(
-        session,
-        Thread,
-        target_thread_id,
-        label="Thread",
-        id_field="thread_id",
-        for_update=True,
-    )
-    return await enqueue_inbox_delivery_locked(
-        session,
-        thread=thread,
-        channel_message_id=channel_message_id,
-        check_tombstone=True,
-        now=now,
-    )
-
-
-async def withdraw_inbox_delivery(
-    session: AsyncSession,
-    *,
-    thread_id: str,
-    message_id: str,
-) -> int:
-    """Withdraw pending inbox rows matching ``(thread_id, channel_message_id)``."""
-    res = await session.execute(
-        sa.update(InboxDelivery)
-        .where(
-            col(InboxDelivery.target_thread_id) == thread_id,
-            col(InboxDelivery.channel_message_id) == message_id,
-            col(InboxDelivery.status) == "pending",
-        )
-        .values(status="withdrawn")
-        .execution_options(synchronize_session="fetch")
-    )
-    return _rowcount(res)
-
-
-async def drop_pending_deliveries(
-    session: AsyncSession,
-    *,
-    thread_id: str,
-    drop_reason: str,
-    expected_token: int | None = None,
-) -> list[InboxDelivery]:
-    """Mark all pending deliveries on ``thread_id`` as ``dropped`` with an explicit reason."""
-    if expected_token is not None:
-        await _lock_and_verify_fencing(session, thread_id, expected_token)
-    update_stmt = (
-        sa.update(InboxDelivery)
-        .where(
-            col(InboxDelivery.target_thread_id) == thread_id,
-            col(InboxDelivery.status) == "pending",
-        )
-        .values(status="dropped", drop_reason=drop_reason)
-        .returning(InboxDelivery)
-    )
-    rows = list(
-        (
-            await session.execute(
-                select(InboxDelivery)
-                .from_statement(update_stmt)
-                .execution_options(populate_existing=True)
-            )
-        )
-        .scalars()
-        .all()
-    )
-    return rows
-
-
-async def consume_inbox_deliveries(
-    session: AsyncSession,
-    *,
-    thread_id: str,
-    expected_token: int,
-    delivery_ids: Sequence[str] | None = None,
-    now: datetime | None = None,
-) -> list[InboxDelivery]:
-    """Consume pending deliveries for a leased Thread in FIFO order (``created_at ASC``)."""
-    await _lock_and_verify_fencing(session, thread_id, expected_token)
-    stmt = select(InboxDelivery).where(
-        col(InboxDelivery.target_thread_id) == thread_id,
-        col(InboxDelivery.status) == "pending",
-    )
-    if delivery_ids is not None:
-        if not delivery_ids:
-            return []
-        stmt = stmt.where(col(InboxDelivery.delivery_id).in_(list(delivery_ids)))
-    stmt = (
-        stmt.order_by(
-            col(InboxDelivery.created_at).asc(), col(InboxDelivery.delivery_id).asc()
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-
-    items = list((await session.execute(stmt)).scalars().all())
-    ts = _utcnow(now)
-    for item in items:
-        item.status = "consumed"
-        item.consumed_at = ts
-    await session.flush()
-    return items
-
-
 # ---------------------------------------------------------------------------
 # Member Callbacks & Zero-Delay Callback Deliveries
 # ---------------------------------------------------------------------------
@@ -3404,7 +3943,8 @@ async def create_control_signal(
     session.add(signal)
     if wake_thread and thread.status in ("idle", "interrupted"):
         thread.has_pending_work = True
-        thread.wake_requested_at = thread.wake_requested_at or ts
+        thread.next_wake_at = None
+        thread.wake_requested_at = _clamp_wake_requested_at(thread.wake_requested_at, ts)
         thread.updated_at = ts
     await session.flush()
     return signal
@@ -3453,6 +3993,7 @@ __all__ = [
     "MemberSpec",
     "RetireMachineResult",
     "RetireResourceGroupResult",
+    "SwitchboardSourceSpec",
     "advance_member_watermark",
     "append_channel_message",
     "append_thread_event",
@@ -3462,8 +4003,8 @@ __all__ = [
     "claim_pending_member_callback_deliveries",
     "claim_pending_threads",
     "complete_member_callback_delivery",
+    "compute_switchboard_schedule",
     "consume_control_signals",
-    "consume_inbox_deliveries",
     "create_channel",
     "create_control_signal",
     "create_machine",
@@ -3474,10 +4015,8 @@ __all__ = [
     "decrement_auto_wake_credit",
     "delete_member_callback",
     "delete_snapshot_record",
-    "drop_pending_deliveries",
-    "enqueue_inbox_delivery",
-    "enqueue_inbox_delivery_locked",
     "enqueue_member_callback_delivery",
+    "find_channel_message_by_idempotency_key",
     "find_tombstone",
     "get_channel",
     "get_channel_message",
@@ -3501,7 +4040,6 @@ __all__ = [
     "list_tool_effects",
     "mark_machine_destroyed",
     "mount_machine",
-    "find_channel_message_by_idempotency_key",
     "prepare_channel_for_message_append",
     "purge_tombstoned_scope",
     "reap_expired_leases",
@@ -3514,6 +4052,7 @@ __all__ = [
     "retire_resource_group",
     "save_checkpoint",
     "search_channel_messages",
+    "unbind_switchboard_sources_and_drop_pending",
     "unmount_machine",
     "update_channel",
     "update_machine_keep_awake",
@@ -3522,5 +4061,7 @@ __all__ = [
     "upsert_channel_member",
     "upsert_member_callback",
     "upsert_tool_effect",
-    "withdraw_inbox_delivery",
+    "validate_switchboard_defer_seconds",
+    "validate_switchboard_sink_kind",
+    "validate_switchboard_source_id",
 ]

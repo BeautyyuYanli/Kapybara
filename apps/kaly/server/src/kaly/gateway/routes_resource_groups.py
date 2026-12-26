@@ -18,7 +18,15 @@ from sqlmodel import col, select
 
 from kaly.storage import repositories
 from kaly.storage.errors import NotFoundError
-from kaly.storage.models import ChannelMember, Machine, ResourceGroup, Thread, ThreadMachine
+from kaly.storage.models import (
+    ChannelMember,
+    Machine,
+    ResourceGroup,
+    SwitchboardEndpoint,
+    SwitchboardSource,
+    Thread,
+    ThreadMachine,
+)
 
 from .auth import require_gateway_auth
 from .deps import (
@@ -145,6 +153,8 @@ async def list_resource_group_threads(
     thread_ids = [t.thread_id for t in threads]
     mounts_by_thread: dict[str, list[ThreadMachine]] = {tid: [] for tid in thread_ids}
     memberships_by_thread: dict[str, list[ChannelMember]] = {tid: [] for tid in thread_ids}
+    endpoints_by_thread: dict[str, SwitchboardEndpoint] = {}
+    sources_by_thread: dict[str, list[SwitchboardSource]] = {tid: [] for tid in thread_ids}
     machines_by_id: dict[str, Machine] = {}
 
     if thread_ids:
@@ -190,6 +200,41 @@ async def list_resource_group_threads(
             if member.thread_id is not None:
                 memberships_by_thread[member.thread_id].append(member)
 
+        endpoint_ids = [f"thread:{tid}" for tid in thread_ids]
+        ep_rows = (
+            (
+                await session.execute(
+                    select(SwitchboardEndpoint).where(
+                        col(SwitchboardEndpoint.endpoint_id).in_(endpoint_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for ep in ep_rows:
+            endpoints_by_thread[ep.consumer_id] = ep
+
+        src_rows = (
+            (
+                await session.execute(
+                    select(SwitchboardSource)
+                    .where(col(SwitchboardSource.endpoint_id).in_(endpoint_ids))
+                    .order_by(
+                        col(SwitchboardSource.created_at).asc(),
+                        col(SwitchboardSource.source_id).asc(),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for src in src_rows:
+            if src.endpoint_id.startswith("thread:"):
+                tid = src.endpoint_id.removeprefix("thread:")
+                if tid in sources_by_thread:
+                    sources_by_thread[tid].append(src)
+
     return {
         "resource_group_id": group_id,
         "threads": [
@@ -198,6 +243,8 @@ async def list_resource_group_threads(
                 mounts=mounts_by_thread[t.thread_id],
                 machines_by_id=machines_by_id,
                 memberships=memberships_by_thread[t.thread_id],
+                endpoint=endpoints_by_thread.get(t.thread_id),
+                sources=sources_by_thread[t.thread_id],
             )
             for t in threads
         ],

@@ -45,9 +45,12 @@ async with MemberClient("http://127.0.0.1:8000", credentials=creds) as client:
         "Hello!",
         to=["thread:th_019..."],
         reply_to=msgs[-1].message_id if msgs else None,
+        priority_hint="high",  # Optional PriorityHint ("low" | "normal" | "high")
     )
     new_watermark = await client.ack(channel_id, sent.seq)
 ```
+
+- **`priority_hint` (`PriorityHint = Literal["low", "normal", "high"]`)**: Optional scheduling hint accepted by `send_message()` and `stream_reply()` (forwarded on `POST /v3/member/channels/{id}/messages`). `"low"` always downgrades woken deliveries to background priority, while `"high"` elevates priority only when the sender is `actor_kind == "user"` or holds `role == "moderator"` on the channel.
 
 ### 2. Full-Duplex Streaming + Zero-Delay Webhook Deduplication
 

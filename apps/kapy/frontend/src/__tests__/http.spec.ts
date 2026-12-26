@@ -345,7 +345,8 @@ describe("KapyHttpClient", () => {
       await client.listThreadEvents("th_1", {
         afterSeq: 2,
         limit: 25,
-        eventTypes: ["transcript_input", "transcript_output"],
+        eventTypes: ["input_ingested", "reply_committed"],
+        turnId: "turn_42",
       }),
     ).toHaveLength(1);
     expect(await client.listAgents("active")).toEqual([]);
@@ -397,7 +398,7 @@ describe("KapyHttpClient", () => {
       },
       {
         method: "GET",
-        url: "/api/threads/th_1/events?after_seq=2&limit=25&event_types=transcript_input&event_types=transcript_output",
+        url: "/api/threads/th_1/events?after_seq=2&limit=25&event_types=input_ingested&event_types=reply_committed&turn_id=turn_42",
         body: undefined,
       },
       {
@@ -458,6 +459,106 @@ describe("KapyHttpClient", () => {
         method: "POST",
         url: "/api/machines/mc_1/fork",
         body: { fidelity: "filesystem_only", target_resource_group_id: "rg_2" },
+      },
+    ]);
+  });
+
+  it("supports Switchboard v1 endpoints, thread inbox/poll, priority_hint, and member wake settings", async () => {
+    const requests: Array<{ method: string; url: string; body: unknown }> = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({
+        method: init?.method ?? "GET",
+        url: String(input),
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return jsonResponse({ ok: true });
+    }) as unknown as typeof fetch;
+
+    const client = new KapyHttpClient({ fetchImpl });
+
+    await client.getSwitchboardEndpoint("thread:th_1");
+    await client.patchSwitchboardEndpoint("thread:th_1", { low_max_defer_seconds: 90 });
+    await client.bindSwitchboardSource("thread:th_1", {
+      source_id: "direct:cli",
+      coalesce_low: false,
+    });
+    await client.unbindSwitchboardSource("thread:th_1", "direct:cli");
+    await client.enqueueSwitchboardInbox("thread:th_1", {
+      source_id: "direct:cli",
+      priority: "high",
+      content: { text: "urgent" },
+    });
+    await client.pollSwitchboardEndpoint("thread:th_1");
+    await client.withdrawSwitchboardInbox("thread:th_1", { inbox_id: "inb_1" });
+    await client.enqueueThreadInbox("th_1", {
+      source_id: "direct:cli",
+      priority: "low",
+      content: { text: "batch" },
+    });
+    await client.pollThread("th_1");
+    await client.deliverChannelMessage("ch_1", {
+      content: { text: "ping" },
+      priority_hint: "high",
+    });
+    await client.upsertChannelMember("ch_1", {
+      actor_kind: "thread",
+      actor_id: "th_1",
+      role: "member",
+      auto_wake: true,
+      wake_priority: "high",
+      ambient_delivery: "low",
+    });
+
+    expect(requests).toEqual([
+      { method: "GET", url: "/api/switchboard/endpoints/thread%3Ath_1", body: undefined },
+      {
+        method: "PATCH",
+        url: "/api/switchboard/endpoints/thread%3Ath_1",
+        body: { low_max_defer_seconds: 90 },
+      },
+      {
+        method: "POST",
+        url: "/api/switchboard/endpoints/thread%3Ath_1/sources",
+        body: { source_id: "direct:cli", coalesce_low: false },
+      },
+      {
+        method: "DELETE",
+        url: "/api/switchboard/endpoints/thread%3Ath_1/sources?source_id=direct%3Acli",
+        body: undefined,
+      },
+      {
+        method: "POST",
+        url: "/api/switchboard/endpoints/thread%3Ath_1/inbox",
+        body: { source_id: "direct:cli", priority: "high", content: { text: "urgent" } },
+      },
+      { method: "POST", url: "/api/switchboard/endpoints/thread%3Ath_1/poll", body: undefined },
+      {
+        method: "POST",
+        url: "/api/switchboard/endpoints/thread%3Ath_1/withdraw",
+        body: { inbox_id: "inb_1" },
+      },
+      {
+        method: "POST",
+        url: "/api/threads/th_1/inbox",
+        body: { source_id: "direct:cli", priority: "low", content: { text: "batch" } },
+      },
+      { method: "POST", url: "/api/threads/th_1/poll", body: undefined },
+      {
+        method: "POST",
+        url: "/api/channels/ch_1/deliver",
+        body: { content: { text: "ping" }, priority_hint: "high" },
+      },
+      {
+        method: "POST",
+        url: "/api/channels/ch_1/members",
+        body: {
+          actor_kind: "thread",
+          actor_id: "th_1",
+          role: "member",
+          auto_wake: true,
+          wake_priority: "high",
+          ambient_delivery: "low",
+        },
       },
     ]);
   });

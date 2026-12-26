@@ -9,18 +9,22 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kaly.egress.router import MessageContent
 from kaly.machine.backend import RequestedForkFidelity
 from kaly.member.service import MemberDeltaKind
 from kaly.storage.models import (
+    ChannelAmbientDelivery,
     ChannelDispatchPolicy,
     ChannelMemberRole,
+    ChannelWakePriority,
     MachineAccessMode,
     MachineOwnershipMode,
     MemberCallbackMode,
     MountPermissions,
+    SwitchboardPriority,
+    SwitchboardSinkKind,
     TombstoneScopeType,
 )
 
@@ -66,6 +70,8 @@ class ChannelMemberInput(BaseModel):
     actor_id: str = Field(min_length=1)
     role: ChannelMemberRole = "member"
     auto_wake: bool | None = None
+    wake_priority: ChannelWakePriority | None = None
+    ambient_delivery: ChannelAmbientDelivery | None = None
 
 
 class CreateChannelRequest(BaseModel):
@@ -109,12 +115,54 @@ class MountMachineRequest(BaseModel):
     permissions: MountPermissions = "rw"
 
 
+class SwitchboardSourceInput(BaseModel):
+    """Initial or direct ``Switchboard v1`` source binding descriptor."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_id: str = Field(min_length=1)
+    display_name: str | None = None
+    writable: bool = True
+    coalesce_low: bool = True
+    sink_kind: SwitchboardSinkKind = "direct"
+    sink_config: dict[str, Any] = Field(default_factory=dict)
+
+
+class PatchSwitchboardEndpointRequest(BaseModel):
+    """Request payload for ``PATCH /v3/switchboard/endpoints/{endpoint_id}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    low_max_defer_seconds: int | None = Field(default=None, gt=0)
+
+
+class SwitchboardInboxEnqueueRequest(BaseModel):
+    """Request payload for Switchboard and Thread ``/inbox`` enqueue routes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_id: str = Field(default="direct:default", min_length=1)
+    priority: SwitchboardPriority = "normal"
+    content: MessageContentInput | str = Field(default_factory=MessageContentInput)
+    sender: str | None = None
+    idempotency_key: str | None = None
+    external_message_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def resolved_content(self) -> MessageContent:
+        if isinstance(self.content, str):
+            return MessageContent(text=self.content)
+        return self.content.to_message_content()
+
+
 class ChannelMembershipInput(BaseModel):
     """Initial Channel membership attached transactionally during ``POST /v3/threads``."""
 
     channel_id: str = Field(min_length=1)
     role: ChannelMemberRole = "member"
     auto_wake: bool | None = None
+    wake_priority: ChannelWakePriority | None = None
+    ambient_delivery: ChannelAmbientDelivery | None = None
 
 
 class CreateThreadRequest(BaseModel):
@@ -127,6 +175,8 @@ class CreateThreadRequest(BaseModel):
     profile_id: str | None = None
     harness_config: dict[str, Any] | None = Field(default=None, alias="harness")
     inline_runtime_config: dict[str, Any] | None = Field(default=None, alias="runtime_config")
+    low_max_defer_seconds: int | None = Field(default=None, gt=0)
+    sources: list[SwitchboardSourceInput] = Field(default_factory=list)
     channel_memberships: list[ChannelMembershipInput] = Field(default_factory=list)
     machine_mounts: list[MountMachineRequest] = Field(default_factory=list)
 
@@ -139,11 +189,25 @@ class CancelThreadRequest(BaseModel):
 
 
 class WithdrawInputRequest(BaseModel):
-    """Request payload for ``POST /v3/threads/{thread_id}/withdraw``."""
+    """Request payload for ``POST /v3/threads/{id}/withdraw`` and Switchboard ``/withdraw``."""
 
     model_config = ConfigDict(extra="forbid")
 
-    message_id: str = Field(min_length=1)
+    inbox_id: str | None = Field(default=None, min_length=1)
+    external_message_id: str | None = Field(default=None, min_length=1)
+    message_id: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _require_identifier(self) -> WithdrawInputRequest:
+        if self.inbox_id is None and self.external_message_id is None and self.message_id is None:
+            raise ValueError(
+                "withdraw requires at least one of 'inbox_id', "
+                "'external_message_id', or 'message_id'"
+            )
+        return self
+
+    def resolved_external_message_id(self) -> str | None:
+        return self.external_message_id or self.message_id
 
 
 class ThreadSignalRequest(BaseModel):
@@ -349,6 +413,7 @@ class MemberSendMessageRequest(BaseModel):
     stream_id: str | None = None
     display_name: str | None = None
     idempotency_key: str | None = None
+    priority_hint: SwitchboardPriority | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     def resolved_content(self) -> MessageContent:
@@ -414,9 +479,12 @@ __all__ = [
     "MintMemberTokenRequest",
     "MountMachineRequest",
     "PatchChannelRequest",
+    "PatchSwitchboardEndpointRequest",
     "RetireMachineRequest",
     "RetireResourceGroupRequest",
     "SearchMessagesRequest",
+    "SwitchboardInboxEnqueueRequest",
+    "SwitchboardSourceInput",
     "ThreadSignalRequest",
     "UpdateResourceGroupCreditsRequest",
     "WithdrawInputRequest",

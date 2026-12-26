@@ -28,7 +28,9 @@ import type {
   ResourceGroup,
   Thread,
 } from "../api/types";
+import AddMemberModal from "../components/AddMemberModal.vue";
 import AuthModal from "../components/AuthModal.vue";
+import MessageTimeline from "../components/MessageTimeline.vue";
 import ResourceGroupBar from "../components/ResourceGroupBar.vue";
 import ThreadInspector from "../components/ThreadInspector.vue";
 import { createKapyRouter } from "../router";
@@ -576,6 +578,426 @@ describe("Kapy Vue components and views", () => {
       expect(wrapper.find('[data-testid="thread-events-list"]').text()).toContain(
         "turn_started",
       );
+    });
+
+    it("displays Switchboard sources, low_max_defer_seconds, wake_priority/ambient_delivery badges, and input_ingested/reply_committed summaries", async () => {
+      const longReplyText =
+        "This is a deliberately long committed Switchboard reply exceeding sixty characters for truncation check.";
+      vi.spyOn(kapyApi, "listThreadEvents").mockResolvedValue([
+        {
+          seq: 1,
+          event_type: "input_ingested",
+          payload: {
+            source_id: "direct:cli",
+            phase: "turn_start",
+            items: [{ inbox_seq: 1 }, { inbox_seq: 2 }],
+          },
+        },
+        {
+          seq: 2,
+          event_type: "reply_committed",
+          payload: {
+            source_id: "direct:cli",
+            method: "stream",
+            text: longReplyText,
+          },
+        },
+        {
+          seq: 3,
+          event_type: "turn_started",
+          payload: { source_id: "direct:cli" },
+        },
+      ]);
+
+      const thread = makeThread({
+        thread_id: "th_sb",
+        low_max_defer_seconds: 120,
+        sources: [
+          {
+            source_id: "channel:ch_1",
+            writable: true,
+            coalesce_low: true,
+            sink_kind: "channel",
+          },
+          {
+            source_id: "direct:cli",
+            display_name: "CLI",
+            writable: true,
+            coalesce_low: false,
+            sink_kind: "direct",
+          },
+        ],
+        channel_memberships: [
+          {
+            channel_id: "ch_1",
+            role: "member",
+            auto_wake: true,
+            wake_priority: "high",
+            ambient_delivery: "low",
+            last_consumed_seq: 3,
+          },
+        ],
+      });
+
+      const wrapper = mount(ThreadInspector, {
+        props: { threads: [thread], agents: [makeAgent()] },
+      });
+
+      expect(wrapper.find('[data-testid="thread-low-defer-badge"]').text()).toContain("120s");
+      expect(wrapper.findAll('[data-testid="thread-source-item"]')).toHaveLength(2);
+      expect(wrapper.find('[data-testid="thread-sources-section"]').text()).toContain("direct:cli");
+      expect(wrapper.find('[data-testid="membership-wake-priority-badge"]').text()).toContain(
+        "high",
+      );
+      expect(wrapper.find('[data-testid="membership-ambient-delivery-badge"]').text()).toContain(
+        "low",
+      );
+
+      await wrapper.find('[data-testid="thread-events-toggle-btn"]').trigger("click");
+      await flushPromises();
+      // Only input_ingested and reply_committed render summary divs (turn_started returns "").
+      const summaries = wrapper.findAll('[data-testid="thread-event-summary"]');
+      expect(summaries).toHaveLength(2);
+      expect(summaries[0]!.text()).toBe("direct:cli · turn_start · 2 item(s)");
+      expect(summaries[1]!.text()).toBe(
+        `direct:cli · stream · ${longReplyText.slice(0, 60)}...`,
+      );
+    });
+
+    it("renders rich trajectory events (assistant_step, tool_call/tool_result with expandable truncated output, context_injected, egress_held, turn_silent_done) and supports turn_id filtering", async () => {
+      const eventsSpy = vi
+        .spyOn(kapyApi, "listThreadEvents")
+        .mockResolvedValueOnce([
+          {
+            seq: 1,
+            event_type: "context_injected",
+            turn_id: "turn_42",
+            payload: {
+              turn_id: "turn_42",
+              kind: "machine_state_update",
+              text: "<machine_state_update>default rw</machine_state_update>",
+              details: {},
+            },
+          },
+          {
+            seq: 2,
+            event_type: "assistant_step",
+            turn_id: "turn_42",
+            payload: {
+              turn_id: "turn_42",
+              step: 1,
+              harness_type: "pydantic_ai",
+              provider_family: "anthropic",
+              model: "claude-sonnet-4",
+              thinking: "Inspecting logs before responding.",
+              thought_signature: "sig_abc",
+              text: "Let me check the error logs first.",
+              tool_calls: [{ tool_call_id: "tc_1", tool_name: "run_cmd", args: { cmd: "ls" } }],
+              usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 },
+            },
+          },
+          {
+            seq: 3,
+            event_type: "tool_call",
+            turn_id: "turn_42",
+            payload: {
+              turn_id: "turn_42",
+              step: 1,
+              tool_call_id: "tc_1",
+              tool_name: "run_cmd",
+              origin: "builtin",
+              args: { cmd: "ls" },
+            },
+          },
+          {
+            seq: 4,
+            event_type: "tool_result",
+            turn_id: "turn_42",
+            payload: {
+              turn_id: "turn_42",
+              step: 1,
+              tool_call_id: "tc_1",
+              tool_name: "run_cmd",
+              status: "failed",
+              output: "exit 1: permission denied",
+              artifact_id: "art://blobs/run_cmd_1",
+              sha256: "deadbeef",
+              truncated: true,
+            },
+          },
+          {
+            seq: 5,
+            event_type: "egress_held",
+            turn_id: "turn_42",
+            payload: {
+              turn_id: "turn_42",
+              step: 2,
+              draft_id: "draft_9",
+              reason: "missing_header",
+              held_text: "Unaddressed response body",
+            },
+          },
+          {
+            seq: 6,
+            event_type: "turn_silent_done",
+            turn_id: "turn_42",
+            payload: {
+              turn_id: "turn_42",
+              step: 3,
+            },
+          },
+        ])
+        .mockResolvedValueOnce([
+          {
+            seq: 2,
+            event_type: "assistant_step",
+            turn_id: "turn_99",
+            payload: { turn_id: "turn_99", step: 1, text: "Filtered turn output" },
+          },
+        ]);
+
+      const wrapper = mount(ThreadInspector, {
+        props: { threads: [makeThread({ thread_id: "th_traj" })], agents: [makeAgent()] },
+      });
+
+      await wrapper.find('[data-testid="thread-events-toggle-btn"]').trigger("click");
+      await flushPromises();
+      expect(eventsSpy).toHaveBeenNthCalledWith(1, "th_traj", { limit: 30 });
+
+      const items = wrapper.findAll('[data-testid="thread-event-item"]');
+      expect(items).toHaveLength(6);
+
+      // context_injected
+      expect(items[0]!.text()).toContain("context_injected: machine_state_update");
+      expect(items[0]!.find('[data-testid="thread-event-text"]').text()).toContain(
+        "machine_state_update",
+      );
+
+      // assistant_step: thinking preview, intermediate text, tool count, usage, signed
+      expect(items[1]!.text()).toContain("assistant_step #1");
+      expect(items[1]!.find('[data-testid="thread-event-thinking"]').text()).toContain(
+        "Inspecting logs before responding.",
+      );
+      expect(items[1]!.find('[data-testid="thread-event-text"]').text()).toContain(
+        "Let me check the error logs first.",
+      );
+      expect(items[1]!.text()).toContain("1 tool");
+      expect(items[1]!.text()).toContain("120→45 tok (165)");
+
+      // tool_call: origin badge
+      expect(items[2]!.text()).toContain("tool_call: run_cmd");
+      expect(items[2]!.text()).toContain("builtin");
+
+      // tool_result: status badge, truncated/artifact indicator, expandable output
+      expect(items[3]!.text()).toContain("tool_result: run_cmd");
+      expect(items[3]!.text()).toContain("failed");
+      expect(items[3]!.find('[data-testid="thread-event-truncated"]').text()).toContain(
+        "art://blobs/run_cmd_1",
+      );
+      expect(items[3]!.find('[data-testid="thread-event-output"]').exists()).toBe(false);
+      await items[3]!.find('[data-testid="thread-event-output-toggle"]').trigger("click");
+      expect(items[3]!.find('[data-testid="thread-event-output"]').text()).toContain(
+        "exit 1: permission denied",
+      );
+
+      // egress_held & turn_silent_done
+      expect(items[4]!.text()).toContain("missing_header");
+      expect(items[4]!.find('[data-testid="thread-event-text"]').text()).toContain(
+        "Unaddressed response body",
+      );
+      expect(items[5]!.text()).toContain("turn_silent_done");
+      expect(items[5]!.text()).toContain("DONE");
+
+      // Filtering by turn_id forwards `turnId` to kapyApi.listThreadEvents.
+      await wrapper.find('[data-testid="thread-events-turn-filter"]').setValue("turn_99");
+      expect(
+        wrapper.find('[data-testid="thread-events-filter-btn"]').attributes("type"),
+      ).toBe("submit");
+      await wrapper.find('[data-testid="thread-events-filter-form"]').trigger("submit");
+      await flushPromises();
+      expect(eventsSpy).toHaveBeenNthCalledWith(2, "th_traj", { limit: 30, turnId: "turn_99" });
+      expect(wrapper.findAll('[data-testid="thread-event-item"]')).toHaveLength(1);
+    });
+  });
+
+  describe("MessageTimeline trajectory execution_step badges", () => {
+    it("surfaces summary badges on timeline messages and expandable trajectory details in ExecutionSteps", async () => {
+      const wrapper = mount(MessageTimeline, {
+        props: {
+          messages: [
+            {
+              message_id: "msg_1",
+              seq: 1,
+              channel_id: "ch_1",
+              from: { kind: "thread", id: "th_1" },
+              to: ["user:chat_user"],
+              stream_id: "turn_t1",
+              woken_members: [],
+              content: { text: "All checks green." },
+            },
+          ],
+          executionSteps: [
+            {
+              thread_id: "th_1",
+              thread_seq: 10,
+              turn_id: "turn_t1",
+              causation_message_id: null,
+              event: {
+                seq: 10,
+                event_type: "assistant_step",
+                payload: {
+                  step: 1,
+                  harness_type: "oar",
+                  thinking: "Plan verification",
+                  text: "Running unit tests",
+                  tool_calls: [{ tool_call_id: "tc_a", tool_name: "exec", args: {} }],
+                  usage: { input_tokens: 50, output_tokens: 25, total_tokens: 75 },
+                },
+              },
+            },
+            {
+              thread_id: "th_1",
+              thread_seq: 11,
+              turn_id: "turn_t1",
+              causation_message_id: null,
+              event: {
+                seq: 11,
+                event_type: "tool_result",
+                payload: {
+                  tool_call_id: "tc_a",
+                  tool_name: "exec",
+                  status: "policy_denied",
+                  output: { error: "tool denied by policy" },
+                  truncated: false,
+                  artifact_id: null,
+                },
+              },
+            },
+          ],
+        },
+      });
+
+      const timelineBadges = wrapper
+        .findAll('[data-testid="timeline-trajectory-badge"]')
+        .map((b) => b.text());
+      expect(timelineBadges).toContain("1 step");
+      expect(timelineBadges).toContain("thinking");
+      expect(timelineBadges).toContain("1 blocked");
+      expect(timelineBadges).toContain("75 tok");
+
+      await wrapper.find('[data-testid="execution-steps-toggle"]').trigger("click");
+      const stepItems = wrapper.findAll('[data-testid="exec-step-item"]');
+      expect(stepItems).toHaveLength(2);
+      expect(stepItems[0]!.find('[data-testid="exec-step-thinking"]').text()).toContain(
+        "Plan verification",
+      );
+      expect(stepItems[1]!.text()).toContain("policy_denied");
+      await stepItems[1]!.find('[data-testid="exec-step-output-toggle"]').trigger("click");
+      expect(stepItems[1]!.find('[data-testid="exec-step-output"]').text()).toContain(
+        "tool denied by policy",
+      );
+    });
+  });
+
+  describe("AddMemberModal Switchboard v1 options", () => {
+    it("submits wake_priority and ambient_delivery when creating a thread member", async () => {
+      vi.spyOn(kapyApi, "listResourceGroupThreads").mockResolvedValue([]);
+      const createThreadSpy = vi.spyOn(kapyApi, "createThread").mockResolvedValue(makeThread());
+      const wrapper = mount(AddMemberModal, {
+        props: {
+          channelId: "ch_1",
+          resourceGroupId: "rg_1",
+          activeAgents: [makeAgent()],
+        },
+      });
+      await flushPromises();
+
+      await wrapper.find('[data-testid="add-member-wake-priority-select"]').setValue("high");
+      await wrapper.find('[data-testid="add-member-ambient-delivery-select"]').setValue("low");
+      await wrapper.find("form").trigger("submit");
+      await flushPromises();
+
+      expect(createThreadSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          channel_memberships: [
+            expect.objectContaining({
+              channel_id: "ch_1",
+              wake_priority: "high",
+              ambient_delivery: "low",
+            }),
+          ],
+        }),
+      );
+    });
+
+    it("sends explicit default wake_priority and ambient_delivery in attach mode for threads so existing memberships can be reset", async () => {
+      vi.spyOn(kapyApi, "listResourceGroupThreads").mockResolvedValue([]);
+      const upsertSpy = vi.spyOn(kapyApi, "upsertChannelMember").mockResolvedValue({
+        channel_id: "ch_1",
+        actor_kind: "thread",
+        actor_id: "th_existing",
+        role: "member",
+        auto_wake: true,
+        wake_priority: "normal",
+        ambient_delivery: "context_on_wake",
+        last_consumed_seq: 0,
+      });
+      const wrapper = mount(AddMemberModal, {
+        props: {
+          channelId: "ch_1",
+          resourceGroupId: "rg_1",
+          activeAgents: [makeAgent()],
+        },
+      });
+      await flushPromises();
+
+      await wrapper.find('[data-testid="add-member-mode-attach"]').setValue(true);
+      await wrapper.find('[data-testid="add-member-actor-kind-select"]').setValue("thread");
+      await wrapper.find('[data-testid="add-member-actor-id-input"]').setValue("th_existing");
+      await wrapper.find("form").trigger("submit");
+      await flushPromises();
+
+      expect(upsertSpy).toHaveBeenCalledWith("ch_1", {
+        actor_kind: "thread",
+        actor_id: "th_existing",
+        role: "member",
+        auto_wake: true,
+        wake_priority: "normal",
+        ambient_delivery: "context_on_wake",
+      });
+    });
+
+    it("omits wake_priority and ambient_delivery in attach mode for non-thread actors", async () => {
+      vi.spyOn(kapyApi, "listResourceGroupThreads").mockResolvedValue([]);
+      const upsertSpy = vi.spyOn(kapyApi, "upsertChannelMember").mockResolvedValue({
+        channel_id: "ch_1",
+        actor_kind: "bot",
+        actor_id: "reviewer_bot",
+        role: "member",
+        auto_wake: true,
+        last_consumed_seq: 0,
+      });
+      const wrapper = mount(AddMemberModal, {
+        props: {
+          channelId: "ch_1",
+          resourceGroupId: "rg_1",
+          activeAgents: [makeAgent()],
+        },
+      });
+      await flushPromises();
+
+      await wrapper.find('[data-testid="add-member-mode-attach"]').setValue(true);
+      await wrapper.find('[data-testid="add-member-actor-kind-select"]').setValue("bot");
+      await wrapper.find('[data-testid="add-member-actor-id-input"]').setValue("reviewer_bot");
+      await wrapper.find("form").trigger("submit");
+      await flushPromises();
+
+      expect(upsertSpy).toHaveBeenCalledWith("ch_1", {
+        actor_kind: "bot",
+        actor_id: "reviewer_bot",
+        role: "member",
+        auto_wake: true,
+      });
     });
   });
 
@@ -1399,6 +1821,8 @@ describe("Kapy Vue components and views", () => {
         actor_id: "th_peer_rg",
         role: "member",
         auto_wake: false,
+        wake_priority: "normal",
+        ambient_delivery: "context_on_wake",
       });
       expect(wrapper.find('[data-testid="add-member-modal"]').exists()).toBe(false);
     });

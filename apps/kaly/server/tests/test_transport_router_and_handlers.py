@@ -637,8 +637,8 @@ async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_execu
     )
     assert st_notif == 202
 
-    # 3. tools/list reflects exact 7 standard + 6 policy-gated catalog + overrides.
-    assert len(STANDARD_RUNTIME_TOOLS) == 7
+    # 3. tools/list reflects exact 6 standard + 6 policy-gated catalog + overrides.
+    assert len(STANDARD_RUNTIME_TOOLS) == 6
     assert len(POLICY_GATED_RUNTIME_TOOLS) == 6
     assert STANDARD_RUNTIME_TOOLS.isdisjoint(POLICY_GATED_RUNTIME_TOOLS)
     st_list, _, body_list = await _call_asgi(
@@ -652,7 +652,10 @@ async def test_runtime_mcp_lifecycle_policies_session_isolation_and_custom_execu
     assert st_list == 200
     listed_names = {t["name"] for t in json.loads(body_list)["result"]["tools"]}
     assert "list_attached_machines" in listed_names
-    assert "list_joined_channels" in listed_names
+    assert "list_sources" in listed_names
+    assert "reply" in listed_names
+    assert "discard_draft" in listed_names
+    assert "list_joined_channels" not in listed_names
     assert "create_machine" in listed_names
     assert "deliver_draft" not in listed_names
     assert "retire_machine" not in listed_names
@@ -1917,3 +1920,319 @@ async def test_reverse_h2_stream_reset_while_receive_waits_on_io_lock_leaks_zero
     conn_mgr = session.conn._inbound_flow_control_window_manager
     assert conn_mgr.current_window_size + conn_mgr._bytes_processed == conn_mgr.max_window_size
     await session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ext_mcp_observer_errors_sse_unbuffered_and_policy_variants() -> None:
+    """Verify ExternalMcpProxyApp observer error/SSE streaming and policy key variants."""
+
+    class _RecordingExtObserver:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, dict[str, Any]]] = []
+
+        async def on_tool_denied(
+            self,
+            ctx: TunnelContext,
+            *,
+            server_id: str,
+            tool_name: str,
+            arguments: Mapping[str, Any],
+            tool_call_id: str,
+        ) -> None:
+            del ctx
+            self.events.append(
+                (
+                    "denied",
+                    {
+                        "server_id": server_id,
+                        "tool_name": tool_name,
+                        "args": dict(arguments),
+                        "tool_call_id": tool_call_id,
+                    },
+                )
+            )
+
+        async def on_tool_start(
+            self,
+            ctx: TunnelContext,
+            *,
+            server_id: str,
+            tool_name: str,
+            arguments: Mapping[str, Any],
+            tool_call_id: str,
+        ) -> None:
+            del ctx
+            self.events.append(
+                (
+                    "start",
+                    {
+                        "server_id": server_id,
+                        "tool_name": tool_name,
+                        "args": dict(arguments),
+                        "tool_call_id": tool_call_id,
+                    },
+                )
+            )
+
+        async def on_tool_finish(
+            self,
+            ctx: TunnelContext,
+            *,
+            server_id: str,
+            tool_name: str,
+            tool_call_id: str,
+            status: str,
+            output: Any,
+        ) -> None:
+            del ctx
+            self.events.append(
+                (
+                    "finish",
+                    {
+                        "server_id": server_id,
+                        "tool_name": tool_name,
+                        "tool_call_id": tool_call_id,
+                        "status": status,
+                        "output": output,
+                    },
+                )
+            )
+
+    sse_chunk1_forwarded = asyncio.Event()
+    sse_release_chunk2 = asyncio.Event()
+
+    class _ChunkedSseStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
+            await asyncio.wait_for(sse_release_chunk2.wait(), timeout=5.0)
+            yield (
+                b'event: message\ndata: {"jsonrpc":"2.0","id":4,"result":'
+                b'{"content":[{"type":"text","text":"sse-final-ok"}],"isError":false}}\n\n'
+            )
+
+    class _MidStreamFailStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'{"partial":'
+            raise httpx.ReadError("upstream reset mid-stream")
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        name = body["params"]["name"]
+        if name == "http_500":
+            return httpx.Response(500, json={"detail": "boom-500"})
+        if name == "rpc_err":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": {"code": -32000, "message": "e"},
+                },
+            )
+        if name == "tool_err":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"content": [{"type": "text", "text": "bad"}], "isError": True},
+                },
+            )
+        if name == "sse_ok":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_ChunkedSseStream(),
+            )
+        if name == "mid_fail":
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                stream=_MidStreamFailStream(),
+            )
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"content": [{"type": "text", "text": f"ok:{name}"}], "isError": False},
+            },
+        )
+
+    observer = _RecordingExtObserver()
+    server_cfg = ExternalMcpServerConfig(server_id="srv", url="https://ext.test/mcp")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_handler)) as client:
+        app = ExternalMcpProxyApp(client=client, observer=observer)
+        base_ctx = _sample_ctx(mcp_servers={"srv": server_cfg})
+
+        # 1. HTTP 500 -> status="failed"
+        st, _h, _b = await _call_asgi(
+            app,
+            method="POST",
+            path="/mcp/ext/srv",
+            body=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "http_500", "arguments": {}, "tool_call_id": "tc_500"},
+                }
+            ).encode("utf-8"),
+            tunnel_ctx=base_ctx,
+        )
+        assert st == 500
+        assert observer.events[-1][0] == "finish"
+        assert observer.events[-1][1]["status"] == "failed"
+        assert observer.events[-1][1]["output"] == {"detail": "boom-500"}
+
+        # 2. JSON-RPC error -> status="failed"
+        st, _h, _b = await _call_asgi(
+            app,
+            method="POST",
+            path="/mcp/ext/srv",
+            body=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "rpc_err", "arguments": {}, "tool_call_id": "tc_rpc"},
+                }
+            ).encode("utf-8"),
+            tunnel_ctx=base_ctx,
+        )
+        assert st == 200
+        assert observer.events[-1][1]["status"] == "failed"
+        assert observer.events[-1][1]["output"] == {"code": -32000, "message": "e"}
+
+        # 3. MCP result.isError=True -> status="failed"
+        st, _h, _b = await _call_asgi(
+            app,
+            method="POST",
+            path="/mcp/ext/srv",
+            body=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "tool_err", "arguments": {}, "tool_call_id": "tc_iserr"},
+                }
+            ).encode("utf-8"),
+            tunnel_ctx=base_ctx,
+        )
+        assert st == 200
+        assert observer.events[-1][1]["status"] == "failed"
+        assert observer.events[-1][1]["output"]["isError"] is True
+
+        # 4. Unbuffered text/event-stream SSE forwarding + final SSE data decoding!
+        sse_body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "sse_ok", "arguments": {}, "tool_call_id": "tc_sse"},
+            }
+        ).encode("utf-8")
+        sse_scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "2",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/mcp/ext/srv",
+            "raw_path": b"/mcp/ext/srv",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json")],
+            TUNNEL_SCOPE_KEY: base_ctx,
+        }
+        sent_req = False
+
+        async def _sse_recv() -> dict[str, Any]:
+            nonlocal sent_req
+            if not sent_req:
+                sent_req = True
+                return {"type": "http.request", "body": sse_body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        forwarded_chunks: list[bytes] = []
+
+        async def _sse_send(msg: dict[str, Any]) -> None:
+            if msg["type"] == "http.response.body":
+                chunk = msg.get("body") or b""
+                if chunk:
+                    forwarded_chunks.append(chunk)
+                    if b"notifications/progress" in chunk:
+                        sse_chunk1_forwarded.set()
+
+        sse_task = asyncio.create_task(app(sse_scope, _sse_recv, _sse_send))
+        # Chunk 1 MUST be forwarded to ASGI send BEFORE chunk 2 is even released!
+        await asyncio.wait_for(sse_chunk1_forwarded.wait(), timeout=5.0)
+        sse_release_chunk2.set()
+        await asyncio.wait_for(sse_task, timeout=5.0)
+        assert observer.events[-1][1]["status"] == "completed"
+        assert observer.events[-1][1]["output"]["content"][0]["text"] == "sse-final-ok"
+
+        # 5. Mid-stream upstream exception -> on_tool_finish(status="failed") AND re-raises!
+        with pytest.raises(httpx.ReadError):
+            await _call_asgi(
+                app,
+                method="POST",
+                path="/mcp/ext/srv",
+                body=json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {"name": "mid_fail", "arguments": {}, "tool_call_id": "tc_mid"},
+                    }
+                ).encode("utf-8"),
+                tunnel_ctx=base_ctx,
+            )
+        assert observer.events[-1][0] == "finish"
+        assert observer.events[-1][1]["tool_call_id"] == "tc_mid"
+        assert observer.events[-1][1]["status"] == "failed"
+        assert observer.events[-1][1]["output"]["error"] == "upstream_mcp_error"
+
+        # 6. Policy key forms & precedence: server:tool, server__tool, server.tool, server/tool,
+        #    ext_mcp:server:tool, server:*, bare tool, and exact allow overriding wildcard deny.
+        policy_cases = [
+            ({"srv:op": "deny"}, "op", True),
+            ({"srv__op": "deny"}, "op", True),
+            ({"srv.op": "deny"}, "op", True),
+            ({"srv/op": "deny"}, "op", True),
+            ({"ext_mcp:srv:op": "deny"}, "op", True),
+            ({"srv:*": "deny"}, "op", True),
+            ({"op": "deny"}, "op", True),
+            ({"srv:*": "deny", "srv:op": "allow"}, "op", False),
+        ]
+        for idx, (policies, tool_name, expect_denied) in enumerate(policy_cases):
+            ctx = _sample_ctx(mcp_servers={"srv": server_cfg}, tool_policies=policies)
+            before_len = len(observer.events)
+            st, _h, raw = await _call_asgi(
+                app,
+                method="POST",
+                path="/mcp/ext/srv",
+                body=json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 100 + idx,
+                        "method": "tools/call",
+                        "params": {
+                            "name": tool_name,
+                            "arguments": {},
+                            "tool_call_id": f"tc_pol_{idx}",
+                        },
+                    }
+                ).encode("utf-8"),
+                tunnel_ctx=ctx,
+            )
+            assert st == 200
+            decoded = json.loads(raw.decode("utf-8"))
+            assert decoded["result"]["isError"] is expect_denied
+            if expect_denied:
+                assert observer.events[before_len][0] == "denied"
+            else:
+                assert observer.events[before_len][0] == "start"
+                assert observer.events[-1][0] == "finish"
+                assert observer.events[-1][1]["status"] == "completed"

@@ -1,6 +1,6 @@
 """HTTP API v3 Control Plane routes for homogeneous ``Channel`` management and audit reads.
 
-Endpoints (Design 05 §1.4):
+Endpoints (Design 05 §1.5):
 - ``POST /v3/channels``
 - ``GET /v3/channels/{channel_id}``
 - ``PATCH /v3/channels/{channel_id}``
@@ -55,6 +55,8 @@ def serialize_channel_member(member: ChannelMember) -> dict[str, Any]:
         "actor_id": member.actor_id,
         "role": member.role,
         "auto_wake": member.auto_wake,
+        "wake_priority": member.wake_priority,
+        "ambient_delivery": member.ambient_delivery,
         "last_consumed_seq": member.last_consumed_seq,
         "created_at": member.created_at.isoformat(),
         "updated_at": member.updated_at.isoformat(),
@@ -94,6 +96,8 @@ async def create_channel(
             actor_id=m.actor_id,
             role=m.role,
             auto_wake=m.auto_wake,
+            wake_priority=m.wake_priority or "normal",
+            ambient_delivery=m.ambient_delivery or "context_on_wake",
         )
         for m in body.members
     ]
@@ -164,7 +168,14 @@ async def upsert_channel_member(
     session: DbSessionDep,
     deps: GatewayDepsDep,
 ) -> dict[str, Any]:
-    """Idempotently register or update an actor's membership, role, and ``auto_wake``."""
+    """Idempotently register or update a Channel membership and Switchboard wake settings.
+
+    Accepts ``role``, ``auto_wake``, ``wake_priority``, and ``ambient_delivery``.
+    When ``actor_kind == "thread"``, also synchronizes the corresponding
+    ``channel:<channel_id>`` ``SwitchboardSource`` binding (including
+    ``writable`` parity with ``role``); omitted ``wake_priority`` /
+    ``ambient_delivery`` preserve existing values on update.
+    """
     existed = (
         await session.execute(
             select(sa.literal(1)).where(
@@ -181,6 +192,12 @@ async def upsert_channel_member(
         actor_id=body.actor_id,
         role=body.role,
         auto_wake=body.auto_wake,
+        wake_priority=(
+            body.wake_priority if body.wake_priority is not None else repositories.UNSET
+        ),
+        ambient_delivery=(
+            body.ambient_delivery if body.ambient_delivery is not None else repositories.UNSET
+        ),
     )
     namespace = (
         await session.execute(

@@ -1,24 +1,29 @@
 """Control-plane checkpoints, two-phase ToolEffect, interruption repair, rebuild, and compaction.
 
-Implements Design 02 §2 & §5:
+Implements Design 02 §2 & §5 with strict Thread/Channel decoupling (zero
+``Channel`` / ``ChannelMember`` / ``ChannelMessage`` / ``MessageRouter`` imports):
 - ``ContinuableSnapshot``: canonical JSONB payload persisted in
   ``kaly_thread_checkpoints.snapshot_payload`` when
   ``locality="control_plane"`` (directly compatible with
   ``kaly.spi.plumbing.sanitize_history_for_provider_switch``).
 - Two-phase ``ToolEffect`` persistence (``record_tool_effect_started`` /
   ``record_tool_effect_finished``) guarded by ``fencing_token``.
-- ``repair_interrupted_history``: synthesizes provider-valid ``tool-return``
-  parts for dangling ``tool-call``s, injects ``[system:recovery]`` notices,
-  and transitions repaired ``started`` ``ToolEffect`` rows to ``"interrupted"``.
-- ``rebuild_context_from_thread``: deterministic 4-step Thread Transcript
-  Projection over ``kaly_thread_events`` (``transcript_input`` /
-  ``transcript_output``) supporting cold rebuild, corruption self-healing,
-  harness switching, and OAR host-machine loss recovery even after leaving
-  Channels or archiving/tombstoning external Channels.
-- ``ingest_inbox_deliveries``: shared FIFO inbox consumer and per-Channel
-  catch-up / ``transcript_input`` recorder used by both ``ThreadLoopRunner``
-  and ``OarTurnDriver``.
-- ``TieredCompaction``: Tier 1 ``clear_tool_results`` (excluding ``reply_to``
+- ``repair_interrupted_history`` / ``close_unresolved_tool_effects_interrupted``:
+  synthesizes provider-valid ``tool-return`` parts for dangling ``tool-call``s,
+  injects ``[system:recovery]`` notices, transitions repaired ``started``
+  ``ToolEffect`` rows to ``"interrupted"``, and idempotently persists
+  ``tool_result(status="interrupted")`` trajectory facts.
+- ``project_trajectory_events`` / ``rebuild_context_from_thread``: pragmatic
+  best-effort projection over the faithful ``kaly_thread_events`` trajectory
+  ledger (``input_ingested``, ``context_injected``, ``assistant_step``,
+  ``tool_call``, ``tool_result``, ``egress_held``, ``reply_committed``,
+  ``turn_silent_done``) supporting cold rebuild, corruption self-healing,
+  cross-provider / cross-harness switching, and OAR host-machine loss recovery.
+- ``claim_and_record_next_batch`` / ``claim_and_record_mid_run_steer``:
+  Switchboard v1 inbox consumption and ``input_ingested`` trajectory recording
+  shared by ``ThreadLoopRunner`` and ``OarTurnDriver`` while preserving the
+  canonical ``SwitchboardEndpoint -> Thread`` lock order.
+- ``TieredCompaction``: Tier 1 ``clear_tool_results`` (excluding ``reply``
   and ``deliver_draft``) and Tier 2 ``summarize_history`` (normalizing egress
   tool pairs/draft triples ONLY when compaction triggers to protect Prompt
   Cache prefixes).
@@ -36,38 +41,63 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+import sqlalchemy as sa
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
-from kaly.egress.router import PostCommitNotification, build_thread_event_notifications
 from kaly.machine.backend import MachineCapabilities, MachineHandle, MachineOwnershipMode
 from kaly.machine.registry import extract_static_machine_capabilities
 from kaly.storage import repositories
 from kaly.storage.errors import NotFoundError
 from kaly.storage.models import (
-    ChannelMember,
-    ChannelMessage,
     CheckpointLocality,
     CheckpointState,
     HarnessType,
-    InboxDelivery,
     Machine,
-    Thread,
     ThreadCheckpoint,
     ThreadEvent,
     ThreadMachine,
     ToolEffect,
     ToolIdempotencyClass,
+    serialize_thread_event,
+)
+from kaly.storage.redis import PostCommitNotification, thread_events_key
+from kaly.switchboard.models import SwitchboardClaimedBatch, format_switchboard_item_block
+from kaly.switchboard.service import SwitchboardService
+
+from ._trajectory import (
+    ToolResultTrajectoryPayload,
+    build_context_injected_payload,
+    build_tool_result_payload,
+    stringify_or_compact_json,
 )
 
 logger = logging.getLogger(__name__)
 
 SNAPSHOT_VERSION = 1
-DEFAULT_TIER1_EXCLUDE_TOOLS: frozenset[str] = frozenset({"reply_to", "deliver_draft"})
+DEFAULT_TIER1_EXCLUDE_TOOLS: frozenset[str] = frozenset({"reply", "deliver_draft"})
 _DRAFT_ID_RE = re.compile(r"draft_id[=:\s\"']+([A-Za-z0-9_-]+)")
 
 SummarizerFn = Callable[[Sequence[Mapping[str, Any]]], Awaitable[str]]
+
+
+def build_thread_live_notification(
+    event: ThreadEvent,
+    *,
+    turn_id: str | None = None,
+) -> PostCommitNotification:
+    """Build the Redis ``live_event`` frame targeting ``thread_events_key(event.thread_id)``."""
+    return PostCommitNotification(
+        topic=thread_events_key(event.thread_id),
+        payload={
+            "type": "live_event",
+            "thread_id": event.thread_id,
+            "seq": event.seq,
+            "turn_id": turn_id if turn_id is not None else event.turn_id,
+            "event": serialize_thread_event(event),
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -448,17 +478,52 @@ async def close_unresolved_tool_effects_interrupted(
     expected_token: int,
     unresolved_effects: Sequence[ToolEffect],
     reason: str,
+    turn_id: str | None = None,
+    emitted_events: list[ThreadEvent] | None = None,
     now: datetime | None = None,
 ) -> list[str]:
-    """Transition all ``status="started"`` ``ToolEffect`` rows to ``"interrupted"`` (flush-only).
+    """Transition ``status="started"`` ``ToolEffect`` rows to ``"interrupted"`` (flush-only).
 
-    Returns the list of transitioned ``tool_call_id`` values. Callers own ``session.commit()``.
+    Also appends a corresponding ``tool_result(status="interrupted")`` trajectory
+    fact to ``kaly_thread_events`` for each repaired call that does not yet have
+    a persisted ``tool_result`` row on ``thread_id``. Returns the list of
+    transitioned ``tool_call_id`` values; callers own ``session.commit()``.
     """
     ts = now if now is not None else datetime.now(UTC)
+    started_effects = [eff for eff in unresolved_effects if eff.status == "started"]
+    if not started_effects:
+        return []
+
+    candidate_ids = [eff.tool_call_id for eff in started_effects]
+    existing_result_ids: set[str] = set(
+        cid
+        for cid in (
+            await session.execute(
+                select(
+                    sa.func.jsonb_extract_path_text(
+                        col(ThreadEvent.payload_json), "tool_call_id"
+                    )
+                ).where(
+                    col(ThreadEvent.thread_id) == thread_id,
+                    col(ThreadEvent.event_type) == "tool_result",
+                    sa.func.jsonb_extract_path_text(
+                        col(ThreadEvent.payload_json), "tool_call_id"
+                    ).in_(candidate_ids),
+                )
+            )
+        )
+        .scalars()
+        .all()
+        if isinstance(cid, str) and cid
+    )
+
     repaired_ids: list[str] = []
-    for eff in unresolved_effects:
-        if eff.status != "started":
-            continue
+    for eff in started_effects:
+        interrupted_output = {
+            "status": "interrupted_without_observed_result",
+            "reason": reason,
+            "repaired_at": ts.isoformat(),
+        }
         await record_tool_effect_finished(
             session,
             thread_id=thread_id,
@@ -468,13 +533,29 @@ async def close_unresolved_tool_effects_interrupted(
             status="interrupted",
             idempotency_class=eff.idempotency_class,  # type: ignore[arg-type]
             turn_id=eff.turn_id,
-            result_summary={
-                "status": "interrupted_without_observed_result",
-                "reason": reason,
-                "repaired_at": ts.isoformat(),
-            },
+            result_summary=interrupted_output,
             now=ts,
         )
+        if eff.tool_call_id not in existing_result_ids:
+            eff_turn_id = eff.turn_id or turn_id
+            ev = await repositories.append_thread_event(
+                session,
+                thread_id=thread_id,
+                expected_token=expected_token,
+                event_type="tool_result",
+                turn_id=eff_turn_id,
+                payload_json=build_tool_result_payload(
+                    turn_id=eff_turn_id,
+                    tool_call_id=eff.tool_call_id,
+                    tool_name=eff.tool_name,
+                    status="interrupted",
+                    result_payload=ToolResultTrajectoryPayload(output=interrupted_output),
+                ),
+                now=ts,
+            )
+            existing_result_ids.add(eff.tool_call_id)
+            if emitted_events is not None:
+                emitted_events.append(ev)
         repaired_ids.append(eff.tool_call_id)
     return repaired_ids
 
@@ -527,6 +608,8 @@ async def repair_interrupted_history(
     current_mounts: Sequence[ThreadMachine] = (),
     interrupted_reason: str | None = None,
     interrupted_at: str | None = None,
+    turn_id: str | None = None,
+    emitted_events: list[ThreadEvent] | None = None,
     now: datetime | None = None,
 ) -> tuple[ContinuableSnapshot, list[str]]:
     """Repair unpaired tool calls, inject recovery notice, and mark effects interrupted.
@@ -626,6 +709,8 @@ async def repair_interrupted_history(
             expected_token=expected_token,
             unresolved_effects=list(effects_by_call_id.values()),
             reason=effective_reason,
+            turn_id=turn_id,
+            emitted_events=emitted_events,
             now=ts,
         )
 
@@ -642,106 +727,95 @@ async def repair_interrupted_history(
 
 
 # ---------------------------------------------------------------------------
-# Thread Transcript Projection & 4-Step rebuild_context_from_thread
+# Faithful Trajectory Projection & Best-Effort rebuild_context_from_thread
 # ---------------------------------------------------------------------------
 
-TRANSCRIPT_EVENT_TYPES: tuple[str, str] = ("transcript_input", "transcript_output")
+FOLDED_TRAJECTORY_EVENT_TYPES: tuple[str, str] = ("input_ingested", "reply_committed")
+
+TRAJECTORY_EVENT_TYPES: tuple[str, ...] = (
+    "input_ingested",
+    "context_injected",
+    "assistant_step",
+    "tool_call",
+    "tool_result",
+    "egress_held",
+    "reply_committed",
+    "turn_silent_done",
+)
+
+DEFAULT_REBUILD_TOOL_OUTPUT_MAX_CHARS = 16_384
+_EGRESS_RECOVERY_TOOL_NAMES: frozenset[str] = frozenset({"deliver_draft", "discard_draft"})
 
 
-def format_inbound_message_block(
-    *,
-    from_kind: str,
-    from_id: str,
-    channel_id: str,
-    channel_seq: int,
-    text: str,
-    message_id: str | None = None,
-    to_members: Sequence[str] = (),
-    reply_to: str | None = None,
-    attachments: Sequence[Mapping[str, Any]] = (),
-    budget_remaining: int | None = None,
-) -> str:
-    """Single shared formatter for live inbound messages and ``transcript_input`` replay."""
-    header_parts = [
-        f"from: {from_kind}:{from_id}",
-        f"channel: {channel_id}",
-        f"seq: {channel_seq}",
-    ]
-    if message_id:
-        header_parts.append(f"message_id: {message_id}")
-    if reply_to:
-        header_parts.append(f"reply_to: {reply_to}")
-    if to_members:
-        header_parts.append(f"to: {', '.join(to_members)}")
-    lines = [f"[{' | '.join(header_parts)}]"]
-    if isinstance(budget_remaining, int) and budget_remaining <= 2:
-        lines.append(f"[budget: {budget_remaining} auto-wakes left]")
-    if text:
-        lines.append(text)
-    if attachments:
-        lines.append(f"[attachments: {compact_json(list(attachments))}]")
-    return "\n".join(lines)
-
-
-def project_transcript_event(ev: ThreadEvent) -> dict[str, Any] | None:
-    """Project one ``transcript_input`` or ``transcript_output`` event to a canonical message."""
+def project_trajectory_event(ev: ThreadEvent) -> dict[str, Any] | None:
+    """Project one ``input_ingested`` or ``reply_committed`` event to a canonical message."""
     payload = ev.payload_json if isinstance(ev.payload_json, Mapping) else {}
-    raw_atts = payload.get("attachments")
-    attachments: list[dict[str, Any]] = (
-        [dict(a) for a in raw_atts if isinstance(a, Mapping)]
-        if isinstance(raw_atts, Sequence) and not isinstance(raw_atts, (str, bytes))
-        else []
-    )
-    if ev.event_type == "transcript_input":
+    if ev.event_type == "input_ingested":
+        rendered = payload.get("rendered_text")
+        if isinstance(rendered, str) and rendered.strip():
+            return make_text_message("user", rendered)
+        source_id = str(payload.get("source_id") or "")
+        raw_items = payload.get("items")
+        if (
+            isinstance(raw_items, Sequence)
+            and not isinstance(raw_items, (str, bytes))
+            and raw_items
+        ):
+            blocks = [
+                format_switchboard_item_block(item, source_id=source_id)
+                for item in raw_items
+                if isinstance(item, Mapping)
+            ]
+            if blocks:
+                return make_text_message("user", "\n\n".join(blocks))
+        # Defensive fallback for legacy 0004 transcript_input rows migrated to input_ingested.
+        text = str(payload.get("text") or "")
+        legacy_cid = payload.get("channel_id")
+        if not source_id and isinstance(legacy_cid, str) and legacy_cid:
+            source_id = f"channel:{legacy_cid}"
+        header_parts = [f"source: {source_id or 'unknown'}"]
+        if payload.get("channel_seq") is not None:
+            header_parts.append(f"seq: {payload.get('channel_seq')}")
         raw_from = payload.get("from")
-        from_map: Mapping[str, Any] = raw_from if isinstance(raw_from, Mapping) else {}
-        from_kind = str(from_map.get("kind") or "unknown")
-        from_id = str(from_map.get("id") or "unknown")
-        channel_id = str(payload.get("channel_id") or "")
-        channel_seq = int(payload.get("channel_seq") or 0)
-        raw_mid = payload.get("channel_message_id")
-        message_id = raw_mid if isinstance(raw_mid, str) and raw_mid else None
-        raw_reply_to = payload.get("reply_to")
-        reply_to = raw_reply_to if isinstance(raw_reply_to, str) and raw_reply_to else None
-        raw_to = payload.get("to")
-        to_members = (
-            [item for item in raw_to if isinstance(item, str) and item]
-            if isinstance(raw_to, Sequence) and not isinstance(raw_to, (str, bytes))
+        if isinstance(raw_from, Mapping):
+            fk = str(raw_from.get("kind") or "unknown")
+            fi = str(raw_from.get("id") or "unknown")
+            header_parts.append(f"from: {fk}:{fi}")
+        lines = [f"[{' | '.join(header_parts)}]"]
+        if text:
+            lines.append(text)
+        raw_atts = payload.get("attachments")
+        if isinstance(raw_atts, Sequence) and not isinstance(raw_atts, (str, bytes)) and raw_atts:
+            atts_json = compact_json([dict(a) for a in raw_atts if isinstance(a, Mapping)])
+            lines.append(f"[attachments: {atts_json}]")
+        return make_text_message("user", "\n".join(lines))
+
+    if ev.event_type == "reply_committed":
+        source_id = str(payload.get("source_id") or "")
+        if not source_id and isinstance(payload.get("channel_id"), str) and payload["channel_id"]:
+            source_id = f"channel:{payload['channel_id']}"
+        text = str(payload.get("text") or "")
+        body = f"@to: {source_id}\n{text}" if source_id else text
+        raw_atts = payload.get("attachments")
+        attachments: list[dict[str, Any]] = (
+            [dict(a) for a in raw_atts if isinstance(a, Mapping)]
+            if isinstance(raw_atts, Sequence) and not isinstance(raw_atts, (str, bytes))
             else []
         )
-        text = str(payload.get("text") or "")
-        return make_text_message(
-            "user",
-            format_inbound_message_block(
-                from_kind=from_kind,
-                from_id=from_id,
-                channel_id=channel_id,
-                channel_seq=channel_seq,
-                text=text,
-                message_id=message_id,
-                to_members=to_members,
-                reply_to=reply_to,
-                attachments=attachments,
-            ),
-        )
-    if ev.event_type == "transcript_output":
-        channel_id = str(payload.get("channel_id") or "")
-        text = str(payload.get("text") or "")
-        body = f"@to: channel:{channel_id}\n{text}"
         if attachments:
             body = f"{body}\n[attachments: {compact_json(attachments)}]"
         return make_text_message("assistant", body)
     return None
 
 
-async def load_transcript_events(
+async def load_trajectory_events(
     session: AsyncSession,
     thread_id: str,
     *,
     after_seq: int = 0,
     batch_size: int = 500,
 ) -> list[ThreadEvent]:
-    """Paginate all ``transcript_input`` / ``transcript_output`` events after ``after_seq``."""
+    """Paginate all faithful trajectory events in ``TRAJECTORY_EVENT_TYPES`` after ``after_seq``."""
     all_events: list[ThreadEvent] = []
     cursor = after_seq
     while True:
@@ -750,7 +824,7 @@ async def load_transcript_events(
             thread_id,
             after_seq=cursor,
             limit=batch_size,
-            event_types=TRANSCRIPT_EVENT_TYPES,
+            event_types=TRAJECTORY_EVENT_TYPES,
         )
         if not batch:
             break
@@ -759,6 +833,541 @@ async def load_transcript_events(
         if len(batch) < batch_size:
             break
     return all_events
+
+
+def _event_turn_key(ev: ThreadEvent) -> str:
+    payload = ev.payload_json if isinstance(ev.payload_json, Mapping) else {}
+    raw_turn = ev.turn_id or payload.get("turn_id")
+    if isinstance(raw_turn, str) and raw_turn.strip():
+        return raw_turn.strip()
+    return f"__seq_{ev.seq}"
+
+
+def _step_number(payload: Mapping[str, Any]) -> int | None:
+    raw = payload.get("step")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
+def _project_tool_return_content(
+    res_payload: Mapping[str, Any],
+    *,
+    max_chars: int,
+    omitted_categories: set[str],
+) -> Any:
+    """Extract safe prompt-sized ``tool-return`` content from a ``tool_result`` event."""
+    status = str(res_payload.get("status") or "completed")
+    raw_output = res_payload.get("output")
+    truncated = bool(res_payload.get("truncated"))
+    artifact_id = res_payload.get("artifact_id")
+    sha256_digest = res_payload.get("sha256")
+
+    if raw_output is None:
+        return {"status": status}
+
+    serialized = stringify_or_compact_json(raw_output)
+    if truncated or len(serialized) > max_chars:
+        omitted_categories.add("oversized_tool_outputs")
+        preview = serialized[:max_chars]
+        summary: dict[str, Any] = {
+            "status": status,
+            "truncated": True,
+            "output_preview": preview,
+        }
+        if isinstance(artifact_id, str) and artifact_id:
+            summary["artifact_id"] = artifact_id
+        if isinstance(sha256_digest, str) and sha256_digest:
+            summary["sha256"] = sha256_digest
+        return summary
+    return copy.deepcopy(raw_output)
+
+
+def _format_tool_activity_preview(res_payload: Mapping[str, Any], *, max_chars: int = 240) -> str:
+    status = str(res_payload.get("status") or "completed")
+    tool_name = str(res_payload.get("tool_name") or "tool")
+    raw_output = res_payload.get("output")
+    if raw_output is None:
+        return f"[tool_activity] {tool_name} ({status})"
+    text = stringify_or_compact_json(raw_output)
+    one_line = " ".join(text.split())
+    if len(one_line) > max_chars:
+        one_line = f"{one_line[:max_chars]}..."
+    if one_line:
+        return f"[tool_activity] {tool_name} ({status}): {one_line}"
+    return f"[tool_activity] {tool_name} ({status})"
+
+
+def _project_thinking_part(
+    thinking_text: str,
+    thought_signature: str | None,
+    *,
+    same_provider: bool,
+    target_provider: str | None,
+    is_oar_target: bool,
+    omitted_categories: set[str],
+) -> dict[str, Any] | None:
+    """Project a step's ``thinking``/``thought_signature`` safely for the target runtime.
+
+    - ``oar`` / ``machine_local`` targets always omit provider reasoning internals.
+    - Cross-provider targets omit ``thinking`` and ``thought_signature``.
+    - Anthropic targets require a non-empty ``thought_signature`` on every
+      replayed ``thinking`` block (unsigned ``thinking`` blocks fail HTTP 400).
+    """
+    if is_oar_target:
+        if thinking_text:
+            omitted_categories.add("provider_thinking")
+        if thought_signature:
+            omitted_categories.add("provider_thought_signatures")
+        return None
+
+    if thinking_text:
+        if not same_provider:
+            omitted_categories.add("incompatible_thinking")
+            if thought_signature:
+                omitted_categories.add("incompatible_thought_signatures")
+            return None
+        if target_provider == "anthropic" and not thought_signature:
+            omitted_categories.add("incompatible_thinking")
+            return None
+        part: dict[str, Any] = {"part_kind": "thinking", "content": thinking_text}
+        if thought_signature:
+            part["thought_signature"] = thought_signature
+        return part
+
+    if thought_signature and not same_provider:
+        omitted_categories.add("incompatible_thought_signatures")
+    return None
+
+
+@dataclass(frozen=True)
+class TrajectoryProjectionResult:
+    """Output of best-effort projection over ``kaly_thread_events``."""
+
+    messages: list[dict[str, Any]]
+    folded_event_count: int
+    trajectory_event_count: int
+    degraded_step_count: int
+    omitted_categories: tuple[str, ...]
+
+
+def project_trajectory_events(
+    events: Sequence[ThreadEvent],
+    *,
+    locality: CheckpointLocality = "control_plane",
+    harness_type: HarnessType = "pydantic_ai",
+    target_provider_family: str | None = None,
+    max_tool_output_chars: int = DEFAULT_REBUILD_TOOL_OUTPUT_MAX_CHARS,
+) -> TrajectoryProjectionResult:
+    """Project a full faithful trajectory onto a valid target-harness message sequence.
+
+    Decouples recording fidelity from rebuild compatibility:
+    - For ``control_plane`` (``pydantic_ai``): reconstructs ``input_ingested``,
+      paired compatible ``assistant_step`` + ``tool_result`` turns (preserving
+      ``thinking`` and ``thought_signature`` ONLY when ``provider_family``
+      matches ``target_provider_family``), and ``reply_committed``. Gracefully
+      degrades/omits incompatible ``oar``/``oar_native`` or unpaired tool
+      sub-steps, historical ``egress_held`` retry loops, and transient
+      ``context_injected`` prompts while always satisfying ``is_provider_valid``.
+    - For ``machine_local`` (``oar``): projects a clean chronological transcript
+      of ``input_ingested``, concise tool activity summaries, and
+      ``reply_committed``, omitting provider-specific ``thought_signature`` /
+      ``thinking`` internals and ``egress_held`` retries.
+    """
+    target_provider = normalize_provider_family(target_provider_family)
+    is_oar_target = locality == "machine_local" or harness_type == "oar"
+    omitted_categories: set[str] = set()
+    degraded_step_count = 0
+    folded_event_count = 0
+
+    # --- Pre-pass: index per-turn tool calls/results, egress holds, stream replies & DONEs ---
+    tool_calls_by_key: dict[tuple[str, str], ThreadEvent] = {}
+    tool_results_by_key: dict[tuple[str, str], ThreadEvent] = {}
+    egress_held_steps: set[tuple[str, int]] = set()
+    egress_held_texts_by_turn: dict[str, set[str]] = {}
+    turns_with_reply_committed: set[str] = set()
+    silent_done_steps: set[tuple[str, int]] = set()
+    turns_with_silent_done: set[str] = set()
+
+    # Map stream reply_committed event seq -> source assistant_step seq (to avoid text duplication).
+    stream_source_step_for_reply: dict[int, ThreadEvent] = {}
+    absorbed_step_seqs: set[int] = set()
+    last_plain_step_by_turn: dict[str, ThreadEvent | None] = {}
+
+    for ev in events:
+        payload = ev.payload_json if isinstance(ev.payload_json, Mapping) else {}
+        tkey = _event_turn_key(ev)
+        if ev.event_type in FOLDED_TRAJECTORY_EVENT_TYPES:
+            folded_event_count += 1
+
+        if ev.event_type == "tool_call":
+            cid = str(payload.get("tool_call_id") or "")
+            if cid:
+                tool_calls_by_key[(tkey, cid)] = ev
+        elif ev.event_type == "tool_result":
+            cid = str(payload.get("tool_call_id") or "")
+            if cid:
+                tool_results_by_key[(tkey, cid)] = ev
+        elif ev.event_type == "egress_held":
+            step_n = _step_number(payload)
+            if step_n is not None:
+                egress_held_steps.add((tkey, step_n))
+            held_txt = str(payload.get("held_text") or "").strip()
+            if held_txt:
+                egress_held_texts_by_turn.setdefault(tkey, set()).add(held_txt)
+            last_plain_step_by_turn[tkey] = None
+        elif ev.event_type == "turn_silent_done":
+            turns_with_silent_done.add(tkey)
+            step_n = _step_number(payload)
+            if step_n is not None:
+                silent_done_steps.add((tkey, step_n))
+        elif ev.event_type == "assistant_step":
+            raw_tcs = payload.get("tool_calls")
+            has_tcs = (
+                isinstance(raw_tcs, Sequence)
+                and not isinstance(raw_tcs, (str, bytes))
+                and len(raw_tcs) > 0
+            )
+            if not has_tcs:
+                last_plain_step_by_turn[tkey] = ev
+            else:
+                last_plain_step_by_turn[tkey] = None
+        elif ev.event_type == "reply_committed":
+            turns_with_reply_committed.add(tkey)
+            method = str(payload.get("method") or "")
+            if method == "stream":
+                src_step = last_plain_step_by_turn.get(tkey)
+                if src_step is not None:
+                    stream_source_step_for_reply[ev.seq] = src_step
+                    absorbed_step_seqs.add(src_step.seq)
+                    last_plain_step_by_turn[tkey] = None
+
+    messages: list[dict[str, Any]] = []
+    # Track tool_call_ids handled as part of an assistant_step so standalone tool events
+    # don't double-count or double-render them.
+    handled_tool_call_ids: set[tuple[str, str]] = set()
+    # Track verbatim reconstructed reply(source_id, content) calls in control_plane mode
+    # so the paired reply_committed(method="reply_tool") is not duplicated.
+    reconstructed_reply_calls: list[tuple[str, str, str]] = []
+
+    def _is_egress_held_step(ev: ThreadEvent, payload: Mapping[str, Any], tkey: str) -> bool:
+        step_n = _step_number(payload)
+        if step_n is not None and (tkey, step_n) in egress_held_steps:
+            return True
+        held_texts = egress_held_texts_by_turn.get(tkey)
+        if held_texts:
+            step_txt = str(payload.get("text") or "").strip()
+            if step_txt and step_txt in held_texts:
+                return True
+        return False
+
+    def _is_egress_recovery_tool_step(tool_calls: Sequence[Mapping[str, Any]]) -> bool:
+        return bool(tool_calls) and all(
+            str(tc.get("tool_name") or "") in _EGRESS_RECOVERY_TOOL_NAMES for tc in tool_calls
+        )
+
+    def _is_silent_done_step(payload: Mapping[str, Any], tkey: str) -> bool:
+        step_n = _step_number(payload)
+        if step_n is not None and (tkey, step_n) in silent_done_steps:
+            return True
+        txt = str(payload.get("text") or "").strip()
+        return txt == "DONE" and tkey in turns_with_silent_done
+
+    def _step_provider_matches(payload: Mapping[str, Any]) -> bool:
+        step_prov = normalize_provider_family(
+            str(payload["provider_family"])
+            if isinstance(payload.get("provider_family"), str)
+            else None
+        )
+        return (
+            step_prov is not None
+            and target_provider is not None
+            and step_prov == target_provider
+        )
+
+    for ev in events:
+        payload = ev.payload_json if isinstance(ev.payload_json, Mapping) else {}
+        tkey = _event_turn_key(ev)
+
+        if ev.event_type == "input_ingested":
+            msg = project_trajectory_event(ev)
+            if msg is not None:
+                messages.append(msg)
+            continue
+
+        if ev.event_type == "context_injected":
+            kind = str(payload.get("kind") or "")
+            if kind == "egress_recovery_prompt":
+                omitted_categories.add("egress_recovery_prompts")
+            elif kind == "recovery_notice":
+                omitted_categories.add("historical_recovery_notices")
+            elif kind == "machine_state_update":
+                omitted_categories.add("stale_machine_state_updates")
+            elif kind == "context_rebuilt_notice":
+                omitted_categories.add("historical_rebuild_notices")
+            else:
+                omitted_categories.add("context_injected")
+            continue
+
+        if ev.event_type == "egress_held":
+            omitted_categories.add("egress_held")
+            continue
+
+        if ev.event_type == "turn_silent_done":
+            continue
+
+        if ev.event_type == "assistant_step":
+            if ev.seq in absorbed_step_seqs:
+                continue
+
+            raw_tcs = payload.get("tool_calls")
+            step_tcs: list[Mapping[str, Any]] = (
+                [tc for tc in raw_tcs if isinstance(tc, Mapping)]
+                if isinstance(raw_tcs, Sequence) and not isinstance(raw_tcs, (str, bytes))
+                else []
+            )
+            thinking_text = str(payload.get("thinking") or "")
+            step_sig = (
+                str(payload["thought_signature"]) if payload.get("thought_signature") else None
+            )
+            step_text = str(payload.get("text") or "")
+
+            # Exclude internal egress_held drafts and deliver_draft/discard_draft retry steps.
+            if _is_egress_held_step(ev, payload, tkey) or _is_egress_recovery_tool_step(step_tcs):
+                omitted_categories.add("egress_recovery")
+                for tc in step_tcs:
+                    cid = str(tc.get("tool_call_id") or "")
+                    if cid:
+                        handled_tool_call_ids.add((tkey, cid))
+                continue
+
+            # Exclude silent DONE step if the turn already committed a formal reply.
+            if not step_tcs and _is_silent_done_step(payload, tkey):
+                if tkey not in turns_with_reply_committed:
+                    messages.append(make_text_message("assistant", "DONE"))
+                continue
+
+            if is_oar_target:
+                # OAR replay transcript ignores provider-specific thinking/thought_signatures;
+                # completed tool activity is summarized cleanly at tool_result boundaries.
+                if thinking_text:
+                    omitted_categories.add("provider_thinking")
+                if step_sig or any(tc.get("thought_signature") for tc in step_tcs):
+                    omitted_categories.add("provider_thought_signatures")
+                if step_text.strip() and tkey not in turns_with_reply_committed:
+                    messages.append(make_text_message("assistant", step_text.strip()))
+                continue
+
+            # --- control_plane (pydantic_ai) step-aware reconstruction ---
+            same_provider = _step_provider_matches(payload)
+
+            if not step_tcs:
+                # Plain assistant step without tool calls (not absorbed by reply_committed).
+                parts: list[dict[str, Any]] = []
+                thinking_part = _project_thinking_part(
+                    thinking_text,
+                    step_sig,
+                    same_provider=same_provider,
+                    target_provider=target_provider,
+                    is_oar_target=False,
+                    omitted_categories=omitted_categories,
+                )
+                if thinking_part is not None:
+                    parts.append(thinking_part)
+                if step_text:
+                    parts.append({"part_kind": "text", "content": step_text})
+                if parts:
+                    messages.append({"role": "assistant", "parts": parts})
+                continue
+
+            # Step has tool_calls: validate harness compatibility & complete tool_result pairing.
+            step_harness = str(payload.get("harness_type") or "pydantic_ai")
+            call_entries: list[tuple[str, str, dict[str, Any], str | None]] = []
+            has_oar_native_origin = False
+            all_paired = True
+
+            for tc in step_tcs:
+                cid = str(tc.get("tool_call_id") or "")
+                tname = str(tc.get("tool_name") or "")
+                raw_args = tc.get("args")
+                args_dict = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+                tc_sig = str(tc["thought_signature"]) if tc.get("thought_signature") else None
+                if cid:
+                    handled_tool_call_ids.add((tkey, cid))
+                    tc_ev = tool_calls_by_key.get((tkey, cid))
+                    if tc_ev is not None and isinstance(tc_ev.payload_json, Mapping):
+                        if tc_ev.payload_json.get("origin") == "oar_native":
+                            has_oar_native_origin = True
+                if not cid or not tname or (tkey, cid) not in tool_results_by_key:
+                    all_paired = False
+                call_entries.append((cid, tname, args_dict, tc_sig))
+
+            harness_compatible = (step_harness == harness_type) and not has_oar_native_origin
+            if not harness_compatible or not all_paired:
+                degraded_step_count += 1
+                if not harness_compatible:
+                    omitted_categories.add("incompatible_harness_steps")
+                if not all_paired:
+                    omitted_categories.add("unpaired_tool_steps")
+                if thinking_text and not same_provider:
+                    omitted_categories.add("incompatible_thinking")
+                if step_sig or any(sig for _, _, _, sig in call_entries):
+                    omitted_categories.add("incompatible_thought_signatures")
+
+                # If no formal reply_committed followed in this turn, keep a concise text summary.
+                if tkey not in turns_with_reply_committed:
+                    summaries: list[str] = []
+                    for cid, tname, _, _ in call_entries:
+                        res_ev = tool_results_by_key.get((tkey, cid))
+                        st = (
+                            str(res_ev.payload_json.get("status") or "completed")
+                            if res_ev is not None and isinstance(res_ev.payload_json, Mapping)
+                            else "unobserved"
+                        )
+                        summaries.append(f"{tname or 'tool'} ({st})")
+                    summary_line = f"[degraded tool step] {', '.join(summaries)}"
+                    if step_text.strip():
+                        summary_line = f"{step_text.strip()}\n{summary_line}"
+                    messages.append(make_text_message("assistant", summary_line))
+                continue
+
+            # Compatible & completely paired: emit assistant(thinking?, text?, tool-call+)
+            # followed by user(tool-return+).
+            asst_parts: list[dict[str, Any]] = []
+            thinking_part = _project_thinking_part(
+                thinking_text,
+                step_sig,
+                same_provider=same_provider,
+                target_provider=target_provider,
+                is_oar_target=False,
+                omitted_categories=omitted_categories,
+            )
+            if thinking_part is not None:
+                asst_parts.append(thinking_part)
+
+            if step_text:
+                asst_parts.append({"part_kind": "text", "content": step_text})
+
+            return_parts: list[dict[str, Any]] = []
+            for cid, tname, args_dict, tc_sig in call_entries:
+                if tc_sig and not same_provider:
+                    omitted_categories.add("incompatible_thought_signatures")
+                asst_parts.append(
+                    make_tool_call_part(
+                        tool_call_id=cid,
+                        tool_name=tname,
+                        args=args_dict,
+                        thought_signature=tc_sig if same_provider else None,
+                    )
+                )
+                res_ev = tool_results_by_key[(tkey, cid)]
+                res_payload = (
+                    res_ev.payload_json if isinstance(res_ev.payload_json, Mapping) else {}
+                )
+                projected_content = _project_tool_return_content(
+                    res_payload,
+                    max_chars=max_tool_output_chars,
+                    omitted_categories=omitted_categories,
+                )
+                return_parts.append(
+                    make_tool_return_part(
+                        tool_call_id=cid,
+                        tool_name=tname,
+                        content=projected_content,
+                    )
+                )
+                if (
+                    tname == "reply"
+                    and str(res_payload.get("status") or "") == "completed"
+                    and isinstance(args_dict.get("source_id"), str)
+                    and isinstance(args_dict.get("content"), str)
+                ):
+                    reconstructed_reply_calls.append(
+                        (tkey, args_dict["source_id"].strip(), args_dict["content"])
+                    )
+
+            messages.append({"role": "assistant", "parts": asst_parts})
+            messages.append({"role": "user", "parts": return_parts})
+            continue
+
+        if ev.event_type == "tool_call":
+            cid = str(payload.get("tool_call_id") or "")
+            origin = str(payload.get("origin") or "")
+            tname = str(payload.get("tool_name") or "")
+            if tname in _EGRESS_RECOVERY_TOOL_NAMES:
+                omitted_categories.add("egress_recovery")
+                continue
+            if cid and (tkey, cid) in handled_tool_call_ids:
+                continue
+            if not is_oar_target:
+                if origin == "oar_native":
+                    degraded_step_count += 1
+                    omitted_categories.add("unpaired_oar_native_steps")
+                else:
+                    omitted_categories.add("unpaired_tool_calls")
+            continue
+
+        if ev.event_type == "tool_result":
+            cid = str(payload.get("tool_call_id") or "")
+            tname = str(payload.get("tool_name") or "")
+            if tname in _EGRESS_RECOVERY_TOOL_NAMES:
+                omitted_categories.add("egress_recovery")
+                continue
+            if is_oar_target:
+                if tname == "reply" and tkey in turns_with_reply_committed:
+                    continue
+                messages.append(
+                    make_text_message("assistant", _format_tool_activity_preview(payload))
+                )
+            elif cid and (tkey, cid) not in handled_tool_call_ids:
+                if tkey not in turns_with_reply_committed:
+                    messages.append(
+                        make_text_message("assistant", _format_tool_activity_preview(payload))
+                    )
+            continue
+
+        if ev.event_type == "reply_committed":
+            source_id = str(payload.get("source_id") or "").strip()
+            text = str(payload.get("text") or "")
+            method = str(payload.get("method") or "")
+            if not is_oar_target and method == "reply_tool":
+                match_key = (tkey, source_id, text)
+                if match_key in reconstructed_reply_calls:
+                    reconstructed_reply_calls.remove(match_key)
+                    continue
+            msg = project_trajectory_event(ev)
+            if msg is None:
+                continue
+            # Preserve compatible same-provider thinking from the stream source assistant_step.
+            src_step = stream_source_step_for_reply.get(ev.seq)
+            if src_step is not None and isinstance(src_step.payload_json, Mapping):
+                src_payload = src_step.payload_json
+                src_thinking = str(src_payload.get("thinking") or "")
+                src_sig = (
+                    str(src_payload["thought_signature"])
+                    if src_payload.get("thought_signature")
+                    else None
+                )
+                thinking_part = _project_thinking_part(
+                    src_thinking,
+                    src_sig,
+                    same_provider=_step_provider_matches(src_payload),
+                    target_provider=target_provider,
+                    is_oar_target=is_oar_target,
+                    omitted_categories=omitted_categories,
+                )
+                if thinking_part is not None:
+                    msg["parts"] = [thinking_part, *msg["parts"]]
+            messages.append(msg)
+
+    normalized = normalize_message_alternation(messages)
+    return TrajectoryProjectionResult(
+        messages=normalized,
+        folded_event_count=folded_event_count,
+        trajectory_event_count=len(events),
+        degraded_step_count=degraded_step_count,
+        omitted_categories=tuple(sorted(omitted_categories)),
+    )
 
 
 def render_replay_prompt_text(messages: Sequence[Mapping[str, Any]]) -> str:
@@ -774,15 +1383,20 @@ def render_replay_prompt_text(messages: Sequence[Mapping[str, Any]]) -> str:
 
 @dataclass(frozen=True)
 class ThreadRebuildResult:
-    """Output of the 4-step ``rebuild_context_from_thread`` pipeline."""
+    """Output of the pragmatic best-effort ``rebuild_context_from_thread`` pipeline."""
 
     checkpoint: ThreadCheckpoint
     snapshot: ContinuableSnapshot
     event: ThreadEvent
     replay_prompt_text: str
-    last_transcript_event_seq: int
-    transcript_event_count: int
+    last_folded_event_seq: int
+    folded_event_count: int
     repaired_effect_ids: tuple[str, ...] = ()
+    trajectory_event_count: int = 0
+    degraded_step_count: int = 0
+    omitted_categories: tuple[str, ...] = ()
+    context_injected_event: ThreadEvent | None = None
+    post_commit_events: tuple[PostCommitNotification, ...] = ()
 
 
 async def rebuild_context_from_thread(
@@ -796,10 +1410,12 @@ async def rebuild_context_from_thread(
     harness_type: HarnessType = "pydantic_ai",
     checkpoint_state: CheckpointState = "complete",
     max_verbatim_messages: int = 80,
+    max_tool_output_chars: int = DEFAULT_REBUILD_TOOL_OUTPUT_MAX_CHARS,
     event_type: Literal["context_rebuilt", "harness_switched", "harness_session_rebuilt"] = (
         "context_rebuilt"
     ),
     reason: str | None = None,
+    turn_id: str | None = None,
     oar_runtime: str | None = None,
     harness_session_id: str | None = None,
     host_machine_id: str | None = None,
@@ -807,13 +1423,10 @@ async def rebuild_context_from_thread(
     summarizer: SummarizerFn | None = None,
     now: datetime | None = None,
 ) -> ThreadRebuildResult:
-    """Execute the 4-step ``Thread Transcript Projection`` pipeline over ``kaly_thread_events``.
+    """Execute pragmatic best-effort Checkpoint rebuild over faithful ``kaly_thread_events``.
 
     Operates strictly inside the caller's ``AsyncSession`` transaction (flush-only);
-    callers commit PostgreSQL after this returns. Because ``transcript_input`` and
-    ``transcript_output`` carry self-contained ``text``, ``attachments``, ``to``,
-    and ``reply_to``, a Thread remains 100% rebuildable even after leaving a Channel
-    or after an external Channel is archived or tombstoned.
+    callers commit PostgreSQL and publish ``result.post_commit_events`` afterwards.
     """
     thread = await repositories.get_thread(session, thread_id)
     if thread is None:
@@ -821,40 +1434,70 @@ async def rebuild_context_from_thread(
 
     ts = now if now is not None else datetime.now(UTC)
 
-    # Step 1: Query all transcript_input / transcript_output events for thread_id.
-    transcript_events = await load_transcript_events(session, thread_id)
-    last_seq = transcript_events[-1].seq if transcript_events else 0
+    # Step 1: Query the full faithful trajectory in kaly_thread_events.
+    trajectory_events = await load_trajectory_events(session, thread_id)
+    last_seq = trajectory_events[-1].seq if trajectory_events else 0
 
-    # Step 2: Project transcript events (+ Tier 2 summary if over window).
-    projected: list[dict[str, Any]] = []
-    for ev in transcript_events:
-        msg = project_transcript_event(ev)
-        if msg is not None:
-            projected.append(msg)
+    # Step 2: Best-effort target-aware projection (+ Tier 2 summary if over window).
+    projection = project_trajectory_events(
+        trajectory_events,
+        locality=locality,
+        harness_type=harness_type,
+        target_provider_family=provider_family,
+        max_tool_output_chars=max_tool_output_chars,
+    )
+    projected = list(projection.messages)
 
     if max_verbatim_messages > 0 and len(projected) > max_verbatim_messages:
-        older = projected[:-max_verbatim_messages]
-        recent = projected[-max_verbatim_messages:]
-        summary_text = await _run_summarizer_with_fallback(
-            older,
-            summarizer=summarizer,
-            log_context="Thread transcript rebuild",
-        )
-        projected = [
-            make_text_message("user", f"[system:compacted_summary]\n{summary_text}"),
-            *recent,
-        ]
+        desired_split = len(projected) - max_verbatim_messages
+        split = _find_safe_split_index(projected, desired_split)
+        if split > 0:
+            older = normalize_egress_tool_pairs(projected[:split])
+            recent = projected[split:]
+            summary_text = await _run_summarizer_with_fallback(
+                older,
+                summarizer=summarizer,
+                log_context="Thread trajectory rebuild",
+            )
+            projected = [
+                make_text_message("user", f"[system:compacted_summary]\n{summary_text}"),
+                *recent,
+            ]
 
-    # Step 3: Append [system:context_rebuilt] + merge/transition unresolved ToolEffects.
+    # Step 3: Close unresolved ToolEffects -> tool_result(interrupted) & build honest notice.
     unresolved = await repositories.list_tool_effects(session, thread_id, status="started")
+    repaired_tool_events: list[ThreadEvent] = []
+    repaired_ids = await close_unresolved_tool_effects_interrupted(
+        session,
+        thread_id=thread_id,
+        expected_token=expected_token,
+        unresolved_effects=unresolved,
+        reason=reason or event_type,
+        turn_id=turn_id,
+        emitted_events=repaired_tool_events,
+        now=ts,
+    )
+
     notice_lines = [
         "[system:context_rebuilt]",
         (
-            f"Context was rebuilt from Thread '{thread_id}' transcript history up to "
-            f"event seq={last_seq}. Earlier raw intermediate tool outputs from completed "
-            "turns were omitted."
+            f"Context was rebuilt from Thread '{thread_id}' trajectory history up to "
+            f"event seq={last_seq} ({projection.trajectory_event_count} trajectory "
+            "event(s) scanned)."
         ),
     ]
+    if projection.degraded_step_count > 0 or projection.omitted_categories:
+        omitted_str = (
+            ", ".join(projection.omitted_categories)
+            if projection.omitted_categories
+            else "none"
+        )
+        target_prov_label = normalize_provider_family(provider_family) or "default"
+        notice_lines.append(
+            f"Best-effort projection for {harness_type}/{target_prov_label} "
+            f"degraded {projection.degraded_step_count} step(s); "
+            f"omitted categories: {omitted_str}."
+        )
     if reason:
         notice_lines.append(f"Rebuild reason: {reason}.")
     if unresolved:
@@ -866,16 +1509,9 @@ async def rebuild_context_from_thread(
                 f"- call_id={eff.tool_call_id} tool={eff.tool_name} "
                 "(side effects may already have occurred; verify state before retrying)"
             )
-    repaired_ids = await close_unresolved_tool_effects_interrupted(
-        session,
-        thread_id=thread_id,
-        expected_token=expected_token,
-        unresolved_effects=unresolved,
-        reason=reason or event_type,
-        now=ts,
-    )
+    notice_text = "\n".join(notice_lines)
 
-    projected.append(make_text_message("user", "\n".join(notice_lines)))
+    projected.append(make_text_message("user", notice_text))
     projected = normalize_message_alternation(projected)
 
     snapshot = ContinuableSnapshot(
@@ -888,7 +1524,48 @@ async def rebuild_context_from_thread(
         interrupted_at=None,
     )
 
-    # Step 4: Fenced atomic save of Checkpoint(last_transcript_event_seq) + ThreadEvent.
+    # Step 4: Emit context_injected BEFORE save_checkpoint so last_folded_event_seq covers
+    # rebuild-emitted tool_result(interrupted) and context_rebuilt_notice events cleanly.
+    context_injected_event = await repositories.append_thread_event(
+        session,
+        thread_id=thread_id,
+        expected_token=expected_token,
+        event_type="context_injected",
+        turn_id=turn_id,
+        payload_json=build_context_injected_payload(
+            turn_id=turn_id,
+            kind="context_rebuilt_notice",
+            text=notice_text,
+            details={
+                "scanned_event_seq": last_seq,
+                "trajectory_event_count": projection.trajectory_event_count,
+                "degraded_step_count": projection.degraded_step_count,
+                "omitted_categories": list(projection.omitted_categories),
+                "repaired_effect_ids": repaired_ids,
+            },
+        ),
+        now=ts,
+    )
+    final_folded_seq = max(
+        last_seq,
+        *(ev.seq for ev in repaired_tool_events),
+        context_injected_event.seq,
+    )
+    context_injected_event.payload_json = build_context_injected_payload(
+        turn_id=turn_id,
+        kind="context_rebuilt_notice",
+        text=notice_text,
+        details={
+            "scanned_event_seq": last_seq,
+            "last_folded_event_seq": final_folded_seq,
+            "trajectory_event_count": projection.trajectory_event_count,
+            "degraded_step_count": projection.degraded_step_count,
+            "omitted_categories": list(projection.omitted_categories),
+            "repaired_effect_ids": repaired_ids,
+        },
+    )
+    await session.flush()
+
     checkpoint = await repositories.save_checkpoint(
         session,
         thread_id=thread_id,
@@ -897,7 +1574,7 @@ async def rebuild_context_from_thread(
         harness_type=harness_type,
         state=checkpoint_state,
         config_hash=config_hash,
-        last_transcript_event_seq=last_seq,
+        last_folded_event_seq=final_folded_seq,
         snapshot_payload=snapshot.to_dict() if locality == "control_plane" else None,
         oar_runtime=oar_runtime if locality == "machine_local" else None,
         harness_session_id=harness_session_id if locality == "machine_local" else None,
@@ -910,9 +1587,13 @@ async def rebuild_context_from_thread(
         thread_id=thread_id,
         expected_token=expected_token,
         event_type=event_type,
+        turn_id=turn_id,
         payload_json={
-            "last_transcript_event_seq": last_seq,
-            "transcript_event_count": len(transcript_events),
+            "last_folded_event_seq": final_folded_seq,
+            "trajectory_event_count": projection.trajectory_event_count,
+            "folded_event_count": projection.folded_event_count,
+            "degraded_step_count": projection.degraded_step_count,
+            "omitted_categories": list(projection.omitted_categories),
             "harness_type": harness_type,
             "locality": locality,
             "checkpoint_id": checkpoint.checkpoint_id,
@@ -921,265 +1602,138 @@ async def rebuild_context_from_thread(
         },
         now=ts,
     )
+    post_commit_notes = tuple(
+        build_thread_live_notification(ev, turn_id=turn_id)
+        for ev in (*repaired_tool_events, context_injected_event, event)
+    )
     return ThreadRebuildResult(
         checkpoint=checkpoint,
         snapshot=snapshot,
         event=event,
         replay_prompt_text=render_replay_prompt_text(projected),
-        last_transcript_event_seq=last_seq,
-        transcript_event_count=len(transcript_events),
+        last_folded_event_seq=final_folded_seq,
+        folded_event_count=projection.folded_event_count,
         repaired_effect_ids=tuple(repaired_ids),
+        trajectory_event_count=projection.trajectory_event_count,
+        degraded_step_count=projection.degraded_step_count,
+        omitted_categories=projection.omitted_categories,
+        context_injected_event=context_injected_event,
+        post_commit_events=post_commit_notes,
     )
 
 
 # ---------------------------------------------------------------------------
-# Shared Multi-Channel Inbox Consumption & Transcript Recording
+# Shared Switchboard Batch Claim & input_ingested Recording
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
-class IngestDeliveriesResult:
-    """Transactional output of ``ingest_inbox_deliveries`` shared by Runner and OAR."""
+class IngestBatchResult:
+    """Transactional output of claiming one Switchboard batch and recording ``input_ingested``."""
 
-    consumed_deliveries: tuple[InboxDelivery, ...] = ()
-    ingested_messages: tuple[ChannelMessage, ...] = ()
-    inbound_blocks: tuple[str, ...] = ()
-    transcript_events: tuple[ThreadEvent, ...] = ()
+    batch: SwitchboardClaimedBatch
+    input_event: ThreadEvent
     post_commit_events: tuple[PostCommitNotification, ...] = ()
-    touched_channel_ids: tuple[str, ...] = ()
-    causation_message_id: str | None = None
-    turn_min_hop_count: int = 0
-    trigger_messages_by_channel: dict[str, ChannelMessage] = field(default_factory=dict)
-    last_transcript_event_seq: int = 0
+    last_folded_event_seq: int = 0
 
 
-async def ingest_inbox_deliveries(
+async def record_ingested_batch(
     session: AsyncSession,
     *,
-    thread: Thread,
+    thread_id: str,
     expected_token: int,
     turn_id: str,
-    batch_size: int = 200,
+    batch: SwitchboardClaimedBatch,
     now: datetime | None = None,
-) -> IngestDeliveriesResult:
-    """Consume pending FIFO deliveries, catch up touched Channels, and record ``transcript_input``.
-
-    Operates flush-only inside ``session``:
-    - Consumes all pending ``InboxDelivery`` rows in a single FIFO pass
-      (``created_at ASC``).
-    - Touches ONLY Channels present in the consumed deliveries so unrelated joined
-      Channels never inject extraneous chatter.
-    - For each touched Channel, loads ``kaly_channel_members(ch, "thread", tid)``;
-      if the membership was detached, skips catch-up and watermark advance cleanly.
-    - Runs one bounded query on ``kaly_inbox_deliveries JOIN kaly_channel_messages``
-      with ``seq > last_consumed_seq`` (excluding this call's consumed delivery IDs)
-      to skip ``withdrawn`` and previously ``consumed`` messages.
-    - Paginates unread ``kaly_channel_messages`` (skipping self-authored and skipped
-      messages), merges this call's consumed messages, appends ``transcript_input``
-      events, computes ``turn_min_hop_count = max(m.hop_count) + 1``, and advances
-      ``kaly_channel_members.last_consumed_seq`` via
-      ``repositories.advance_member_watermark``.
-    """
-    pending = await list_pending_inbox_deliveries(session, thread.thread_id)
-    if not pending:
-        return IngestDeliveriesResult()
-
-    target_ids = [d.delivery_id for d in pending]
-    consumed = await repositories.consume_inbox_deliveries(
+) -> IngestBatchResult:
+    """Append an ``input_ingested`` ``ThreadEvent`` for a claimed Switchboard batch (flush-only)."""
+    ev = await repositories.append_thread_event(
         session,
-        thread_id=thread.thread_id,
+        thread_id=thread_id,
         expected_token=expected_token,
-        delivery_ids=target_ids,
+        event_type="input_ingested",
+        turn_id=turn_id,
+        causation_message_id=batch.last_external_message_id,
+        payload_json={
+            "turn_id": turn_id,
+            "phase": batch.phase,
+            "source_id": batch.source_id,
+            "items": [item.to_event_item_dict() for item in batch.items],
+            "rendered_text": batch.rendered_text,
+        },
         now=now,
     )
-    if not consumed:
-        return IngestDeliveriesResult()
+    return IngestBatchResult(
+        batch=batch,
+        input_event=ev,
+        post_commit_events=(build_thread_live_notification(ev, turn_id=turn_id),),
+        last_folded_event_seq=ev.seq,
+    )
 
-    consumed_delivery_ids = {d.delivery_id for d in consumed}
-    consumed_msg_ids = [d.channel_message_id for d in consumed]
 
-    loaded_consumed = await load_channel_messages_by_ids(session, consumed_msg_ids)
-    msg_by_id = {m.message_id: m for m in loaded_consumed}
+async def claim_and_record_next_batch(
+    session: AsyncSession,
+    *,
+    switchboard: SwitchboardService,
+    thread_id: str,
+    expected_token: int,
+    turn_id: str,
+    allow_undue_low: bool = True,
+    now: datetime | None = None,
+) -> IngestBatchResult | None:
+    """Claim the next Switchboard run batch and record ``input_ingested`` atomically.
 
-    # Preserve distinct channel encounter order across consumed deliveries.
-    candidate_channel_ids: list[str] = []
-    consumed_msgs_by_channel: dict[str, list[ChannelMessage]] = {}
-    for dlv in consumed:
-        msg = msg_by_id.get(dlv.channel_message_id)
-        if msg is None:
-            continue
-        if msg.channel_id not in consumed_msgs_by_channel:
-            candidate_channel_ids.append(msg.channel_id)
-            consumed_msgs_by_channel[msg.channel_id] = []
-        consumed_msgs_by_channel[msg.channel_id].append(msg)
+    Preserves canonical lock order: locks ``SwitchboardEndpoint`` first inside
+    ``switchboard.claim_next_run_batch``, then locks ``Thread`` inside
+    ``repositories.append_thread_event``.
+    """
+    endpoint_id = f"thread:{thread_id}"
+    batch = await switchboard.claim_next_run_batch(
+        session,
+        endpoint_id,
+        allow_undue_low=allow_undue_low,
+        now=now,
+    )
+    if batch is None:
+        return None
+    return await record_ingested_batch(
+        session,
+        thread_id=thread_id,
+        expected_token=expected_token,
+        turn_id=turn_id,
+        batch=batch,
+        now=now,
+    )
 
-    fallback_budget_left: int | None = None
-    rg = await repositories.get_resource_group(session, thread.resource_group_id)
-    if rg is not None:
-        pool_rg = (
-            rg
-            if rg.credit_pool_group_id == rg.resource_group_id
-            else await repositories.get_resource_group(session, rg.credit_pool_group_id)
-        )
-        if (
-            pool_rg is not None
-            and pool_rg.auto_wake_credit_limit is not None
-            and pool_rg.auto_wake_credits is not None
-        ):
-            fallback_budget_left = pool_rg.auto_wake_credits
 
-    active_touched_channel_ids: list[str] = []
-    ingested_messages: list[ChannelMessage] = []
-    inbound_blocks: list[str] = []
-    transcript_events: list[ThreadEvent] = []
-    post_commit_events: list[PostCommitNotification] = []
-    trigger_messages_by_channel: dict[str, ChannelMessage] = {}
-    last_transcript_seq = 0
+async def claim_and_record_mid_run_steer(
+    session: AsyncSession,
+    *,
+    switchboard: SwitchboardService,
+    thread_id: str,
+    expected_token: int,
+    turn_id: str,
+    now: datetime | None = None,
+) -> list[IngestBatchResult]:
+    """Claim pending ``high`` mid-run steer batches and record ``input_ingested`` events.
 
-    for channel_id in candidate_channel_ids:
-        member = await session.get(ChannelMember, (channel_id, "thread", thread.thread_id))
-        if member is None:
-            # Detached via remove_channel_member or archive_channel: skip cleanly.
-            continue
-        active_touched_channel_ids.append(channel_id)
-
-        last_consumed_seq = member.last_consumed_seq
-
-        dlv_rows = (
-            await session.execute(
-                select(
-                    col(InboxDelivery.delivery_id),
-                    col(InboxDelivery.channel_message_id),
-                    col(InboxDelivery.status),
-                )
-                .join(
-                    ChannelMessage,
-                    col(ChannelMessage.message_id) == col(InboxDelivery.channel_message_id),
-                )
-                .where(
-                    col(InboxDelivery.target_thread_id) == thread.thread_id,
-                    col(ChannelMessage.channel_id) == channel_id,
-                    col(InboxDelivery.status).in_(["withdrawn", "consumed"]),
-                    col(ChannelMessage.seq) > last_consumed_seq,
-                )
-            )
-        ).all()
-
-        withdrawn_ids: set[str] = set()
-        skip_message_ids: set[str] = set()
-        for dlv_id, msg_id, status in dlv_rows:
-            if dlv_id in consumed_delivery_ids:
-                continue
-            if status == "withdrawn":
-                withdrawn_ids.add(msg_id)
-                skip_message_ids.add(msg_id)
-            elif status == "consumed":
-                skip_message_ids.add(msg_id)
-
-        # Paginate all unread messages in ascending seq order.
-        cursor = last_consumed_seq
-        contiguous_watermark = last_consumed_seq
-        selected_by_id: dict[str, ChannelMessage] = {}
-        while True:
-            stmt = (
-                select(ChannelMessage)
-                .where(
-                    col(ChannelMessage.channel_id) == channel_id,
-                    col(ChannelMessage.seq) > cursor,
-                )
-                .order_by(col(ChannelMessage.seq).asc())
-                .limit(batch_size)
-            )
-            batch = list((await session.execute(stmt)).scalars().all())
-            if not batch:
-                break
-            for msg in batch:
-                contiguous_watermark = max(contiguous_watermark, msg.seq)
-                if msg.message_id in skip_message_ids:
-                    continue
-                if msg.from_kind == "thread" and msg.from_id == thread.thread_id:
-                    continue
-                selected_by_id[msg.message_id] = msg
-            cursor = batch[-1].seq
-            if len(batch) < batch_size:
-                break
-
-        # Explicitly merge this call's consumed messages and record trigger message.
-        last_trigger: ChannelMessage | None = None
-        for msg in consumed_msgs_by_channel[channel_id]:
-            if msg.message_id in withdrawn_ids:
-                continue
-            selected_by_id[msg.message_id] = msg
-            contiguous_watermark = max(contiguous_watermark, msg.seq)
-            last_trigger = msg
-
-        ordered = sorted(selected_by_id.values(), key=lambda m: m.seq)
-        if last_trigger is not None:
-            trigger_messages_by_channel[channel_id] = last_trigger
-        elif ordered:
-            trigger_messages_by_channel[channel_id] = ordered[-1]
-
-        for msg in ordered:
-            ev = await repositories.append_thread_event(
+    Preserves canonical lock order (``SwitchboardEndpoint -> Thread``).
+    """
+    endpoint_id = f"thread:{thread_id}"
+    batches = await switchboard.claim_mid_run_steer(session, endpoint_id, now=now)
+    results: list[IngestBatchResult] = []
+    for batch in batches:
+        results.append(
+            await record_ingested_batch(
                 session,
-                thread_id=thread.thread_id,
+                thread_id=thread_id,
                 expected_token=expected_token,
-                event_type="transcript_input",
                 turn_id=turn_id,
-                causation_message_id=msg.message_id,
-                payload_json={
-                    "channel_id": msg.channel_id,
-                    "channel_message_id": msg.message_id,
-                    "channel_seq": msg.seq,
-                    "from": {
-                        "kind": msg.from_kind,
-                        "id": msg.from_id,
-                        "display_name": msg.from_display_name,
-                    },
-                    "to": list(msg.to_members),
-                    "reply_to": msg.reply_to,
-                    "hop_count": msg.hop_count,
-                    "woken_members": list(msg.woken_members),
-                    "text": msg.body_text,
-                    "attachments": [dict(a) for a in msg.attachments_json],
-                },
+                batch=batch,
                 now=now,
             )
-            transcript_events.append(ev)
-            last_transcript_seq = max(last_transcript_seq, ev.seq)
-            post_commit_events.extend(build_thread_event_notifications(ev, turn_id=turn_id))
-            ingested_messages.append(msg)
-            inbound_blocks.append(
-                format_inbound_channel_message(msg, fallback_budget_left=fallback_budget_left)
-            )
-
-        if contiguous_watermark > last_consumed_seq:
-            await repositories.advance_member_watermark(
-                session,
-                channel_id=channel_id,
-                actor_kind="thread",
-                actor_id=thread.thread_id,
-                last_consumed_seq=contiguous_watermark,
-                expected_token=expected_token,
-                now=now,
-            )
-
-    causation_message_id = ingested_messages[-1].message_id if ingested_messages else None
-    turn_min_hop_count = (
-        max(m.hop_count for m in ingested_messages) + 1 if ingested_messages else 0
-    )
-    return IngestDeliveriesResult(
-        consumed_deliveries=tuple(consumed),
-        ingested_messages=tuple(ingested_messages),
-        inbound_blocks=tuple(inbound_blocks),
-        transcript_events=tuple(transcript_events),
-        post_commit_events=tuple(post_commit_events),
-        touched_channel_ids=tuple(active_touched_channel_ids),
-        causation_message_id=causation_message_id,
-        turn_min_hop_count=turn_min_hop_count,
-        trigger_messages_by_channel=trigger_messages_by_channel,
-        last_transcript_event_seq=last_transcript_seq,
-    )
+        )
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -1259,7 +1813,7 @@ def _extract_draft_id_from_user_msg(msg: Mapping[str, Any]) -> str | None:
 
 
 def normalize_egress_tool_pairs(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Tier 2 helper: fold delivered ``reply_to`` pairs and ``deliver_draft`` triples.
+    """Tier 2 helper: fold delivered ``reply`` pairs and ``deliver_draft`` triples.
 
     MUST ONLY be called when Tier 2 compaction triggers — never on normal turns,
     so Prompt Cache prefixes remain untouched during steady-state execution.
@@ -1305,17 +1859,17 @@ def normalize_egress_tool_pairs(messages: Sequence[Mapping[str, Any]]) -> list[d
                 ):
                     args = call_parts[0].get("args") or {}
                     if isinstance(args, Mapping) and args.get("draft_id") == corr_draft_id:
-                        target_channel_id = str(args.get("channel_id") or "").strip()
-                        if target_channel_id:
+                        target_source_id = str(args.get("source_id") or "").strip()
+                        if target_source_id:
                             result.append(
                                 make_text_message(
-                                    "assistant", f"@to: channel:{target_channel_id}\n{held_text}"
+                                    "assistant", f"@to: {target_source_id}\n{held_text}"
                                 )
                             )
                             idx += 4
                             continue
 
-        # Pattern B: assistant reply_to(channel_id, content) tool-call + user tool-return receipt
+        # Pattern B: assistant reply(source_id, content) tool-call + user tool-return receipt
         if idx + 1 < n and source[idx].get("role") == "assistant":
             call_msg = source[idx]
             ret_msg = source[idx + 1]
@@ -1335,7 +1889,7 @@ def normalize_egress_tool_pairs(messages: Sequence[Mapping[str, Any]]) -> list[d
                     if (
                         isinstance(p, Mapping)
                         and p.get("part_kind") == "tool-call"
-                        and p.get("tool_name") == "reply_to"
+                        and p.get("tool_name") == "reply"
                     ):
                         cid = str(p.get("tool_call_id") or "")
                         args = p.get("args") or {}
@@ -1343,8 +1897,8 @@ def normalize_egress_tool_pairs(messages: Sequence[Mapping[str, Any]]) -> list[d
                         if (
                             ret is not None
                             and isinstance(args, Mapping)
-                            and isinstance(args.get("channel_id"), str)
-                            and args["channel_id"].strip()
+                            and isinstance(args.get("source_id"), str)
+                            and args["source_id"].strip()
                             and isinstance(args.get("content"), str)
                             and _is_successful_egress_return(ret.get("content"))
                         ):
@@ -1353,7 +1907,7 @@ def normalize_egress_tool_pairs(messages: Sequence[Mapping[str, Any]]) -> list[d
                                 {
                                     "part_kind": "text",
                                     "content": (
-                                        f"@to: channel:{args['channel_id'].strip()}\n"
+                                        f"@to: {args['source_id'].strip()}\n"
                                         f"{args['content']}"
                                     ),
                                 }
@@ -1555,30 +2109,6 @@ class TieredCompaction:
         )
 
 
-def format_inbound_channel_message(
-    msg: ChannelMessage,
-    *,
-    fallback_budget_left: int | None = None,
-) -> str:
-    """Render a homogeneous ``ChannelMessage`` into the canonical model-facing inbound block."""
-    raw_budget = msg.metadata_json.get("budget_remaining")
-    budget_left: int | None = raw_budget if isinstance(raw_budget, int) else None
-    if budget_left is None and msg.from_kind != "user":
-        budget_left = fallback_budget_left
-    return format_inbound_message_block(
-        from_kind=msg.from_kind,
-        from_id=msg.from_id,
-        channel_id=msg.channel_id,
-        channel_seq=msg.seq,
-        text=msg.body_text,
-        message_id=msg.message_id,
-        to_members=msg.to_members,
-        reply_to=msg.reply_to,
-        attachments=msg.attachments_json,
-        budget_remaining=budget_left,
-    )
-
-
 def machine_handle_from_row(machine: Machine) -> MachineHandle:
     """Construct a ``MachineHandle`` from a persisted ``Machine`` ORM row."""
     ownership: MachineOwnershipMode = (
@@ -1726,66 +2256,33 @@ def format_machine_state_update(
     return "\n".join(lines)
 
 
-async def list_pending_inbox_deliveries(
-    session: AsyncSession,
-    thread_id: str,
-) -> list[InboxDelivery]:
-    """Return pending ``InboxDelivery`` rows for ``thread_id`` in FIFO order."""
-    stmt = (
-        select(InboxDelivery)
-        .where(
-            col(InboxDelivery.target_thread_id) == thread_id,
-            col(InboxDelivery.status) == "pending",
-        )
-        .order_by(
-            col(InboxDelivery.created_at).asc(),
-            col(InboxDelivery.delivery_id).asc(),
-        )
-    )
-    return list((await session.execute(stmt)).scalars().all())
-
-
-async def load_channel_messages_by_ids(
-    session: AsyncSession,
-    message_ids: Sequence[str],
-) -> list[ChannelMessage]:
-    """Load ``ChannelMessage`` rows matching ``message_ids`` ordered by ``seq`` ascending."""
-    if not message_ids:
-        return []
-    stmt = (
-        select(ChannelMessage)
-        .where(col(ChannelMessage.message_id).in_(list(message_ids)))
-        .order_by(col(ChannelMessage.seq).asc())
-    )
-    return list((await session.execute(stmt)).scalars().all())
-
-
 __all__ = [
+    "DEFAULT_REBUILD_TOOL_OUTPUT_MAX_CHARS",
     "DEFAULT_TIER1_EXCLUDE_TOOLS",
+    "FOLDED_TRAJECTORY_EVENT_TYPES",
     "SNAPSHOT_VERSION",
-    "TRANSCRIPT_EVENT_TYPES",
+    "TRAJECTORY_EVENT_TYPES",
     "CompactionResult",
     "ContinuableSnapshot",
-    "IngestDeliveriesResult",
+    "IngestBatchResult",
     "SummarizerFn",
     "ThreadRebuildResult",
     "TieredCompaction",
+    "TrajectoryProjectionResult",
     "build_machine_state_entries",
+    "build_thread_live_notification",
+    "claim_and_record_mid_run_steer",
+    "claim_and_record_next_batch",
     "clear_tool_results",
     "close_unresolved_tool_effects_interrupted",
     "compact_json",
     "compute_machine_state_digest",
     "estimate_messages_chars",
     "extract_plain_text",
-    "format_inbound_channel_message",
-    "format_inbound_message_block",
     "format_machine_state_update",
     "format_recovery_notice",
-    "ingest_inbox_deliveries",
     "is_provider_valid",
-    "list_pending_inbox_deliveries",
-    "load_channel_messages_by_ids",
-    "load_transcript_events",
+    "load_trajectory_events",
     "machine_handle_from_row",
     "make_interrupted_tool_return_part",
     "make_text_message",
@@ -1794,8 +2291,10 @@ __all__ = [
     "normalize_egress_tool_pairs",
     "normalize_message_alternation",
     "normalize_provider_family",
-    "project_transcript_event",
+    "project_trajectory_event",
+    "project_trajectory_events",
     "rebuild_context_from_thread",
+    "record_ingested_batch",
     "record_tool_effect_finished",
     "record_tool_effect_started",
     "render_replay_prompt_text",

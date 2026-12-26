@@ -1,4 +1,4 @@
-"""Authoritative SQLModel definitions for all 16 ``kaly_*`` PostgreSQL tables.
+"""Authoritative SQLModel definitions for all 18 ``kaly_*`` PostgreSQL tables.
 
 Invariants enforced by this schema (LD-2 / LD-3 / LD-4 / LD-5 / LD-6 / LD-7 / LD-11 / LD-12):
 - All timestamps are UTC ``TIMESTAMPTZ`` and all structured blobs are ``JSONB``.
@@ -6,19 +6,24 @@ Invariants enforced by this schema (LD-2 / LD-3 / LD-4 / LD-5 / LD-6 / LD-7 / LD
 - ``namespace`` is the sole isolation / tenant boundary; ``ResourceGroup`` is
   strictly a flat fate-sharing lifecycle and anti-loop credit identifier
   (no ``parent_resource_group_id``, never a permission boundary).
-- ``Channel`` and ``Thread`` are orthogonal ``M:N`` peers under flat
-  ``ResourceGroup``s (symmetric with ``Thread <-> Machine``):
+- ``Channel``, ``Switchboard`` (``Switchboard v1``), and ``Thread`` are peer
+  runtime primitives under flat ``ResourceGroup``s:
   - ``Channel`` is a pure homogeneous durable message bus (zero built-in
     system members, zero ``message_kind`` split, all messages visible to all
     members, structured ``to_members`` / ``reply_to`` addressing, ``stream_id``
     correlation, causal ``hop_count``, and persisted ``woken_members``).
-  - ``Thread`` is a standalone execution actor with ``0..N`` same-namespace
-    ``Channel`` memberships (``kaly_channel_members``) and ``0..N``
-    same-namespace ``Machine`` mounts (``kaly_thread_machines``); all Thread
-    reads and writes pass strictly through joined Channels.
-  - ``kaly_thread_events`` is the sole monotonic event and deterministic
-    context-rebuild transcript log (``transcript_input`` / ``transcript_output``)
-    backed by partial index ``ix_kaly_tev_thread_transcript_seq``.
+  - ``Switchboard v1`` (``kaly_switchboard_endpoints``,
+    ``kaly_switchboard_sources``, ``kaly_switchboard_inbox``) owns
+    ``source_id``-isolated duplex lines and self-contained ``Priority × Timeline``
+    inbound scheduling (``low | normal | high``, ``inbox_seq``, ``arrived_at``,
+    ``due_at``) with zero foreign keys to ``kaly_channel_messages``.
+  - ``Thread`` is a standalone execution actor plugging into one
+    ``SwitchboardEndpoint`` (``"thread:<thread_id>"``) and mounting ``0..N``
+    same-namespace ``Machine``s (``kaly_thread_machines``).
+  - ``kaly_thread_events`` is the faithful monotonic per-Thread execution
+    trajectory and control fact ledger (``input_ingested``, ``reply_committed``,
+    and lifecycle/step records), folded into ``kaly_thread_checkpoints`` via
+    ``last_folded_event_seq``.
   - ``kaly_member_callbacks`` and ``kaly_member_callback_deliveries`` back
     zero-delay Worker-driven signed HTTP webhooks for non-``thread`` members
     without storing signing secrets in PostgreSQL.
@@ -59,7 +64,13 @@ ChannelDispatchPolicy = Literal["targeted", "moderator", "broadcast"]
 ThreadStatus = Literal["idle", "running", "interrupted", "archived"]
 MountPermissions = Literal["rw", "ro"]
 ChannelMemberRole = Literal["member", "moderator", "observer"]
-DeliveryStatus = Literal["pending", "consumed", "withdrawn", "dropped"]
+ChannelWakePriority = Literal["normal", "high"]
+ChannelAmbientDelivery = Literal["context_on_wake", "low", "none"]
+SwitchboardEndpointStatus = Literal["active", "retired"]
+SwitchboardProtocolVersion = Literal["v1"]
+SwitchboardSinkKind = Literal["direct", "channel"]
+SwitchboardPriority = Literal["low", "normal", "high"]
+SwitchboardItemStatus = Literal["pending", "consumed", "withdrawn", "dropped"]
 ControlSignalKind = Literal["cancel", "compact", "revocation_check", "rebuild_context"]
 ControlSignalStatus = Literal["pending", "consumed", "expired"]
 CheckpointLocality = Literal["control_plane", "machine_local"]
@@ -89,7 +100,14 @@ VALID_SNAPSHOT_FIDELITIES: frozenset[str] = _literal_set(SnapshotFidelity)
 VALID_CHANNEL_DISPATCH_POLICIES: frozenset[str] = _literal_set(ChannelDispatchPolicy)
 VALID_MOUNT_PERMISSIONS: frozenset[str] = _literal_set(MountPermissions)
 VALID_CHANNEL_MEMBER_ROLES: frozenset[str] = _literal_set(ChannelMemberRole)
+VALID_CHANNEL_WAKE_PRIORITIES: frozenset[str] = _literal_set(ChannelWakePriority)
+VALID_CHANNEL_AMBIENT_DELIVERIES: frozenset[str] = _literal_set(ChannelAmbientDelivery)
 WRITABLE_CHANNEL_ROLES: frozenset[str] = frozenset({"member", "moderator"})
+VALID_SWITCHBOARD_ENDPOINT_STATUSES: frozenset[str] = _literal_set(SwitchboardEndpointStatus)
+VALID_SWITCHBOARD_PROTOCOL_VERSIONS: frozenset[str] = _literal_set(SwitchboardProtocolVersion)
+VALID_SWITCHBOARD_SINK_KINDS: frozenset[str] = _literal_set(SwitchboardSinkKind)
+VALID_SWITCHBOARD_PRIORITIES: frozenset[str] = _literal_set(SwitchboardPriority)
+VALID_SWITCHBOARD_ITEM_STATUSES: frozenset[str] = _literal_set(SwitchboardItemStatus)
 VALID_CONTROL_SIGNAL_KINDS: frozenset[str] = _literal_set(ControlSignalKind)
 VALID_CHECKPOINT_LOCALITIES: frozenset[str] = _literal_set(CheckpointLocality)
 VALID_HARNESS_TYPES: frozenset[str] = _literal_set(HarnessType)
@@ -503,6 +521,8 @@ class ChannelMember(SQLModel, table=True):
     __tablename__ = "kaly_channel_members"  # type: ignore[assignment]
     __table_args__ = (
         _in_check("role", ChannelMemberRole, "ck_kaly_cm_role"),
+        _in_check("wake_priority", ChannelWakePriority, "ck_kaly_cm_wake_priority"),
+        _in_check("ambient_delivery", ChannelAmbientDelivery, "ck_kaly_cm_ambient_delivery"),
         # Explicit `thread_id IS NOT NULL` guards against SQL three-valued logic
         # (a NULL `thread_id` would otherwise evaluate `thread_id = actor_id` to UNKNOWN
         # and satisfy CHECK when `actor_kind = 'thread'`).
@@ -552,6 +572,16 @@ class ChannelMember(SQLModel, table=True):
     auto_wake: bool = Field(
         default=False,
         sa_column=sa.Column(sa.Boolean, nullable=False, server_default=sa.text("false")),
+    )
+    wake_priority: str = Field(
+        default="normal",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'normal'")),
+    )
+    ambient_delivery: str = Field(
+        default="context_on_wake",
+        sa_column=sa.Column(
+            sa.Text, nullable=False, server_default=sa.text("'context_on_wake'")
+        ),
     )
     last_consumed_seq: int = Field(
         default=0,
@@ -662,58 +692,234 @@ class ChannelMessage(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# 8. kaly_inbox_deliveries
+# 8. kaly_switchboard_endpoints (Switchboard v1)
 # ---------------------------------------------------------------------------
 
 
-class InboxDelivery(SQLModel, table=True):
-    """Lightweight durable FIFO delivery queue pointing strictly to ChannelMessages."""
+class SwitchboardEndpoint(SQLModel, table=True):
+    """Standalone ``Switchboard v1`` consumer endpoint owning timeline & defer settings."""
 
-    __tablename__ = "kaly_inbox_deliveries"  # type: ignore[assignment]
+    __tablename__ = "kaly_switchboard_endpoints"  # type: ignore[assignment]
     __table_args__ = (
-        _in_check("status", DeliveryStatus, "ck_kaly_inbox_status"),
-        sa.Index(
-            "ix_kaly_inbox_thread_status_created",
-            "target_thread_id",
-            "status",
-            "created_at",
+        _in_check("status", SwitchboardEndpointStatus, "ck_kaly_swep_status"),
+        _in_check(
+            "protocol_version", SwitchboardProtocolVersion, "ck_kaly_swep_protocol_version"
         ),
-        sa.Index("ix_kaly_inbox_thread_msg", "target_thread_id", "channel_message_id"),
+        sa.CheckConstraint("last_inbox_seq >= 0", name="ck_kaly_swep_last_inbox_seq_nonneg"),
+        sa.CheckConstraint(
+            "max_consumed_inbox_seq >= 0", name="ck_kaly_swep_max_consumed_seq_nonneg"
+        ),
+        sa.CheckConstraint(
+            "low_max_defer_seconds IS NULL OR low_max_defer_seconds > 0",
+            name="ck_kaly_swep_low_max_defer_pos",
+        ),
+        sa.UniqueConstraint("consumer_kind", "consumer_id", name="uq_kaly_swep_consumer"),
+        sa.Index("ix_kaly_swep_rg_status", "resource_group_id", "status"),
     )
 
-    delivery_id: str = Field(sa_column=sa.Column(sa.Text, primary_key=True, nullable=False))
-    target_thread_id: str = Field(
+    endpoint_id: str = Field(sa_column=sa.Column(sa.Text, primary_key=True, nullable=False))
+    namespace: str = Field(
+        default="default",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'default'")),
+    )
+    resource_group_id: str = Field(
         sa_column=sa.Column(
             sa.Text,
-            sa.ForeignKey("kaly_threads.thread_id", ondelete="CASCADE"),
+            sa.ForeignKey("kaly_resource_groups.resource_group_id"),
             nullable=False,
         )
     )
-    channel_message_id: str = Field(
-        sa_column=sa.Column(
-            sa.Text,
-            sa.ForeignKey("kaly_channel_messages.message_id", ondelete="CASCADE"),
-            nullable=False,
-        )
-    )
+    consumer_kind: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
+    consumer_id: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
     status: str = Field(
-        default="pending",
-        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'pending'")),
+        default="active",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'active'")),
     )
-    drop_reason: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
+    protocol_version: str = Field(
+        default="v1",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'v1'")),
+    )
+    last_inbox_seq: int = Field(
+        default=0,
+        sa_column=sa.Column(sa.BigInteger, nullable=False, server_default=sa.text("0")),
+    )
+    max_consumed_inbox_seq: int = Field(
+        default=0,
+        sa_column=sa.Column(sa.BigInteger, nullable=False, server_default=sa.text("0")),
+    )
+    low_max_defer_seconds: int | None = Field(
+        default=None,
+        sa_column=sa.Column(sa.Integer, nullable=True),
+    )
     created_at: datetime = Field(
         default_factory=_utcnow,
         sa_column=sa.Column(
             sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
         ),
     )
+    updated_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=sa.Column(
+            sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
+    )
+    retired_at: datetime | None = Field(
+        default=None, sa_column=sa.Column(sa.DateTime(timezone=True), nullable=True)
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. kaly_switchboard_sources (Switchboard v1)
+# ---------------------------------------------------------------------------
+
+
+class SwitchboardSource(SQLModel, table=True):
+    """Bound ``source_id`` duplex communication line on a ``SwitchboardEndpoint``."""
+
+    __tablename__ = "kaly_switchboard_sources"  # type: ignore[assignment]
+    __table_args__ = (
+        _in_check("sink_kind", SwitchboardSinkKind, "ck_kaly_swsrc_sink_kind"),
+    )
+
+    endpoint_id: str = Field(
+        sa_column=sa.Column(
+            sa.Text,
+            sa.ForeignKey("kaly_switchboard_endpoints.endpoint_id", ondelete="CASCADE"),
+            primary_key=True,
+            nullable=False,
+        )
+    )
+    source_id: str = Field(sa_column=sa.Column(sa.Text, primary_key=True, nullable=False))
+    display_name: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
+    writable: bool = Field(
+        default=True,
+        sa_column=sa.Column(sa.Boolean, nullable=False, server_default=sa.text("true")),
+    )
+    coalesce_low: bool = Field(
+        default=True,
+        sa_column=sa.Column(sa.Boolean, nullable=False, server_default=sa.text("true")),
+    )
+    sink_kind: str = Field(
+        default="direct",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'direct'")),
+    )
+    sink_config_json: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=sa.Column(JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
+    )
+    created_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=sa.Column(
+            sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=sa.Column(
+            sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 10. kaly_switchboard_inbox (Switchboard v1)
+# ---------------------------------------------------------------------------
+
+
+class SwitchboardInboxItem(SQLModel, table=True):
+    """Self-contained ``Priority × Timeline`` inbound item owned by ``Switchboard v1``."""
+
+    __tablename__ = "kaly_switchboard_inbox"  # type: ignore[assignment]
+    __table_args__ = (
+        sa.CheckConstraint("inbox_seq > 0", name="ck_kaly_swinb_seq_pos"),
+        _in_check("priority", SwitchboardPriority, "ck_kaly_swinb_priority"),
+        _in_check("status", SwitchboardItemStatus, "ck_kaly_swinb_status"),
+        sa.UniqueConstraint("endpoint_id", "inbox_seq", name="uq_kaly_swinb_endpoint_seq"),
+        sa.Index(
+            "uq_kaly_swinb_endpoint_idem",
+            "endpoint_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=sa.text("idempotency_key IS NOT NULL"),
+        ),
+        sa.Index(
+            "ix_kaly_swinb_ext_msg",
+            "endpoint_id",
+            "external_message_id",
+            postgresql_where=sa.text("external_message_id IS NOT NULL"),
+        ),
+        sa.Index(
+            "ix_kaly_swinb_pending_src_seq",
+            "endpoint_id",
+            "source_id",
+            "inbox_seq",
+            postgresql_where=sa.text("status = 'pending'"),
+        ),
+        sa.Index(
+            "ix_kaly_swinb_pending_due",
+            "endpoint_id",
+            "due_at",
+            "inbox_seq",
+            postgresql_where=sa.text("status = 'pending'"),
+        ),
+    )
+
+    inbox_id: str = Field(sa_column=sa.Column(sa.Text, primary_key=True, nullable=False))
+    endpoint_id: str = Field(
+        sa_column=sa.Column(
+            sa.Text,
+            sa.ForeignKey("kaly_switchboard_endpoints.endpoint_id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+    inbox_seq: int = Field(sa_column=sa.Column(sa.BigInteger, nullable=False))
+    source_id: str = Field(sa_column=sa.Column(sa.Text, nullable=False))
+    priority: str = Field(
+        default="normal",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'normal'")),
+    )
+    arrived_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=sa.Column(
+            sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
+    )
+    due_at: datetime | None = Field(
+        default=None, sa_column=sa.Column(sa.DateTime(timezone=True), nullable=True)
+    )
+    status: str = Field(
+        default="pending",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'pending'")),
+    )
+    idempotency_key: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
+    external_message_id: str | None = Field(
+        default=None, sa_column=sa.Column(sa.Text, nullable=True)
+    )
+    sender_label: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
+    body_text: str = Field(
+        default="",
+        sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("''")),
+    )
+    attachments_json: list[dict[str, Any]] = Field(
+        default_factory=list,
+        sa_column=sa.Column(JSONB, nullable=False, server_default=sa.text("'[]'::jsonb")),
+    )
+    metadata_json: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=sa.Column(JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
+    )
+    sink_context_json: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=sa.Column(JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
+    )
+    drop_reason: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
     consumed_at: datetime | None = Field(
         default=None, sa_column=sa.Column(sa.DateTime(timezone=True), nullable=True)
     )
 
 
 # ---------------------------------------------------------------------------
-# 9. kaly_control_signals
+# 11. kaly_control_signals
 # ---------------------------------------------------------------------------
 
 
@@ -756,24 +962,18 @@ class ControlSignal(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# 10. kaly_thread_events
+# 12. kaly_thread_events
 # ---------------------------------------------------------------------------
 
 
 class ThreadEvent(SQLModel, table=True):
-    """Monotonic per-Thread execution observation, control fact, and transcript stream."""
+    """Faithful monotonic per-Thread execution trajectory and control fact stream."""
 
     __tablename__ = "kaly_thread_events"  # type: ignore[assignment]
     __table_args__ = (
         sa.CheckConstraint("seq > 0", name="ck_kaly_tev_seq_pos"),
         sa.UniqueConstraint("thread_id", "seq", name="uq_kaly_tev_thread_seq"),
         sa.Index("ix_kaly_tev_thread_turn", "thread_id", "turn_id"),
-        sa.Index(
-            "ix_kaly_tev_thread_transcript_seq",
-            "thread_id",
-            "seq",
-            postgresql_where=sa.text("event_type IN ('transcript_input', 'transcript_output')"),
-        ),
     )
 
     event_id: str = Field(sa_column=sa.Column(sa.Text, primary_key=True, nullable=False))
@@ -803,7 +1003,7 @@ class ThreadEvent(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# 11. kaly_thread_checkpoints
+# 13. kaly_thread_checkpoints
 # ---------------------------------------------------------------------------
 
 
@@ -817,8 +1017,8 @@ class ThreadCheckpoint(SQLModel, table=True):
         _in_check("harness_type", HarnessType, "ck_kaly_chk_harness_type"),
         _in_check("state", CheckpointState, "ck_kaly_chk_state"),
         sa.CheckConstraint(
-            "last_transcript_event_seq >= 0",
-            name="ck_kaly_chk_last_transcript_nonneg",
+            "last_folded_event_seq >= 0",
+            name="ck_kaly_chk_last_folded_seq_nonneg",
         ),
         sa.CheckConstraint(
             "(locality = 'control_plane' AND host_machine_id IS NULL) "
@@ -851,7 +1051,7 @@ class ThreadCheckpoint(SQLModel, table=True):
         sa_column=sa.Column(sa.Text, nullable=False, server_default=sa.text("'complete'")),
     )
     config_hash: str | None = Field(default=None, sa_column=sa.Column(sa.Text, nullable=True))
-    last_transcript_event_seq: int = Field(
+    last_folded_event_seq: int = Field(
         default=0,
         sa_column=sa.Column(sa.BigInteger, nullable=False, server_default=sa.text("0")),
     )
@@ -892,7 +1092,7 @@ class ThreadCheckpoint(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# 12. kaly_tool_effects
+# 14. kaly_tool_effects
 # ---------------------------------------------------------------------------
 
 
@@ -946,7 +1146,7 @@ class ToolEffect(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# 13. kaly_tombstones
+# 15. kaly_tombstones
 # ---------------------------------------------------------------------------
 
 
@@ -973,7 +1173,7 @@ class Tombstone(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# 14. kaly_snapshots
+# 16. kaly_snapshots
 # ---------------------------------------------------------------------------
 
 
@@ -1017,7 +1217,7 @@ class MachineSnapshot(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# 15. kaly_member_callbacks
+# 17. kaly_member_callbacks
 # ---------------------------------------------------------------------------
 
 
@@ -1060,7 +1260,7 @@ class MemberCallback(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
-# 16. kaly_member_callback_deliveries
+# 18. kaly_member_callback_deliveries
 # ---------------------------------------------------------------------------
 
 
@@ -1136,10 +1336,25 @@ class MemberCallbackDelivery(SQLModel, table=True):
 
 target_metadata = SQLModel.metadata
 
+def serialize_thread_event(event: ThreadEvent) -> dict[str, Any]:
+    """Serialize a persisted ``ThreadEvent`` for HTTP pagination and WebSocket streaming."""
+    return {
+        "event_id": event.event_id,
+        "thread_id": event.thread_id,
+        "seq": event.seq,
+        "turn_id": event.turn_id,
+        "causation_message_id": event.causation_message_id,
+        "event_type": event.event_type,
+        "payload": dict(event.payload_json),
+        "created_at": event.created_at.isoformat(),
+    }
+
+
 __all__ = [
+    "VALID_CHANNEL_AMBIENT_DELIVERIES",
     "VALID_CHANNEL_DISPATCH_POLICIES",
     "VALID_CHANNEL_MEMBER_ROLES",
-    "WRITABLE_CHANNEL_ROLES",
+    "VALID_CHANNEL_WAKE_PRIORITIES",
     "VALID_CHECKPOINT_LOCALITIES",
     "VALID_CHECKPOINT_STATES",
     "VALID_CONTROL_SIGNAL_KINDS",
@@ -1152,23 +1367,29 @@ __all__ = [
     "VALID_MEMBER_CALLBACK_TRIGGERS",
     "VALID_MOUNT_PERMISSIONS",
     "VALID_SNAPSHOT_FIDELITIES",
+    "VALID_SWITCHBOARD_ENDPOINT_STATUSES",
+    "VALID_SWITCHBOARD_ITEM_STATUSES",
+    "VALID_SWITCHBOARD_PRIORITIES",
+    "VALID_SWITCHBOARD_PROTOCOL_VERSIONS",
+    "VALID_SWITCHBOARD_SINK_KINDS",
     "VALID_TOMBSTONE_SCOPE_TYPES",
     "VALID_TOOL_EFFECT_STATUSES",
     "VALID_TOOL_IDEMPOTENCY_CLASSES",
+    "WRITABLE_CHANNEL_ROLES",
     "Channel",
+    "ChannelAmbientDelivery",
     "ChannelDispatchPolicy",
     "ChannelMember",
     "ChannelMemberRole",
     "ChannelMessage",
     "ChannelStatus",
+    "ChannelWakePriority",
     "CheckpointLocality",
     "CheckpointState",
     "ControlSignal",
     "ControlSignalKind",
     "ControlSignalStatus",
-    "DeliveryStatus",
     "HarnessType",
-    "InboxDelivery",
     "Machine",
     "MachineAccessMode",
     "MachineOwnershipMode",
@@ -1183,6 +1404,14 @@ __all__ = [
     "ResourceGroup",
     "ResourceGroupStatus",
     "SnapshotFidelity",
+    "SwitchboardEndpoint",
+    "SwitchboardEndpointStatus",
+    "SwitchboardInboxItem",
+    "SwitchboardItemStatus",
+    "SwitchboardPriority",
+    "SwitchboardProtocolVersion",
+    "SwitchboardSinkKind",
+    "SwitchboardSource",
     "Thread",
     "ThreadCheckpoint",
     "ThreadEvent",
@@ -1193,5 +1422,6 @@ __all__ = [
     "ToolEffect",
     "ToolEffectStatus",
     "ToolIdempotencyClass",
+    "serialize_thread_event",
     "target_metadata",
 ]

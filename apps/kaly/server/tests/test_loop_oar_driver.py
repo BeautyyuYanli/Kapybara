@@ -9,7 +9,7 @@ Covers Required Test Coverage #5 and Rework P1 #2/#3/#7:
 - Two-phase ``ToolEffect`` persistence + ``tool_call`` / ``tool_result`` events on
   OAR ``/mcp/runtime`` ``tools/call``, policy ``deny`` enforcement via MCP, and 2-mount
   ``remote_machine_exec`` policy exposure.
-- Concurrent mid-turn ``steer`` (consuming ``InboxDelivery`` & advancing
+- Concurrent mid-turn ``steer`` (consuming ``SwitchboardInboxItem`` & advancing
   ``ChannelMember.last_consumed_seq``), ``supports_mid_turn_steer=False``, pre-turn & mid-turn
   ``compact``, ``cancel(force)`` + ``input_dropped`` + ``egress_gate.abort_turn``,
   ``drain_event`` (``worker_draining``), ``interrupt`` (no partial commit + pending work
@@ -38,11 +38,11 @@ from typing import Any
 
 import httpx
 import pytest
+from sqlmodel import col, select
 
-from kaly.egress.gate import EgressGate
-from kaly.egress.router import ActorRef, DeliverInput, MessageContent, MessageRouter
+from kaly.egress.router import ActorRef, DeliverInput, MessageContent
 from kaly.gateway.machine_dispatch import UnconfiguredMachineCommandDispatcher
-from kaly.loop.checkpoint import ingest_inbox_deliveries
+from kaly.loop.checkpoint import claim_and_record_next_batch
 from kaly.loop.oar_driver import OarTurnDriver
 from kaly.loop.runner import ThreadLoopRunner
 from kaly.loop.tools import KalyRuntimeToolExecutor
@@ -72,9 +72,12 @@ from kaly.spi.protocols import AdmissionDeniedError, AdmissionRequest, Admission
 from kaly.spi.standalone import LocalFsArtifactStore
 from kaly.storage import repositories
 from kaly.storage.db import Database
+from kaly.storage.models import SwitchboardInboxItem
 from kaly.storage.redis import RedisClient, channel_stream_key, thread_control_key
 from kaly.transport.context import TUNNEL_SCOPE_KEY, TunnelContext
 from kaly.transport.reverse_h2 import ASGIApp, TunnelDialConfig
+
+from .conftest import make_switchboard_stack
 
 KAPY_DAEMON_GO_DIR = Path(__file__).resolve().parents[3] / "kapy" / "daemon"
 
@@ -213,6 +216,7 @@ class FakeControlClient:
         fail_after_prompt: bool = False,
         hold_until_abort: bool = False,
         hold_events_by_thread: Mapping[str, tuple[asyncio.Event, asyncio.Event]] | None = None,
+        prompt_gate: tuple[asyncio.Event, asyncio.Event] | None = None,
         follow_up_events: Sequence[OarEvent] = (),
         shared_state: dict[str, Any],
         oar_enabled: bool = True,
@@ -222,6 +226,7 @@ class FakeControlClient:
         self._fail_after_prompt = fail_after_prompt
         self._hold_until_abort = hold_until_abort
         self._hold_events_by_thread = dict(hold_events_by_thread or {})
+        self._prompt_gate = prompt_gate
         self._follow_up_events = list(follow_up_events)
         self._state = shared_state
         self._oar_enabled = oar_enabled
@@ -294,13 +299,19 @@ class FakeControlClient:
         )
 
     async def oar_prompt(self, session_id: str, payload: Mapping[str, Any]) -> bool:
+        self._state.setdefault("command_log", []).append("prompt")
         self._state.setdefault("prompts", []).append((session_id, dict(payload)))
         self._prompt_count[session_id] = self._prompt_count.get(session_id, 0) + 1
+        if self._prompt_gate is not None:
+            entered, release = self._prompt_gate
+            entered.set()
+            await release.wait()
         if session_id in self._prompt_received:
             self._prompt_received[session_id].set()
         return True
 
     async def oar_steer(self, session_id: str, payload: Mapping[str, Any]) -> bool:
+        self._state.setdefault("command_log", []).append("steer")
         self._state.setdefault("steers", []).append((session_id, dict(payload)))
         steer_ev = self._state.get("on_steer_event")
         if isinstance(steer_ev, asyncio.Event):
@@ -308,6 +319,7 @@ class FakeControlClient:
         return True
 
     async def oar_compact(self, session_id: str, payload: Mapping[str, Any] | None = None) -> bool:
+        self._state.setdefault("command_log", []).append("compact")
         self._state.setdefault("compacts", []).append((session_id, dict(payload or {})))
         compact_ev = self._state.get("on_compact_event")
         if isinstance(compact_ev, asyncio.Event):
@@ -488,10 +500,12 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
 
     shared_state: dict[str, Any] = {}
     h2_log: list[tuple[str, str]] = []
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    router = sb.router
+    egress = sb.egress_gate
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=artifact_store,
@@ -547,6 +561,7 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
 
     oar_driver = OarTurnDriver(
         database=pg_database,
+        switchboard=sb.switchboard,
         registry=registry,
         tool_executor=tool_executor,
         artifact_store=artifact_store,
@@ -567,6 +582,7 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
     runner = ThreadLoopRunner(
         database=pg_database,
         redis=redis_client,
+        switchboard=sb.switchboard,
         admission_guard=AdmissionGuard(_SimpleAdmission({"harness_type": "oar"})),
         model_gateway=_DummyModelGateway(),
         egress_gate=egress,
@@ -664,6 +680,7 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
         # Cleanup still runs in finally even when OAR stream raises mid-turn!
         oar_driver_err = OarTurnDriver(
             database=pg_database,
+            switchboard=sb.switchboard,
             registry=registry,
             tool_executor=tool_executor,
             artifact_store=artifact_store,
@@ -678,6 +695,7 @@ async def test_oar_concurrent_tunnel_isolation_hot_resume_and_error_cleanup(
         runner_err = ThreadLoopRunner(
             database=pg_database,
             redis=redis_client,
+            switchboard=sb.switchboard,
             admission_guard=AdmissionGuard(_SimpleAdmission({"harness_type": "oar"})),
             model_gateway=_DummyModelGateway(),
             egress_gate=egress,
@@ -771,10 +789,12 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         )
         await session.commit()
 
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    router = sb.router
+    egress = sb.egress_gate
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=artifact_store,
@@ -785,14 +805,17 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         *,
         admit: _SimpleAdmission | None = None,
         max_egress_retries: int = 2,
+        db_control_poll_interval_seconds: float = 1.0,
     ) -> tuple[ThreadLoopRunner, OarTurnDriver]:
         h2_log: list[tuple[str, str]] = []
         drv = OarTurnDriver(
             database=pg_database,
+            switchboard=sb.switchboard,
             registry=registry,
             tool_executor=tool_executor,
             artifact_store=artifact_store,
             redis=redis_client,
+            db_control_poll_interval_seconds=db_control_poll_interval_seconds,
             control_client_factory=client_factory,
             tunnel_client_factory=lambda cfg, app, ctx: FakeTunnelClient(  # type: ignore[arg-type,return-value]
                 cfg, app, ctx, h2_log
@@ -802,6 +825,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         rnr = ThreadLoopRunner(
             database=pg_database,
             redis=redis_client,
+            switchboard=sb.switchboard,
             admission_guard=AdmissionGuard(admit or _SimpleAdmission({"harness_type": "oar"})),
             model_gateway=_DummyModelGateway(),
             egress_gate=egress,
@@ -886,7 +910,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
             await asyncio.wait_for(st_ctrl["stream_ready_event"].wait(), timeout=5.0)
             await _wait_for_control_sub(redis_client, th.thread_id)
 
-            # Mid-turn steer message -> InboxDelivery consumed & forwarded to oar_steer!
+            # High-priority mid-turn steer message -> consumed & forwarded to oar_steer!
             async with pg_database.session() as s:
                 steer_dlv = await router.deliver(
                     s,
@@ -895,6 +919,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                         from_actor=ActorRef(kind="user", id="user_1"),
                         to=(f"thread:{th.thread_id}",),
                         content=MessageContent(text="OAR_STEER_MESSAGE_BODY"),
+                        priority_hint="high",
                     ),
                 )
                 steer_seq = steer_dlv.message.seq
@@ -1003,8 +1028,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
             assert not any(
                 e.event_type == "input_dropped" and e.turn_id == out_coop.turn_id for e in evs_cp
             )
-            await repositories.drop_pending_deliveries(
-                s, thread_id=th.thread_id, drop_reason="test_cleanup"
+            await sb.switchboard.drop_pending_items(
+                s, f"thread:{th.thread_id}", drop_reason="test_cleanup"
             )
             th_cp.has_pending_work = False
             await s.commit()
@@ -1043,8 +1068,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
             await s.commit()
         await drv_dr.aclose()
 
-        # D. Mid-turn steer in OAR propagates BOTH turn_min_hop_count and
-        #    trigger_messages_by_channel into final EgressGate commit (P2-4 & P1-5 #3).
+        # D. Mid-turn steer in OAR propagates BOTH hop_count and user trigger sink_context
+        #    into final SwitchboardEgressGate commit.
         async with pg_database.session() as s:
             await repositories.upsert_channel_member(
                 s,
@@ -1053,6 +1078,14 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                 actor_id="oar_peer_bot",
                 role="member",
                 auto_wake=True,
+            )
+            await repositories.upsert_channel_member(
+                s,
+                channel_id=ch.channel_id,
+                actor_kind="thread",
+                actor_id=th.thread_id,
+                role="member",
+                wake_priority="high",
             )
             await s.commit()
 
@@ -1133,7 +1166,9 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         await asyncio.wait_for(st_steer["on_steer_event"].wait(), timeout=5.0)
 
         _, active_meta_d1 = next(iter(drv_steer._active_turns.items()))
-        assert active_meta_d1.state.min_hop_count == 6
+        assert any(
+            x.get("hop_count") == 5 for x in active_meta_d1.state.all_sink_contexts
+        )
         steer_release.set()
         out_steer = await asyncio.wait_for(task_steer, timeout=5.0)
         assert out_steer.status == "completed"
@@ -1147,7 +1182,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
             assert committed_oar.hop_count == 6
             assert committed_oar.reply_to == user_steer_dlv.message.message_id
 
-        # D2: Live /mcp/runtime `reply_to` tool call mid-turn after steer receives updated
+        # D2: Live /mcp/runtime `reply` tool call mid-turn after steer receives updated
         # `min_hop_count=6` via `_ToolEffectRecordingExecutor`!
         steer_entered.clear()
         steer_release.clear()
@@ -1180,7 +1215,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                     channel_id=ch.channel_id,
                     from_actor=ActorRef(kind="bot", id="oar_peer_bot"),
                     to=(f"thread:{th.thread_id}",),
-                    content=MessageContent(text="Escalated steer for MCP reply_to"),
+                    content=MessageContent(text="Escalated steer for MCP reply"),
                     min_hop_count=5,
                 ),
             )
@@ -1189,7 +1224,9 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         await asyncio.wait_for(st_steer["on_steer_event"].wait(), timeout=5.0)
 
         active_tid, active_meta = next(iter(drv_steer._active_turns.items()))
-        assert active_meta.state.min_hop_count == 6
+        assert any(
+            x.get("hop_count") == 5 for x in active_meta.state.all_sink_contexts
+        )
         mcp_reply = await drv_steer._recording_executor.call_tool(
             TunnelContext(
                 tunnel_id=active_tid,
@@ -1199,19 +1236,224 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                 machine_id=mc.machine_id,
                 turn_id="turn_oar_d2_mcp",
                 fencing_token=c_d2[0].fencing_token,
-                min_hop_count=2,
             ),
-            "reply_to",
-            {"channel_id": ch.channel_id, "content": "OAR MCP reply after steer"},
+            "reply",
+            {"source_id": f"channel:{ch.channel_id}", "content": "OAR MCP reply after steer"},
         )
         assert mcp_reply["delivered"] is True
         async with pg_database.session() as s:
-            mcp_msg = await repositories.get_channel_message(s, mcp_reply["message_id"])
+            mcp_msg = await repositories.get_channel_message(
+                s, str(mcp_reply["external_message_id"])
+            )
             assert mcp_msg is not None and mcp_msg.hop_count == 6
         steer_release.set()
         out_d2 = await asyncio.wait_for(task_d2, timeout=5.0)
         assert out_d2.status == "completed"
         await drv_steer.aclose()
+
+        # D3: DB fallback mid-run steer when redis=None (no Redis Pub/Sub nudge at all!).
+        steer_entered.clear()
+        steer_release.clear()
+        st_db_steer: dict[str, Any] = {"on_steer_event": asyncio.Event()}
+        h2_log_nr: list[tuple[str, str]] = []
+        stack_no_redis = make_switchboard_stack(None)
+        tool_exec_nr = KalyRuntimeToolExecutor(
+            database=pg_database,
+            switchboard=stack_no_redis.switchboard,
+            egress_gate=stack_no_redis.egress_gate,
+            machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
+            artifact_store=artifact_store,
+            redis=None,
+        )
+        drv_nr = OarTurnDriver(
+            database=pg_database,
+            switchboard=stack_no_redis.switchboard,
+            registry=registry,
+            tool_executor=tool_exec_nr,
+            artifact_store=artifact_store,
+            redis=None,
+            db_control_poll_interval_seconds=0.02,
+            control_client_factory=lambda _ep: FakeControlClient(  # type: ignore[arg-type,return-value]
+                default_events=[
+                    OarEvent(
+                        seq=1,
+                        event_type="text_delta",
+                        data={"text": f"@to: channel:{ch.channel_id}\nDB-fallback steered reply"},
+                        raw_data="{}",
+                    ),
+                    OarEvent(
+                        seq=2,
+                        event_type="turn_ended",
+                        data={"usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}},
+                        raw_data="{}",
+                    ),
+                ],
+                hold_events_by_thread={th.thread_id: (steer_entered, steer_release)},
+                shared_state=st_db_steer,
+            ),
+            tunnel_client_factory=lambda cfg, app, ctx: FakeTunnelClient(  # type: ignore[arg-type,return-value]
+                cfg, app, ctx, h2_log_nr
+            ),
+        )
+        rnr_nr = ThreadLoopRunner(
+            database=pg_database,
+            redis=None,
+            switchboard=stack_no_redis.switchboard,
+            admission_guard=AdmissionGuard(_SimpleAdmission({"harness_type": "oar"})),
+            model_gateway=_DummyModelGateway(),
+            egress_gate=stack_no_redis.egress_gate,
+            tool_executor=tool_exec_nr,
+            oar_driver=drv_nr,
+        )
+        try:
+            async with pg_database.session() as s:
+                await stack_no_redis.router.deliver(
+                    s,
+                    DeliverInput(
+                        channel_id=ch.channel_id,
+                        from_actor=ActorRef(kind="bot", id="oar_peer_bot"),
+                        to=(f"thread:{th.thread_id}",),
+                        content=MessageContent(text="Start OAR without Redis"),
+                        min_hop_count=1,
+                    ),
+                )
+                await s.commit()
+            async with pg_database.session() as s:
+                c_d3 = await repositories.claim_pending_threads(
+                    s, worker_id="wk_oar_steer_nr", batch_size=1, lease_ttl_seconds=30
+                )
+                await s.commit()
+            task_d3 = asyncio.create_task(rnr_nr.run_turn(th.thread_id, c_d3[0].fencing_token))
+            await asyncio.wait_for(steer_entered.wait(), timeout=5.0)
+
+            # Enqueue high-priority steer purely in PostgreSQL (zero Redis publish!).
+            async with pg_database.session() as s:
+                user_nr_steer = await stack_no_redis.router.deliver(
+                    s,
+                    DeliverInput(
+                        channel_id=ch.channel_id,
+                        from_actor=ActorRef(kind="user", id="user_1"),
+                        to=(f"thread:{th.thread_id}",),
+                        content=MessageContent(text="DB fallback mid-run steer!"),
+                        priority_hint="high",
+                    ),
+                )
+                await s.commit()
+
+            await asyncio.wait_for(st_db_steer["on_steer_event"].wait(), timeout=5.0)
+            assert any("DB fallback mid-run steer!" in str(x) for x in st_db_steer["steers"])
+            steer_release.set()
+            out_d3 = await asyncio.wait_for(task_d3, timeout=5.0)
+            assert out_d3.status == "completed"
+            assert out_d3.committed_message_id is not None
+            async with pg_database.session() as s:
+                msg_d3 = await repositories.get_channel_message(s, out_d3.committed_message_id)
+                assert msg_d3 is not None
+                assert msg_d3.reply_to == user_nr_steer.message.message_id
+        finally:
+            await drv_nr.aclose()
+            await tool_exec_nr.aclose()
+
+        # D4: Startup-race `high` item pending BEFORE td.oar_prompt completes must be steered
+        # strictly AFTER oar_prompt (recorded daemon command order == ["prompt", "steer"]).
+        prompt_entered_d4 = asyncio.Event()
+        prompt_release_d4 = asyncio.Event()
+        stream_entered_d4 = asyncio.Event()
+        stream_release_d4 = asyncio.Event()
+        st_d4: dict[str, Any] = {"on_steer_event": asyncio.Event()}
+        rnr_d4, drv_d4 = _make_oar_runner(
+            lambda _ep: FakeControlClient(
+                default_events=[
+                    OarEvent(
+                        seq=1,
+                        event_type="text_delta",
+                        data={"text": f"@to: channel:{ch.channel_id}\nPrompt-ordered reply"},
+                        raw_data="{}",
+                    ),
+                    OarEvent(
+                        seq=2,
+                        event_type="turn_ended",
+                        data={"usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}},
+                        raw_data="{}",
+                    ),
+                ],
+                prompt_gate=(prompt_entered_d4, prompt_release_d4),
+                hold_events_by_thread={th.thread_id: (stream_entered_d4, stream_release_d4)},
+                shared_state=st_d4,
+            ),
+            db_control_poll_interval_seconds=0.02,
+        )
+        try:
+            async with pg_database.session() as s:
+                await router.deliver(
+                    s,
+                    DeliverInput(
+                        channel_id=ch.channel_id,
+                        from_actor=ActorRef(kind="bot", id="oar_peer_bot"),
+                        to=(f"thread:{th.thread_id}",),
+                        content=MessageContent(text="Initial wake before prompt gate"),
+                        min_hop_count=1,
+                    ),
+                )
+                await s.commit()
+            async with pg_database.session() as s:
+                c_d4 = await repositories.claim_pending_threads(
+                    s, worker_id="wk_oar_d4", batch_size=1, lease_ttl_seconds=30
+                )
+                await s.commit()
+            task_d4 = asyncio.create_task(rnr_d4.run_turn(th.thread_id, c_d4[0].fencing_token))
+            await asyncio.wait_for(prompt_entered_d4.wait(), timeout=5.0)
+            await _wait_for_control_sub(redis_client, th.thread_id)
+
+            # Enqueue a `high` steer item + Redis steer nudge WHILE td.oar_prompt is in flight!
+            async with pg_database.session() as s:
+                race_dlv = await router.deliver(
+                    s,
+                    DeliverInput(
+                        channel_id=ch.channel_id,
+                        from_actor=ActorRef(kind="user", id="user_1"),
+                        to=(f"thread:{th.thread_id}",),
+                        content=MessageContent(text="STARTUP_RACE_HIGH_STEER"),
+                        priority_hint="high",
+                    ),
+                )
+                race_inb_id = race_dlv.deliveries[0].inbox_id
+                await s.commit()
+            await router.publish_notifications(race_dlv)
+
+            # Let multiple DB poll ticks pass while oar_prompt has not yet completed:
+            # zero oar_steer calls may fire before oar_prompt completes!
+            await asyncio.sleep(0.06)
+            assert st_d4["command_log"] == ["prompt"]
+            assert "steers" not in st_d4
+            async with pg_database.session() as s:
+                inb_before = await s.get(SwitchboardInboxItem, race_inb_id)
+                assert inb_before is not None and inb_before.status == "pending"
+
+            # Completing oar_prompt arms prompt_dispatched -> startup-race steer fires immediately!
+            prompt_release_d4.set()
+            await asyncio.wait_for(st_d4["on_steer_event"].wait(), timeout=5.0)
+            assert st_d4["command_log"] == ["prompt", "steer"]
+            steers_d4 = st_d4.get("steers") or []
+            assert any("STARTUP_RACE_HIGH_STEER" in str(x) for x in steers_d4)
+
+            stream_release_d4.set()
+            out_d4 = await asyncio.wait_for(task_d4, timeout=5.0)
+            assert out_d4.status == "completed"
+        finally:
+            await drv_d4.aclose()
+
+        # Reset wake_priority back to normal for subsequent sections.
+        async with pg_database.session() as s:
+            await repositories.upsert_channel_member(
+                s,
+                channel_id=ch.channel_id,
+                actor_kind="thread",
+                actor_id=th.thread_id,
+                role="member",
+                wake_priority="normal",
+            )
+            await s.commit()
 
         # E. Runner crash (session_closed with exit_code=1) -> failed, no partial commit!
         st_cr: dict[str, Any] = {}
@@ -1264,7 +1506,7 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
 
         # G. Standalone pre-turn compact (supports_compact=True awaits SSE before delete;
         # supports_compact=False returns cleanly with zero prompt/compact calls) AND
-        # non-vacuous supports_mid_turn_steer=False (pending InboxDelivery remains pending).
+        # non-vacuous supports_mid_turn_steer=False (pending SwitchboardInboxItem stays pending).
         async with pg_database.session() as s:
             await repositories.update_thread(
                 s,
@@ -1344,8 +1586,8 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         assert st_nc.get("prompts") is None
         await drv_nc.aclose()
 
-        # G3. supports_mid_turn_steer=False with a real when="now" InboxDelivery + text payload:
-        # neither oar_steer is called nor is the pending InboxDelivery consumed!
+        # G3. supports_mid_turn_steer=False with a real high-priority SwitchboardInboxItem:
+        # neither oar_steer is called nor is the pending SwitchboardInboxItem consumed!
         st_ns: dict[str, Any] = {"stream_ready_event": asyncio.Event()}
         rnr_ns, drv_ns = _make_oar_runner(
             lambda _ep: FakeControlClient(
@@ -1364,9 +1606,10 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
                     from_actor=ActorRef(kind="user", id="user_1"),
                     to=(f"thread:{th.thread_id}",),
                     content=MessageContent(text="MUST_REMAIN_PENDING_NO_STEER"),
+                    priority_hint="high",
                 ),
             )
-            ns_dlv_id = ns_dlv.deliveries[0].delivery_id
+            ns_dlv_id = ns_dlv.deliveries[0].inbox_id
             await s.commit()
         await router.publish_notifications(ns_dlv)
         await redis_client.publish_thread_control(
@@ -1380,18 +1623,128 @@ async def test_oar_controls_steer_compact_cancel_drain_interrupt_crash_revoke_an
         await asyncio.wait_for(task_ns, timeout=5.0)
         assert st_ns.get("steers") is None
         async with pg_database.session() as s:
-            from kaly.loop.checkpoint import list_pending_inbox_deliveries
-
-            still_pending = await list_pending_inbox_deliveries(s, th.thread_id)
-            assert any(d.delivery_id == ns_dlv_id and d.status == "pending" for d in still_pending)
-            await repositories.drop_pending_deliveries(
-                s, thread_id=th.thread_id, drop_reason="test_cleanup"
+            still_pending = (
+                (
+                    await s.execute(
+                        select(SwitchboardInboxItem).where(
+                            col(SwitchboardInboxItem.endpoint_id) == f"thread:{th.thread_id}",
+                            col(SwitchboardInboxItem.status) == "pending",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert any(d.inbox_id == ns_dlv_id and d.status == "pending" for d in still_pending)
+            await sb.switchboard.drop_pending_items(
+                s, f"thread:{th.thread_id}", drop_reason="test_cleanup"
             )
             th_ns = await repositories.get_thread(s, th.thread_id)
             assert th_ns is not None
             th_ns.has_pending_work = False
             await s.commit()
         await drv_ns.aclose()
+
+        # G4. Standalone compact with supports_mid_turn_steer=True & supports_compact=True:
+        # a `high` inbox item arriving during standalone compact MUST NOT be consumed or steered,
+        # must emit zero `input_ingested` events for the compact turn, and must leave
+        # `has_pending_work=True` on lease release so the next full turn handles it!
+        async with pg_database.session() as s:
+            await repositories.update_thread(
+                s,
+                th.thread_id,
+                harness_config={
+                    "type": "oar",
+                    "oar_runtime": "claude-code",
+                    "capabilities": {"supports_mid_turn_steer": True, "supports_compact": True},
+                },
+            )
+            await repositories.create_control_signal(
+                s, thread_id=th.thread_id, kind="compact", wake_thread=True
+            )
+            await s.commit()
+        compact_entered_g4 = asyncio.Event()
+        compact_release_g4 = asyncio.Event()
+        st_g4: dict[str, Any] = {}
+        rnr_g4, drv_g4 = _make_oar_runner(
+            lambda _ep: FakeControlClient(
+                default_events=[
+                    OarEvent(
+                        seq=1,
+                        event_type="context_compacted",
+                        data={"harness_session_id": "hs_compacted_g4"},
+                        raw_data="{}",
+                    )
+                ],
+                hold_events_by_thread={th.thread_id: (compact_entered_g4, compact_release_g4)},
+                shared_state=st_g4,
+            ),
+            db_control_poll_interval_seconds=0.02,
+        )
+        try:
+            async with pg_database.session() as s:
+                claimed_g4 = await repositories.claim_pending_threads(
+                    s, worker_id="wk_g4_cmp", batch_size=1, lease_ttl_seconds=30
+                )
+                await s.commit()
+            assert [t.thread_id for t in claimed_g4] == [th.thread_id]
+            task_g4 = asyncio.create_task(
+                rnr_g4.run_turn(th.thread_id, claimed_g4[0].fencing_token)
+            )
+            await asyncio.wait_for(compact_entered_g4.wait(), timeout=5.0)
+            await _wait_for_control_sub(redis_client, th.thread_id)
+
+            # Deliver a `high` inbox item + Redis steer nudge during standalone compact!
+            async with pg_database.session() as s:
+                g4_dlv = await router.deliver(
+                    s,
+                    DeliverInput(
+                        channel_id=ch.channel_id,
+                        from_actor=ActorRef(kind="user", id="user_1"),
+                        to=(f"thread:{th.thread_id}",),
+                        content=MessageContent(text="HIGH_DURING_STANDALONE_COMPACT"),
+                        priority_hint="high",
+                    ),
+                )
+                g4_inb_id = g4_dlv.deliveries[0].inbox_id
+                await s.commit()
+            await router.publish_notifications(g4_dlv)
+            await redis_client.publish_thread_control(
+                th.thread_id, {"type": "steer", "text": "IGNORED_DURING_STANDALONE_COMPACT"}
+            )
+            # Wait across multiple DB fallback poll ticks before completing compaction.
+            await asyncio.sleep(0.06)
+            compact_release_g4.set()
+
+            out_g4 = await asyncio.wait_for(task_g4, timeout=5.0)
+            assert out_g4.status == "completed"
+            assert st_g4["command_log"] == ["compact"]
+            assert st_g4.get("steers") is None
+            assert st_g4.get("prompts") is None
+
+            async with pg_database.session() as s:
+                inb_g4 = await s.get(SwitchboardInboxItem, g4_inb_id)
+                assert inb_g4 is not None and inb_g4.status == "pending"
+                evs_g4 = await repositories.list_thread_events(
+                    s, th.thread_id, after_seq=0, limit=200
+                )
+                assert not any(
+                    e.event_type == "input_ingested" and e.turn_id == out_g4.turn_id
+                    for e in evs_g4
+                )
+                th_g4 = await repositories.get_thread(s, th.thread_id)
+                assert th_g4 is not None
+                assert th_g4.status == "idle"
+                assert th_g4.has_pending_work is True
+
+                # Clean up pending item for section H.
+                await sb.switchboard.drop_pending_items(
+                    s, f"thread:{th.thread_id}", drop_reason="test_cleanup"
+                )
+                th_g4.has_pending_work = False
+                await s.commit()
+        finally:
+            await drv_g4.aclose()
 
         # H. VIOLATION_HOLD recovery (unauthorized @to target -> second prompt -> DONE) & exhaust.
         st_v1: dict[str, Any] = {}
@@ -1534,10 +1887,12 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
                 "truncated": False,
             }
 
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    router = sb.router
+    egress = sb.egress_gate
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=_RemoteExecDispatcher(),
         artifact_store=artifact_store,
@@ -1575,6 +1930,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
 
     oar_driver = OarTurnDriver(
         database=pg_database,
+        switchboard=sb.switchboard,
         registry=registry,
         tool_executor=tool_executor,
         artifact_store=artifact_store,
@@ -1603,6 +1959,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
     runner = ThreadLoopRunner(
         database=pg_database,
         redis=redis_client,
+        switchboard=sb.switchboard,
         admission_guard=AdmissionGuard(_DynamicAdmission()),
         model_gateway=dummy_gw,
         egress_gate=egress,
@@ -1763,7 +2120,7 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
 
         # 5. Live /mcp/runtime verification inside an active FakeTunnelClient turn (no private
         #    _active_turns injection): verifies ToolEffect, tool_call/tool_result ThreadEvents
-        #    with source="runtime_mcp", binary deny policy, and 2-mount remote_machine_exec.
+        #    with origin="runtime_mcp", binary deny policy, and 2-mount remote_machine_exec.
         async with pg_database.session() as s:
             await repositories.mount_machine(
                 s,
@@ -1871,14 +2228,13 @@ async def test_oar_machine_lost_rebuild_idle_rebuild_and_mcp_tool_effect_and_rem
             assert any(
                 e.event_type == "tool_call"
                 and e.turn_id == out_mcp.turn_id
-                and e.payload_json.get("source") == "runtime_mcp"
+                and e.payload_json.get("origin") == "runtime_mcp"
                 and e.payload_json.get("tool_name") == "remote_machine_exec"
                 for e in evs_mcp
             )
             assert any(
                 e.event_type == "tool_result"
                 and e.turn_id == out_mcp.turn_id
-                and e.payload_json.get("source") == "runtime_mcp"
                 and e.payload_json.get("tool_name") == "remote_machine_exec"
                 and e.payload_json.get("status") == "completed"
                 for e in evs_mcp
@@ -2065,27 +2421,24 @@ for raw_line in sys.stdin:
             {"protocolVersion": "2025-03-26", "clientInfo": {"name": "e2e-oar", "version": "1"}},
             1,
         )
-        joined_res, _ = call_runtime_mcp(
+        sources_res, _ = call_runtime_mcp(
             "tools/call",
-            {"name": "list_joined_channels", "arguments": {}},
+            {"name": "list_sources", "arguments": {}},
             2,
             session_id=mcp_sid,
         )
-        joined_data = json.loads(
-            joined_res.get("result", {}).get("content", [{}])[0].get("text", "{}")
-        )
-        first_cid = joined_data["channels"][0]["channel_id"]
-        tool_res, _ = call_runtime_mcp(
+        sources_payload = sources_res.get("result", {}).get("content", [{}])[0].get("text", "")
+        machines_res, _ = call_runtime_mcp(
             "tools/call",
-            {"name": "list_channel_members", "arguments": {"channel_id": first_cid}},
+            {"name": "list_attached_machines", "arguments": {}},
             3,
             session_id=mcp_sid,
         )
-        member_payload = tool_res.get("result", {}).get("content", [{}])[0].get("text", "")
+        machines_payload = machines_res.get("result", {}).get("content", [{}])[0].get("text", "")
         emit(
             {
                 "type": "text_delta",
-                "text": f"MCP_OK:{member_payload}",
+                "text": f"MCP_OK:{sources_payload}|{machines_payload}",
                 "harness_session_id": "real_go_hs_1",
             }
         )
@@ -2165,16 +2518,19 @@ for raw_line in sys.stdin:
                 )
                 await session.commit()
 
-            router = MessageRouter(redis_client)
-            egress = EgressGate(router=router, redis=redis_client)
+            sb = make_switchboard_stack(redis_client)
+            router = sb.router
+            egress = sb.egress_gate
             tool_executor = KalyRuntimeToolExecutor(
                 database=pg_database,
+                switchboard=sb.switchboard,
                 egress_gate=egress,
                 machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
                 artifact_store=artifact_store,
             )
             oar_driver = OarTurnDriver(
                 database=pg_database,
+                switchboard=sb.switchboard,
                 registry=registry,
                 tool_executor=tool_executor,
                 artifact_store=artifact_store,
@@ -2183,6 +2539,7 @@ for raw_line in sys.stdin:
             runner = ThreadLoopRunner(
                 database=pg_database,
                 redis=redis_client,
+                switchboard=sb.switchboard,
                 admission_guard=AdmissionGuard(_SimpleAdmission({"harness_type": "oar"})),
                 model_gateway=_DummyModelGateway(),
                 egress_gate=egress,
@@ -2223,7 +2580,8 @@ for raw_line in sys.stdin:
                 replies = [m for m in msgs if m.from_id == th.thread_id]
                 assert len(replies) == 1
                 assert replies[0].body_text.startswith("MCP_OK:")
-                assert th.thread_id in replies[0].body_text
+                assert f"channel:{ch.channel_id}" in replies[0].body_text
+                assert mc.machine_id in replies[0].body_text
 
                 ckpt = await repositories.get_latest_checkpoint(session, th.thread_id)
                 assert ckpt is not None
@@ -2232,10 +2590,10 @@ for raw_line in sys.stdin:
                 assert ckpt.host_machine_id == mc.machine_id
 
                 # Verify real Reverse-H2 /mcp/runtime call persisted two-phase ToolEffect AND
-                # tool_call / tool_result ThreadEvents with source="runtime_mcp"!
+                # tool_call / tool_result ThreadEvents with origin="runtime_mcp"!
                 effects = await repositories.list_tool_effects(session, th.thread_id)
                 assert any(
-                    e.tool_name == "list_channel_members" and e.status == "completed"
+                    e.tool_name == "list_sources" and e.status == "completed"
                     for e in effects
                 )
                 go_evs = await repositories.list_thread_events(
@@ -2243,14 +2601,13 @@ for raw_line in sys.stdin:
                 )
                 assert any(
                     e.event_type == "tool_call"
-                    and e.payload_json.get("source") == "runtime_mcp"
-                    and e.payload_json.get("tool_name") == "list_channel_members"
+                    and e.payload_json.get("origin") == "runtime_mcp"
+                    and e.payload_json.get("tool_name") == "list_sources"
                     for e in go_evs
                 )
                 assert any(
                     e.event_type == "tool_result"
-                    and e.payload_json.get("source") == "runtime_mcp"
-                    and e.payload_json.get("tool_name") == "list_channel_members"
+                    and e.payload_json.get("tool_name") == "list_sources"
                     and e.payload_json.get("status") == "completed"
                     for e in go_evs
                 )
@@ -2284,10 +2641,12 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
     registry.register(fake_backend)
     artifact_store = LocalFsArtifactStore(data_dir=tmp_path / "oar_edge_art")
 
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    router = sb.router
+    egress = sb.egress_gate
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=artifact_store,
@@ -2387,6 +2746,7 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
 
     oar_driver = OarTurnDriver(
         database=pg_database,
+        switchboard=sb.switchboard,
         registry=registry,
         tool_executor=tool_executor,
         artifact_store=artifact_store,
@@ -2397,6 +2757,7 @@ async def test_oar_disabled_capabilities_fail_closed_tool_effect_compact_and_hos
     runner = ThreadLoopRunner(
         database=pg_database,
         redis=redis_client,
+        switchboard=sb.switchboard,
         admission_guard=AdmissionGuard(
             _SimpleAdmission(
                 {
@@ -2741,32 +3102,37 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
     runtime.get_control_endpoint = _custom_get_control_endpoint  # type: ignore[method-assign]
     registry = MachineBackendRegistry(opensol_runtime=runtime)
 
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    router = sb.router
+    egress = sb.egress_gate
     orig_abort_turn = egress.abort_turn
 
     turn_failed_seen_before_abort: list[tuple[str, str, bool]] = []
 
     async def _spy_abort_turn(
-        thread_id: str, turn_id: str, reason: str = "aborted"
+        endpoint_id: str,
+        stream_id: str,
+        reason: str = "aborted",
     ) -> Any:
         # P2-7: Verify turn_failed ThreadEvent is ALREADY committed in PG BEFORE abort_turn runs!
+        thread_id = endpoint_id.removeprefix("thread:")
         async with pg_database.session() as spy_s:
             spy_events = await repositories.list_thread_events(spy_s, thread_id, limit=200)
         has_committed_failed = any(
             ev.event_type == "turn_failed"
-            and ev.turn_id == turn_id
+            and ev.turn_id == stream_id
             and ev.payload_json.get("reason") == reason
             for ev in spy_events
         )
-        turn_failed_seen_before_abort.append((turn_id, reason, has_committed_failed))
-        aborted_turns.append((turn_id, reason))
-        return await orig_abort_turn(thread_id, turn_id, reason=reason)
+        turn_failed_seen_before_abort.append((stream_id, reason, has_committed_failed))
+        aborted_turns.append((stream_id, reason))
+        return await orig_abort_turn(endpoint_id, stream_id, reason=reason)
 
     egress.abort_turn = _spy_abort_turn  # type: ignore[method-assign]
     art_store = LocalFsArtifactStore(data_dir=tmp_path / "art_p19")
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=art_store,
@@ -2872,6 +3238,7 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
 
     oar_driver = OarTurnDriver(
         database=pg_database,
+        switchboard=sb.switchboard,
         registry=registry,
         tool_executor=tool_executor,
         artifact_store=art_store,
@@ -2882,6 +3249,7 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
     runner = ThreadLoopRunner(
         database=pg_database,
         redis=redis_client,
+        switchboard=sb.switchboard,
         admission_guard=AdmissionGuard(_SimpleAdmission({"harness_type": "oar"})),
         model_gateway=None,  # type: ignore[arg-type]
         egress_gate=egress,
@@ -3070,8 +3438,9 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
                 checkpoint=None,
                 rebuilt_context_text=None,
                 egress_gate=egress,
-                authorized_channel_ids=(),
-                default_channel_id=None,
+                sources_by_id={},
+                authorized_source_ids=(),
+                default_source_id=None,
                 control_queue=asyncio.Queue(),
             )
         assert runtime.has_active_lease(host_handle.machine_id) is False
@@ -3098,8 +3467,9 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
                         checkpoint=None,
                         rebuilt_context_text=None,
                         egress_gate=egress,
-                        authorized_channel_ids=(),
-                        default_channel_id=None,
+                        sources_by_id={},
+                        authorized_source_ids=(),
+                        default_source_id=None,
                         control_queue=asyncio.Queue(),
                     )
             else:
@@ -3113,8 +3483,9 @@ async def test_oar_driver_opensol_runtime_lease_tls_transport_errors_and_zero_de
                     checkpoint=None,
                     rebuilt_context_text=None,
                     egress_gate=egress,
-                    authorized_channel_ids=(),
-                    default_channel_id=None,
+                    sources_by_id={},
+                    authorized_source_ids=(),
+                    default_source_id=None,
                     control_queue=asyncio.Queue(),
                 )
                 assert res_ep.status == "failed"
@@ -3283,10 +3654,12 @@ async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_cat
         )
         await session.commit()
 
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    router = sb.router
+    egress = sb.egress_gate
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=artifact_store,
@@ -3295,11 +3668,12 @@ async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_cat
     h2_log: list[tuple[str, str]] = []
     oar_driver = OarTurnDriver(
         database=pg_database,
+        switchboard=sb.switchboard,
         registry=registry,
         tool_executor=tool_executor,
         artifact_store=artifact_store,
         redis=redis_client,
-        control_client_factory=lambda _ep: FakeControlClient(
+        control_client_factory=lambda _ep: FakeControlClient(  # type: ignore[arg-type,return-value]
             default_events=[
                 OarEvent(
                     seq=1,
@@ -3323,6 +3697,7 @@ async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_cat
     runner = ThreadLoopRunner(
         database=pg_database,
         redis=redis_client,
+        switchboard=sb.switchboard,
         admission_guard=AdmissionGuard(_SimpleAdmission({"harness_type": "oar"})),
         model_gateway=_DummyModelGateway(),
         egress_gate=egress,
@@ -3331,7 +3706,7 @@ async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_cat
     )
 
     try:
-        # 1. Simulate OAR first-turn crash right after ingest_inbox_deliveries (pre-checkpoint):
+        # 1. Simulate OAR first-turn crash right after claim_and_record_next_batch (pre-checkpoint):
         #    thread.last_seq > 0, checkpoint is None, zero pending deliveries remain.
         async with pg_database.session() as session:
             await router.deliver(
@@ -3349,11 +3724,10 @@ async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_cat
                 session, worker_id="wk_oar_dead", batch_size=5, lease_ttl_seconds=30
             )
             tok1 = next(t.fencing_token for t in claimed1 if t.thread_id == th.thread_id)
-            th_row = await repositories.get_thread(session, th.thread_id)
-            assert th_row is not None
-            await ingest_inbox_deliveries(
+            await claim_and_record_next_batch(
                 session,
-                thread=th_row,
+                switchboard=sb.switchboard,
+                thread_id=th.thread_id,
                 expected_token=tok1,
                 turn_id="turn_oar_crashed",
             )
@@ -3398,43 +3772,38 @@ async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_cat
             assert ckpt1.state == "complete"
             assert ckpt1.harness_session_id
 
-            # 2. Append post-checkpoint higher-seq transcript_input & transcript_output!
+            # 2. Append post-checkpoint higher-seq input_ingested & reply_committed!
             th_after1 = await repositories.get_thread(session, th.thread_id)
             assert th_after1 is not None
             await repositories.append_thread_event(
                 session,
                 thread_id=th.thread_id,
                 expected_token=th_after1.fencing_token,
-                event_type="transcript_input",
+                event_type="input_ingested",
                 payload_json={
-                    "channel_id": ch.channel_id,
-                    "channel_message_id": "msg_oar_unf_in",
-                    "channel_seq": 50,
-                    "from": {"kind": "user", "id": "user_1", "display_name": "User"},
-                    "origin": "user",
-                    "mentions": [],
-                    "text": "OAR_UNFOLDED_INPUT_MARKER",
-                    "attachments": [],
+                    "source_id": f"channel:{ch.channel_id}",
+                    "rendered_text": (
+                        f"[source: channel:{ch.channel_id} | from: user:user_1]\n"
+                        "OAR_UNFOLDED_INPUT_MARKER"
+                    ),
+                    "items": [],
                 },
             )
             ev_unf_out = await repositories.append_thread_event(
                 session,
                 thread_id=th.thread_id,
                 expected_token=th_after1.fencing_token,
-                event_type="transcript_output",
+                event_type="reply_committed",
                 payload_json={
-                    "channel_id": ch.channel_id,
-                    "channel_message_id": "msg_oar_unf_out",
-                    "channel_seq": 51,
-                    "mentions": [],
+                    "source_id": f"channel:{ch.channel_id}",
                     "text": "OAR_UNFOLDED_OUTPUT_MARKER",
                     "attachments": [],
                 },
             )
-            assert ev_unf_out.seq > ckpt1.last_transcript_event_seq
+            assert ev_unf_out.seq > ckpt1.last_folded_event_seq
             await session.commit()
 
-        # Turn 2 folds post-checkpoint transcript events ONCE into OAR prompt & advances watermark.
+        # Turn 2 folds post-checkpoint trajectory events ONCE into OAR prompt & advances watermark.
         async with pg_database.session() as session:
             await router.deliver(
                 session,
@@ -3464,7 +3833,7 @@ async def test_oar_missing_checkpoint_crash_recovery_and_unfolded_transcript_cat
         async with pg_database.session() as session:
             ckpt2 = await repositories.get_latest_checkpoint(session, th.thread_id)
             assert ckpt2 is not None
-            assert ckpt2.last_transcript_event_seq >= ev_unf_out.seq
+            assert ckpt2.last_folded_event_seq >= ev_unf_out.seq
 
         # Turn 3 MUST NOT re-inject the already-folded events!
         async with pg_database.session() as session:

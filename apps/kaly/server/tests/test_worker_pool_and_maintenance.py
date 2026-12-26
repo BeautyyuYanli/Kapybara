@@ -29,8 +29,7 @@ import pytest
 import sqlalchemy as sa
 from sqlmodel import col
 
-from kaly.egress.gate import EgressGate
-from kaly.egress.router import ActorRef, DeliverInput, MessageContent, MessageRouter
+from kaly.egress.router import ActorRef, DeliverInput, MessageContent
 from kaly.gateway.machine_dispatch import UnconfiguredMachineCommandDispatcher
 from kaly.loop.runner import ThreadLoopRunner
 from kaly.loop.tools import KalyRuntimeToolExecutor
@@ -525,16 +524,21 @@ async def test_worker_pool_graceful_drain_checkpoints_worker_draining_and_takeov
                 ephemeral_credentials={"api_key": "sk-d"},
             )
 
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    from .conftest import make_switchboard_stack
+
+    sb = make_switchboard_stack(redis_client)
+    router = sb.router
+    egress = sb.egress_gate
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
     )
     runner = ThreadLoopRunner(
         database=pg_database,
         redis=redis_client,
+        switchboard=sb.switchboard,
         admission_guard=AdmissionGuard(_Admit()),
         model_gateway=_SlowStreamGateway(),
         egress_gate=egress,
@@ -583,6 +587,7 @@ async def test_worker_pool_graceful_drain_checkpoints_worker_draining_and_takeov
     runner_takeover = ThreadLoopRunner(
         database=pg_database,
         redis=redis_client,
+        switchboard=sb.switchboard,
         admission_guard=AdmissionGuard(_Admit()),
         model_gateway=_FastRecoveryGateway(),
         egress_gate=egress,

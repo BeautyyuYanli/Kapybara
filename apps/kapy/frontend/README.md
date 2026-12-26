@@ -28,7 +28,7 @@ npm run preview        # Preview production dist/ bundle locally
 | Route | View | Kaly / Kapy Surface |
 | --- | --- | --- |
 | `/` | Redirect -> `/channels` | Default landing route (unknown paths also redirect to `/channels`) |
-| `/channels/:channelId?` | `src/views/ChannelsView.vue` | ResourceGroup filter & bookmarks, `target_member` quick search & timeline filter, `ResourceGroupBar`, homogeneous `MessageTimeline`, inline `ExecutionSteps`, structured `to` + quote-reply `reply_to` composer (`steer`, `withdraw` by `message_id`, `cancel`), `ThreadInspector` (M:N `channel_memberships` + `auto_wake` toggle + `Leave`) |
+| `/channels/:channelId?` | `src/views/ChannelsView.vue` | ResourceGroup filter & bookmarks, `target_member` quick search & timeline filter, `ResourceGroupBar`, homogeneous `MessageTimeline` (with trajectory badges), inline `ExecutionSteps` (faithful trajectory cards), structured `to` + quote-reply `reply_to` composer (`steer`, `withdraw` by `message_id`, `cancel`), `ThreadInspector` (Switchboard v1 `sources`, M:N `channel_memberships` with `wake_priority`/`ambient_delivery` + `auto_wake` toggle + `Leave`, durable trajectory drawer with `turn_id` filter) |
 | `/channels/:channelId/machines` | `src/views/MachinesPanel.vue` | OpenSOL `managed`/`attached` Machine management (LD-7, 4 honest states, projected static capabilities), dynamic OpenSOL backend discovery (`GET /api/machine-backends`), unified derivation (`source`), live Fork & logical Snapshots with explicit fidelity, M:N thread mounts, bounded `keep-awake`, single-machine retire/detach, capability-adapted Direct Files, Direct Exec |
 | `/settings` | `src/views/SettingsView.vue` | Kapy independent config CRUD: Providers (redacted keys), three-part orthogonal OpenSOL Machine Profiles (`GET /api/machine-backends` discovery + `daemon_dial_json`), Agents (`active_snapshot_hash`) |
 
@@ -47,8 +47,9 @@ src/
 │   ├── AuthModal.vue                # Optional KAPY_WEB_TOKEN unlock modal
 │   ├── ResourceGroupBar.vue         # RG credits/cap, auto_wake_paused, retire & tombstone controls
 │   ├── MessageTimeline.vue          # Homogeneous channel timeline, structured to/reply_to chips, drafts & banners
-│   ├── ExecutionSteps.vue           # Collapsible per-turn & in-flight execution step trace
-│   ├── ThreadInspector.vue          # Right drawer: Thread 4-state badges, LD-9 drift, M:N memberships, mounts, actions
+│   ├── ExecutionSteps.vue           # Collapsible per-turn & in-flight trajectory step trace with summary badges
+│   ├── TrajectoryEventItem.vue      # Shared trajectory event card (`assistant_step`, `tool_call`/`tool_result`, `context_injected`, `egress_held`, `reply_committed`, `turn_silent_done`)
+│   ├── ThreadInspector.vue          # Right drawer: Thread 4-state badges, LD-9 drift, Switchboard sources, M:N memberships, mounts, actions & `turn_id`-filtered trajectory drawer
 │   ├── ChannelCreateModal.vue       # Unified "+ New Channel" RG/channel/thread creation modal
 │   ├── AddMemberModal.vue           # Dual-mode "+ Add Member" modal (create Thread / attach existing actor)
 │   ├── MachineFilesBrowser.vue      # Capability-adapted Direct Files browser (daemon list vs daemonless opensol_transfer)

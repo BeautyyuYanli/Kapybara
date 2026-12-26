@@ -345,6 +345,66 @@ class KalyHTTPClient:
         )
 
     # ------------------------------------------------------------------
+    # Switchboard v1 (/v3/switchboard/endpoints/*)
+    # ------------------------------------------------------------------
+
+    async def get_switchboard_endpoint(self, endpoint_id: str) -> Any:
+        return await self._request_json(
+            "GET", f"/v3/switchboard/endpoints/{_seg(endpoint_id)}"
+        )
+
+    async def patch_switchboard_endpoint(
+        self, endpoint_id: str, payload: Mapping[str, Any]
+    ) -> Any:
+        return await self._request_json(
+            "PATCH",
+            f"/v3/switchboard/endpoints/{_seg(endpoint_id)}",
+            json_body=payload,
+        )
+
+    async def bind_switchboard_source(
+        self, endpoint_id: str, payload: Mapping[str, Any]
+    ) -> Any:
+        return await self._request_json(
+            "POST",
+            f"/v3/switchboard/endpoints/{_seg(endpoint_id)}/sources",
+            json_body=payload,
+        )
+
+    async def unbind_switchboard_source(
+        self, endpoint_id: str, *, source_id: str
+    ) -> Any:
+        return await self._request_json(
+            "DELETE",
+            f"/v3/switchboard/endpoints/{_seg(endpoint_id)}/sources",
+            params=[("source_id", source_id)],
+        )
+
+    async def enqueue_switchboard_inbox(
+        self, endpoint_id: str, payload: Mapping[str, Any]
+    ) -> Any:
+        return await self._request_json(
+            "POST",
+            f"/v3/switchboard/endpoints/{_seg(endpoint_id)}/inbox",
+            json_body=payload,
+        )
+
+    async def poll_switchboard_endpoint(self, endpoint_id: str) -> Any:
+        return await self._request_json(
+            "POST",
+            f"/v3/switchboard/endpoints/{_seg(endpoint_id)}/poll",
+        )
+
+    async def withdraw_switchboard_inbox(
+        self, endpoint_id: str, payload: Mapping[str, Any]
+    ) -> Any:
+        return await self._request_json(
+            "POST",
+            f"/v3/switchboard/endpoints/{_seg(endpoint_id)}/withdraw",
+            json_body=payload,
+        )
+
+    # ------------------------------------------------------------------
     # Thread (/v3/threads)
     # ------------------------------------------------------------------
 
@@ -361,6 +421,7 @@ class KalyHTTPClient:
         after_seq: int | None = None,
         limit: int | None = None,
         event_types: Sequence[str] | None = None,
+        turn_id: str | None = None,
     ) -> Any:
         params: list[tuple[str, str]] = []
         if after_seq is not None:
@@ -370,10 +431,27 @@ class KalyHTTPClient:
         if event_types:
             for event_type in event_types:
                 params.append(("event_types", event_type))
+        if turn_id:
+            params.append(("turn_id", turn_id))
         return await self._request_json(
             "GET",
             f"/v3/threads/{_seg(thread_id)}/events",
             params=params or None,
+        )
+
+    async def enqueue_thread_inbox(
+        self, thread_id: str, payload: Mapping[str, Any]
+    ) -> Any:
+        return await self._request_json(
+            "POST",
+            f"/v3/threads/{_seg(thread_id)}/inbox",
+            json_body=payload,
+        )
+
+    async def poll_thread(self, thread_id: str) -> Any:
+        return await self._request_json(
+            "POST",
+            f"/v3/threads/{_seg(thread_id)}/poll",
         )
 
     async def mount_thread_machine(self, thread_id: str, payload: Mapping[str, Any]) -> Any:

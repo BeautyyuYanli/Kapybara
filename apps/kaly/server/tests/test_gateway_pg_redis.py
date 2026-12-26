@@ -42,7 +42,6 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
 import kaly.gateway.stream as stream_mod
-from kaly.egress import EgressGate, MessageRouter
 from kaly.gateway import (
     MACHINE_RPC_REQUEST_QUEUE,
     WS_CLOSE_GOING_AWAY,
@@ -57,6 +56,7 @@ from kaly.gateway import (
     machine_rpc_reply_key,
     register_gateway,
 )
+from kaly.loop._stream import emit_execution_step_committed
 from kaly.spi.standalone import LocalFsArtifactStore
 from kaly.storage import repositories
 from kaly.storage.db import Database
@@ -64,9 +64,12 @@ from kaly.storage.models import (
     ChannelMessage,
     ControlSignal,
     Machine,
+    SwitchboardSource,
     ThreadEvent,
 )
 from kaly.storage.redis import WAKE_CHANNEL, RedisClient, thread_control_key
+
+from .conftest import enqueue_test_thread_input, make_switchboard_stack
 
 
 async def _recv_json(ws: Any, *, max_wait_seconds: float = 3.0) -> dict[str, Any]:
@@ -1219,8 +1222,7 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
     )
     app = FastAPI()
     registry = register_gateway(app, deps)
-    router_engine = MessageRouter(redis_client)
-    gate = EgressGate(router=router_engine, redis=redis_client)
+    gate = make_switchboard_stack(redis_client).egress_gate
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_ws")
@@ -1264,8 +1266,11 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
             from_id="u_1",
             body_text="ch2 msg 1",
         )
-        await repositories.enqueue_inbox_delivery(
-            session, target_thread_id=t1.thread_id, channel_message_id=m1.message.message_id
+        await enqueue_test_thread_input(
+            session,
+            thread_id=t1.thread_id,
+            channel_id=ch1.channel_id,
+            channel_message_id=m1.message.message_id,
         )
         claimed = await repositories.claim_pending_threads(session, worker_id="wk_ws", batch_size=5)
         token = claimed[0].fencing_token
@@ -1374,26 +1379,31 @@ async def test_ws_stream_replay_live_dedup_revocation_isolation_and_drain(
                 },
             )
 
-            # Ephemeral delta + execution_step + committed message (seq=3) via EgressGate!
-            await gate.emit_text_delta(ch1.channel_id, t1.thread_id, "turn_ws", "streaming...")
+            # Ephemeral delta + execution_step + committed message via SwitchboardEgressGate!
+            ep1 = f"thread:{t1.thread_id}"
             async with pg_database.session() as session:
-                await gate.emit_execution_step(
-                    session,
-                    origin_channel_id=ch1.channel_id,
-                    thread_id=t1.thread_id,
-                    expected_token=token,
-                    turn_id="turn_ws",
-                    event_type="tool_call",
-                    payload={"tool": "grep"},
-                    auto_commit=True,
-                )
+                ch1_src = await session.get(SwitchboardSource, (ep1, f"channel:{ch1.channel_id}"))
+                assert ch1_src is not None
+            await gate.emit_text_delta(ep1, ch1_src, "turn_ws", "streaming...")
+            await emit_execution_step_committed(
+                database=pg_database,
+                egress_gate=gate,
+                endpoint_id=ep1,
+                thread_id=t1.thread_id,
+                fencing_token=token,
+                turn_id="turn_ws",
+                event_type="tool_call",
+                payload={"tool": "grep"},
+                origin_source=ch1_src,
+            )
+            async with pg_database.session() as session:
                 await gate.commit_chat_message(
                     session,
-                    target_channel_id=ch1.channel_id,
-                    thread_id=t1.thread_id,
-                    turn_id="turn_ws",
+                    endpoint_id=ep1,
+                    source_id=f"channel:{ch1.channel_id}",
+                    stream_id="turn_ws",
                     content="committed reply",
-                    expected_token=token,
+                    expected_fencing_token=token,
                     auto_commit=True,
                 )
 
@@ -1717,9 +1727,10 @@ async def test_ws_stream_cursor_expired_live_retired_and_deterministic_4008(
                     body_text=f"m{idx}",
                 )
             )
-        await repositories.enqueue_inbox_delivery(
+        await enqueue_test_thread_input(
             session,
-            target_thread_id=th.thread_id,
+            thread_id=th.thread_id,
+            channel_id=ch.channel_id,
             channel_message_id=appended_msgs[0].message.message_id,
         )
         claimed = await repositories.claim_pending_threads(session, worker_id="wk_e", batch_size=5)
@@ -2140,9 +2151,10 @@ async def test_gateway_archive_exclusive_machines_ns_boundary_credits_cancel_and
             from_id="u_1",
             body_text="seed a2",
         )
-        await repositories.enqueue_inbox_delivery(
+        await enqueue_test_thread_input(
             session,
-            target_thread_id=t_a2.thread_id,
+            thread_id=t_a2.thread_id,
+            channel_id=ch_a2.channel_id,
             channel_message_id=seed_a2.message.message_id,
         )
         claimed = await repositories.claim_pending_threads(session, worker_id="wk_a", batch_size=5)
@@ -2158,7 +2170,7 @@ async def test_gateway_archive_exclusive_machines_ns_boundary_credits_cancel_and
             session,
             thread_id=t_a2.thread_id,
             expected_token=tok_a2,
-            event_type="transcript_input",
+            event_type="input_ingested",
             payload_json={"text": "hello"},
         )
         await session.commit()
@@ -2186,15 +2198,15 @@ async def test_gateway_archive_exclusive_machines_ns_boundary_credits_cancel_and
         assert evts.status_code == 200
         assert [e["event_type"] for e in evts.json()["events"]] == [
             "turn_started",
-            "transcript_input",
+            "input_ingested",
         ]
 
         evts_filtered = await client.get(
             f"/v3/threads/{t_a2.thread_id}/events",
-            params={"event_types": "transcript_input"},
+            params={"event_types": "input_ingested"},
         )
         assert evts_filtered.status_code == 200
-        assert [e["event_type"] for e in evts_filtered.json()["events"]] == ["transcript_input"]
+        assert [e["event_type"] for e in evts_filtered.json()["events"]] == ["input_ingested"]
 
         # Verify explicit DELETE unmount on a separate active mount on t_a2 so m_borrowed stays
         # exclusively mounted on t_a1 during archive_thread(retire_exclusive_machines=True)!
@@ -2284,7 +2296,7 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
     deps = GatewayDependencies(database=pg_database, redis=redis_client)
     app = FastAPI()
     registry = register_gateway(app, deps)
-    gate = EgressGate(router=MessageRouter(redis_client), redis=redis_client)
+    gate = make_switchboard_stack(redis_client).egress_gate
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_th_ws")
@@ -2307,9 +2319,10 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
             from_id="u_1",
             body_text="seed th",
         )
-        await repositories.enqueue_inbox_delivery(
+        await enqueue_test_thread_input(
             session,
-            target_thread_id=th.thread_id,
+            thread_id=th.thread_id,
+            channel_id=ch.channel_id,
             channel_message_id=seed_th.message.message_id,
         )
         claimed = await repositories.claim_pending_threads(session, worker_id="wk_t", batch_size=5)
@@ -2358,17 +2371,21 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
             assert registry.active_subscriptions == 2
 
             # Emit execution step -> thread subscription receives live_event seq=2.
+            ep_th = f"thread:{th.thread_id}"
             async with pg_database.session() as session:
-                await gate.emit_execution_step(
-                    session,
-                    origin_channel_id=ch.channel_id,
-                    thread_id=th.thread_id,
-                    expected_token=token,
-                    turn_id="turn_t1",
-                    event_type="tool_result",
-                    payload={"ok": True},
-                    auto_commit=True,
-                )
+                ch_src = await session.get(SwitchboardSource, (ep_th, f"channel:{ch.channel_id}"))
+                assert ch_src is not None
+            await emit_execution_step_committed(
+                database=pg_database,
+                egress_gate=gate,
+                endpoint_id=ep_th,
+                thread_id=th.thread_id,
+                fencing_token=token,
+                turn_id="turn_t1",
+                event_type="tool_result",
+                payload={"ok": True},
+                origin_source=ch_src,
+            )
             live_ev = await _recv_json(ws)
             assert live_ev["sub_id"] == "s_th"
             assert live_ev["type"] == "live_event"
@@ -2376,12 +2393,12 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
 
             # Stream a partial delta on ch so ch is recorded as streamed this turn,
             # then abort turn -> BOTH s_th and s_rg receive abort delta with exact reason!
-            await gate.emit_text_delta(ch.channel_id, th.thread_id, "turn_t1", "draft...")
+            await gate.emit_text_delta(ep_th, ch_src, "turn_t1", "draft...")
             draft_frames = [await _recv_json(ws) for _ in range(2)]
             assert {f["sub_id"] for f in draft_frames} == {"s_th", "s_rg"}
             assert all(f["type"] == "ephemeral_delta" for f in draft_frames)
 
-            await gate.abort_turn(th.thread_id, "turn_t1", "user_abort")
+            await gate.abort_turn(ep_th, "turn_t1", "user_abort")
             abort_frames = [await _recv_json(ws) for _ in range(2)]
             assert {f["sub_id"] for f in abort_frames} == {"s_th", "s_rg"}
             for frame in abort_frames:
@@ -2395,17 +2412,17 @@ async def test_ws_stream_thread_target_abort_unsubscribe_and_tombstoned_subscrib
             assert await _recv_json(ws) == {"type": "pong", "ts": 777}
             assert registry.active_subscriptions == 1
 
-            async with pg_database.session() as session:
-                await gate.emit_execution_step(
-                    session,
-                    origin_channel_id=ch.channel_id,
-                    thread_id=th.thread_id,
-                    expected_token=token,
-                    turn_id="turn_t2",
-                    event_type="tool_call",
-                    payload={"after": "unsubscribe"},
-                    auto_commit=True,
-                )
+            await emit_execution_step_committed(
+                database=pg_database,
+                egress_gate=gate,
+                endpoint_id=ep_th,
+                thread_id=th.thread_id,
+                fencing_token=token,
+                turn_id="turn_t2",
+                event_type="tool_call",
+                payload={"after": "unsubscribe"},
+                origin_source=ch_src,
+            )
             await ws.send(json.dumps({"type": "ping", "ts": 778}))
             # Must receive pong directly without any leaked s_th live_event!
             assert await _recv_json(ws) == {"type": "pong", "ts": 778}

@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
-from .models import SendMessageResponse
+from .models import PriorityHint, SendMessageResponse
 
 if TYPE_CHECKING:
     from .client import MemberClient
@@ -27,7 +27,13 @@ def _new_stream_id() -> str:
 
 
 class OutboundReplyStream:
-    """Async context manager streaming outbound ``ephemeral_delta`` frames and committing."""
+    """Async context manager streaming outbound ``ephemeral_delta`` frames and committing.
+
+    Optionally carries ``priority_hint`` (``PriorityHint``: ``"low" | "normal" | "high"``)
+    into the final ``POST /v3/member/channels/{id}/messages`` commit (where ``"low"``
+    always downgrades delivery priority and ``"high"`` elevates only for ``user``
+    senders or ``moderator`` members).
+    """
 
     def __init__(
         self,
@@ -38,6 +44,7 @@ class OutboundReplyStream:
         reply_to: str | None = None,
         display_name: str | None = None,
         idempotency_key: str | None = None,
+        priority_hint: PriorityHint | None = None,
         metadata: Mapping[str, Any] | None = None,
         stream_id: str | None = None,
         part_index: int = 0,
@@ -50,6 +57,7 @@ class OutboundReplyStream:
         self._reply_to = reply_to
         self._display_name = display_name
         self._idempotency_key = idempotency_key
+        self._priority_hint = priority_hint
         self._metadata = dict(metadata) if metadata is not None else None
         self._stream_id = (stream_id or "").strip() or _new_stream_id()
         self._part_index = max(0, part_index)
@@ -195,6 +203,7 @@ class OutboundReplyStream:
             stream_id=self._stream_id,
             display_name=self._display_name,
             idempotency_key=self._idempotency_key,
+            priority_hint=self._priority_hint,
             metadata=self._metadata,
         )
         return False

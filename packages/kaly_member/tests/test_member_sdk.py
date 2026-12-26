@@ -1002,3 +1002,83 @@ async def test_run_stream_reconnect_cursor_expired_revoked_left_and_auth_fail_fa
                 )
             assert exc_list.value.status_code == fail_code
     await pooled.aclose()
+
+
+@pytest.mark.asyncio
+async def test_member_client_priority_hint_forwarding_send_reply_and_stream() -> None:
+    """Switchboard v1: priority_hint forwards on send_message, MessageContext.reply, and stream."""
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if request.url.path.endswith("/deltas"):
+            return httpx.Response(200, json={"published": True})
+        if request.url.path.endswith("/messages"):
+            bodies.append(body)
+            raw_content = body["content"]
+            text_val = raw_content if isinstance(raw_content, str) else raw_content["text"]
+            msg = _sample_message_dict(
+                message_id=f"msg_{len(bodies)}",
+                seq=len(bodies),
+                from_kind="user",
+                from_id="alice",
+                text=text_val,
+                reply_to=body.get("reply_to"),
+                stream_id=body.get("stream_id"),
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "message": msg,
+                    "message_id": msg["message_id"],
+                    "channel_id": "ch_1",
+                    "seq": msg["seq"],
+                    "created": True,
+                    "woken_members": [],
+                },
+            )
+        return httpx.Response(404)
+
+    pooled = httpx.AsyncClient(base_url="http://kaly.test", transport=httpx.MockTransport(handler))
+    creds = MemberCredentials.from_token(_make_fake_kmt_token(ak="user", ai="alice"))
+    async with MemberClient("http://kaly.test", credentials=creds, http_client=pooled) as client:
+        # 1. Explicit priority_hint="high" serialized; omitted when None.
+        await client.send_message("ch_1", "urgent", priority_hint="high")
+        await client.send_message("ch_1", "default")
+        assert bodies[0]["priority_hint"] == "high"
+        assert "priority_hint" not in bodies[1]
+
+        # 2. stream_reply forwards priority_hint="low" on commit.
+        async with client.stream_reply("ch_1", priority_hint="low") as stream:
+            await stream.write("deferred update")
+        assert bodies[2]["priority_hint"] == "low"
+
+        # 3. MessageContext.reply forwards priority_hint="high" and ctx.stream_reply forwards "low".
+        @client.on_wake
+        async def _on_wake(ctx: MessageContext) -> None:
+            await ctx.reply("ack urgent", priority_hint="high")
+            async with ctx.stream_reply(priority_hint="low") as s:
+                await s.write("background follow-up")
+
+        env = {
+            "delivery_id": "cbk_prio",
+            "message_id": "msg_in_1",
+            "channel_id": "ch_1",
+            "seq": 10,
+            "event_type": "channel.message",
+            "trigger": "wake",
+            "member": {"kind": "user", "id": "alice"},
+            "message": _sample_message_dict(
+                message_id="msg_in_1",
+                seq=10,
+                from_kind="user",
+                from_id="bob",
+                woken_members=["user:alice"],
+            ),
+        }
+        await client.dispatch_webhook(headers={}, raw_body=json.dumps(env))
+        assert bodies[3]["priority_hint"] == "high"
+        assert bodies[3]["reply_to"] == "msg_in_1"
+        assert bodies[4]["priority_hint"] == "low"
+        assert bodies[4]["reply_to"] == "msg_in_1"
+    await pooled.aclose()

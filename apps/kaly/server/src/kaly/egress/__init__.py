@@ -1,15 +1,7 @@
-"""Harness-agnostic standalone EgressGate and three-stage Channel Message Router."""
+"""Three-stage Channel Message Router and wire serialization helpers."""
 
 from __future__ import annotations
 
-from .gate import (
-    EgressGate,
-    ExecutionStepResult,
-    FirstLineFilterState,
-    StagedDraft,
-    TurnEgressState,
-    TurnStreamFilter,
-)
 from .router import (
     ActorRef,
     BlockedMemberInfo,
@@ -18,6 +10,7 @@ from .router import (
     MessageContent,
     MessageRouter,
     PostCommitNotification,
+    build_channel_execution_step_notification,
     build_thread_event_notifications,
     serialize_channel_message,
     serialize_send_message_response,
@@ -29,15 +22,10 @@ __all__ = [
     "BlockedMemberInfo",
     "DeliverInput",
     "DeliveryResult",
-    "EgressGate",
-    "ExecutionStepResult",
-    "FirstLineFilterState",
     "MessageContent",
     "MessageRouter",
     "PostCommitNotification",
-    "StagedDraft",
-    "TurnEgressState",
-    "TurnStreamFilter",
+    "build_channel_execution_step_notification",
     "build_thread_event_notifications",
     "serialize_channel_message",
     "serialize_send_message_response",

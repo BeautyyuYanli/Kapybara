@@ -1,18 +1,20 @@
-"""Real PostgreSQL + Redis integration tests for ``MessageRouter`` and ``EgressGate``.
+"""Real PostgreSQL + Redis integration tests for ``MessageRouter`` and ``SwitchboardEgressGate``.
 
 Activated when ``KALY_TEST_DATABASE_URL`` and ``KALY_TEST_REDIS_URL``
 are configured. Exercises real PG transactions, uniform write gating,
 structured ``to`` + ``reply_to`` addressing, three-stage Channel dispatch
 (``targeted | moderator | broadcast``), write-ahead isolation/rollback,
 anti-loop ``hop_count`` caps, quiet-channel cooldown recharge, credit pools
-(``blocked_members`` + ``auto_wake_blocked`` ThreadEvent), ``transcript_output``
-recording, and live Redis Pub/Sub.
+(``blocked_members`` + ``auto_wake_blocked`` ThreadEvent), ``SwitchboardEgressGate``
++ ``ChannelSwitchboardSink`` + ``DirectSwitchboardSink`` contracts, and live
+Redis Pub/Sub.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -22,22 +24,36 @@ from sqlmodel import col, select
 from kaly.egress import (
     ActorRef,
     DeliverInput,
-    EgressGate,
     MessageContent,
-    MessageRouter,
-    TurnEgressState,
 )
+from kaly.loop._stream import append_and_build_execution_step
 from kaly.storage import repositories
 from kaly.storage.db import Database
-from kaly.storage.errors import BadRequestError, ConflictError, FencingError, ForbiddenError
-from kaly.storage.models import Channel, ChannelMessage, ControlSignal, InboxDelivery
+from kaly.storage.errors import (
+    BadRequestError,
+    ConflictError,
+    FencingError,
+    ForbiddenError,
+    NotFoundError,
+)
+from kaly.storage.models import (
+    Channel,
+    ChannelMessage,
+    ControlSignal,
+    SwitchboardInboxItem,
+    SwitchboardSource,
+)
 from kaly.storage.redis import (
     WAKE_CHANNEL,
     RedisClient,
     channel_stream_key,
+    publish_notifications_best_effort,
     thread_control_key,
     thread_events_key,
 )
+from kaly.switchboard.egress import TurnEgressState
+
+from .conftest import enqueue_test_thread_input, make_switchboard_stack
 
 
 async def _drain_subscribe_acks(
@@ -126,7 +142,7 @@ async def test_router_uniform_write_gate_policies_auto_wake_and_structured_addre
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
-    router = MessageRouter(redis_client)
+    router = make_switchboard_stack(redis_client).router
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_route")
@@ -389,7 +405,7 @@ async def test_router_anti_loop_credits_hop_cap_paused_and_live_pubsub(
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
-    router = MessageRouter(redis_client, max_wake_hops=3)
+    router = make_switchboard_stack(redis_client, max_wake_hops=3).router
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(
@@ -415,32 +431,43 @@ async def test_router_anti_loop_credits_hop_cap_paused_and_live_pubsub(
         )
         await session.commit()
 
-    # 1. Waking thread publishes live_event + WAKE_CHANNEL + steer on thread_control_key.
+    # 1. Waking idle thread with normal priority publishes live_event + WAKE_CHANNEL (zero steer).
     now_listener = await _collect_pubsub_messages(
         redis_client,
-        [channel_stream_key(ch.channel_id), WAKE_CHANNEL, thread_control_key(t2.thread_id)],
-        expected_count=3,
+        [channel_stream_key(ch.channel_id), WAKE_CHANNEL],
+        expected_count=2,
     )
-    async with pg_database.session() as session:
-        res_1 = await router.deliver(
-            session,
-            DeliverInput(
-                channel_id=ch.channel_id,
-                from_actor=ActorRef("thread", t1.thread_id),
-                to=[f"thread:{t2.thread_id}"],
-                content=MessageContent(text="hop 1 step"),
-                min_hop_count=1,
-            ),
-        )
-        assert res_1.woken_members == (f"thread:{t2.thread_id}",)
-        assert res_1.message.hop_count == 1
-        await session.commit()
-    await router.publish_notifications(res_1)
-    now_events = await now_listener
-    now_topics = [(topic, payload["type"]) for topic, payload in now_events]
-    assert (channel_stream_key(ch.channel_id), "live_event") in now_topics
-    assert (WAKE_CHANNEL, "wake") in now_topics
-    assert (thread_control_key(t2.thread_id), "steer") in now_topics
+    steer_pubsub = redis_client.raw.pubsub()
+    await steer_pubsub.subscribe(thread_control_key(t2.thread_id))
+    try:
+        await _drain_subscribe_acks(steer_pubsub, 1)
+        async with pg_database.session() as session:
+            res_1 = await router.deliver(
+                session,
+                DeliverInput(
+                    channel_id=ch.channel_id,
+                    from_actor=ActorRef("thread", t1.thread_id),
+                    to=[f"thread:{t2.thread_id}"],
+                    content=MessageContent(text="hop 1 step"),
+                    min_hop_count=1,
+                ),
+            )
+            assert res_1.woken_members == (f"thread:{t2.thread_id}",)
+            assert res_1.message.hop_count == 1
+            assert not any(
+                note.topic == thread_control_key(t2.thread_id)
+                for note in res_1.post_commit_events
+            )
+            await session.commit()
+        await router.publish_notifications(res_1)
+        now_events = await now_listener
+        now_topics = [(topic, payload["type"]) for topic, payload in now_events]
+        assert (channel_stream_key(ch.channel_id), "live_event") in now_topics
+        assert (WAKE_CHANNEL, "wake") in now_topics
+        await _assert_no_pubsub_message(steer_pubsub)
+    finally:
+        await steer_pubsub.unsubscribe(thread_control_key(t2.thread_id))
+        await steer_pubsub.aclose()
 
     # 2. Second & third deliveries exhaust the 3-credit pool (keeping hop_count < max_wake_hops).
     async with pg_database.session() as session:
@@ -473,9 +500,9 @@ async def test_router_anti_loop_credits_hop_cap_paused_and_live_pubsub(
         deliveries = (
             (
                 await verify_session.execute(
-                    select(InboxDelivery)
-                    .where(col(InboxDelivery.target_thread_id) == t2.thread_id)
-                    .order_by(col(InboxDelivery.created_at).asc())
+                    select(SwitchboardInboxItem)
+                    .where(col(SwitchboardInboxItem.endpoint_id) == f"thread:{t2.thread_id}")
+                    .order_by(col(SwitchboardInboxItem.inbox_seq).asc())
                 )
             )
             .scalars()
@@ -614,8 +641,9 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Prove uncommitted writes stay hidden, emit zero Redis events, and fail cleanly."""
-    router = MessageRouter(redis_client)
-    gate = EgressGate(router=router, redis=redis_client)
+    stack = make_switchboard_stack(redis_client)
+    router = stack.router
+    gate = stack.egress_gate
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_wal")
@@ -634,11 +662,17 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
         seed = await repositories.append_channel_message(
             session, channel_id=ch.channel_id, from_kind="user", from_id="u_wal", body_text="seed"
         )
-        await repositories.enqueue_inbox_delivery(
-            session, target_thread_id=t1.thread_id, channel_message_id=seed.message.message_id
+        await enqueue_test_thread_input(
+            session,
+            thread_id=t1.thread_id,
+            channel_id=ch.channel_id,
+            channel_message_id=seed.message.message_id,
         )
         claimed = await repositories.claim_pending_threads(session, worker_id="wk_w", batch_size=5)
         token = claimed[0].fencing_token
+        ep_id = f"thread:{t1.thread_id}"
+        ch_src = await session.get(SwitchboardSource, (ep_id, f"channel:{ch.channel_id}"))
+        assert ch_src is not None
         await session.commit()
 
     pubsub = redis_client.raw.pubsub()
@@ -676,23 +710,25 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
             await _assert_no_pubsub_message(pubsub)
             await session.rollback()
 
-        # 2. EgressGate(..., auto_commit=False): invisible & 0 Redis events until commit + publish.
+        # 2. Execution step without commit: invisible to other sessions & 0 Redis events.
         async with pg_database.session() as session:
-            step = await gate.emit_execution_step(
+            ev, notes = await append_and_build_execution_step(
                 session,
+                egress_gate=gate,
+                endpoint_id=ep_id,
                 thread_id=t1.thread_id,
                 expected_token=token,
                 turn_id="turn_wal_1",
                 event_type="tool_call",
                 payload={"tool": "echo"},
-                origin_channel_id=ch.channel_id,
-                auto_commit=False,
+                origin_source=ch_src,
             )
+            assert len(notes) == 2
             await _assert_no_pubsub_message(pubsub)
             async with pg_database.session() as observer:
                 assert await repositories.list_thread_events(observer, t1.thread_id) == []
             await session.rollback()
-            assert step.event.seq == 1
+            assert ev.seq == 1
 
         # 3. auto_commit=True strictly commits BEFORE publishing Redis; failed commit emits zero
         #    ghost events and does NOT mark the turn FLUSHED.
@@ -716,11 +752,11 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
             with pytest.raises(RuntimeError, match="simulated PG commit failure"):
                 await gate.commit_chat_message(
                     session,
-                    target_channel_id=ch.channel_id,
-                    thread_id=t1.thread_id,
-                    turn_id="turn_commit_fail",
+                    endpoint_id=ep_id,
+                    source_id=f"channel:{ch.channel_id}",
+                    stream_id="turn_commit_fail",
                     content="must not leak",
-                    expected_token=token,
+                    expected_fencing_token=token,
                     auto_commit=True,
                 )
             assert order == ["commit_fail"]
@@ -737,11 +773,11 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
             monkeypatch.setattr(session, "commit", _tracked_commit)
             await gate.commit_chat_message(
                 session,
-                target_channel_id=ch.channel_id,
-                thread_id=t1.thread_id,
-                turn_id="turn_commit_ok",
+                endpoint_id=ep_id,
+                source_id=f"channel:{ch.channel_id}",
+                stream_id="turn_commit_ok",
                 content="committed cleanly",
-                expected_token=token,
+                expected_fencing_token=token,
                 auto_commit=True,
             )
             assert order[0] == "commit_ok"
@@ -752,12 +788,20 @@ async def test_write_ahead_isolation_rollback_and_commit_before_publish(
         await pubsub.aclose()
 
 
-async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
+async def test_switchboard_egress_gate_channel_and_direct_sinks_drafts_guards_and_commit(
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
-    router = MessageRouter(redis_client)
-    gate = EgressGate(router=router, redis=redis_client, max_drafts_per_turn=2)
+    cb_events: list[tuple[str, dict[str, Any]]] = []
+
+    class _CbSink:
+        async def emit(self, *, event_type: str, payload: Mapping[str, Any]) -> None:
+            cb_events.append((event_type, dict(payload)))
+
+    stack = make_switchboard_stack(
+        redis_client, max_drafts_per_turn=2, actor_callbacks=_CbSink()
+    )
+    gate = stack.egress_gate
 
     async with pg_database.session() as session:
         rg1 = await repositories.create_resource_group(session, namespace="ns_gate")
@@ -769,11 +813,18 @@ async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
         ch2 = await repositories.create_channel(
             session, resource_group_id=rg2.resource_group_id, dispatch_policy="broadcast"
         )
+        ch_obs = await repositories.create_channel(
+            session, resource_group_id=rg1.resource_group_id
+        )
 
         t1 = await repositories.create_thread(
             session,
             resource_group_id=rg1.resource_group_id,
-            channel_memberships=[repositories.ChannelMembershipSpec(channel_id=ch1.channel_id)],
+            sources=[repositories.SwitchboardSourceSpec(source_id="direct:cli")],
+            channel_memberships=[
+                repositories.ChannelMembershipSpec(channel_id=ch1.channel_id),
+                repositories.ChannelMembershipSpec(channel_id=ch_obs.channel_id, role="observer"),
+            ],
         )
         t2 = await repositories.create_thread(
             session,
@@ -783,67 +834,126 @@ async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
         seed = await repositories.append_channel_message(
             session, channel_id=ch1.channel_id, from_kind="user", from_id="u_seed", body_text="go"
         )
-        await repositories.enqueue_inbox_delivery(
-            session, target_thread_id=t1.thread_id, channel_message_id=seed.message.message_id
+        await enqueue_test_thread_input(
+            session,
+            thread_id=t1.thread_id,
+            channel_id=ch1.channel_id,
+            channel_message_id=seed.message.message_id,
         )
         claimed = await repositories.claim_pending_threads(session, worker_id="wk_1", batch_size=5)
         assert [t.thread_id for t in claimed] == [t1.thread_id]
         token = claimed[0].fencing_token
+        ep1 = f"thread:{t1.thread_id}"
+        ch1_src = await session.get(SwitchboardSource, (ep1, f"channel:{ch1.channel_id}"))
+        assert ch1_src is not None
         await session.commit()
 
-    # 1. emit_execution_step under fencing_token publishes execution_step + thread live_event.
+    # 1. Execution step under fencing_token publishes execution_step + 8-key thread live_event.
     step_listener = await _collect_pubsub_messages(
         redis_client,
         [channel_stream_key(ch1.channel_id), thread_events_key(t1.thread_id)],
         expected_count=2,
     )
     async with pg_database.session() as session:
-        step_res = await gate.emit_execution_step(
+        ev, notes = await append_and_build_execution_step(
             session,
+            egress_gate=gate,
+            endpoint_id=ep1,
             thread_id=t1.thread_id,
             expected_token=token,
             turn_id="turn_a",
             event_type="tool_call",
             payload={"tool": "bash"},
-            origin_channel_id=ch1.channel_id,
-            auto_commit=True,
+            origin_source=ch1_src,
         )
-        assert step_res.state == TurnEgressState.HOLDING_FOR_TOOL
-        assert step_res.event.seq == 1
+        await session.commit()
+        assert ev.seq == 1
+    await publish_notifications_best_effort(redis_client, notes)
     step_msgs = await step_listener
     assert (channel_stream_key(ch1.channel_id), "execution_step") in [
         (t, p["type"]) for t, p in step_msgs
     ]
     assert (thread_events_key(t1.thread_id), "live_event") in [(t, p["type"]) for t, p in step_msgs]
+    for _, frame in step_msgs:
+        assert "event_id" in frame["event"] and "thread_id" in frame["event"]
 
-    # Stale fencing_token rejected cleanly; unjoined ch2 rejected with channel_write_forbidden.
+    # 2. Guardrails: stale fencing_token, unbound source (403 source_not_bound),
+    #    read-only source (403 source_write_forbidden), and missing sink (404 sink_not_configured).
     async with pg_database.session() as session:
         with pytest.raises(FencingError) as exc_fence:
-            await gate.emit_execution_step(
+            await append_and_build_execution_step(
                 session,
+                egress_gate=gate,
+                endpoint_id=ep1,
                 thread_id=t1.thread_id,
                 expected_token=token + 99,
                 turn_id="turn_a",
                 event_type="tool_result",
-                origin_channel_id=ch1.channel_id,
-                auto_commit=False,
+                origin_source=ch1_src,
             )
         assert exc_fence.value.code == "fencing_token_mismatch"
 
-        with pytest.raises(ForbiddenError) as exc_unjoined:
-            await gate.reply_to(
+        with pytest.raises(ForbiddenError) as exc_unbound:
+            await gate.reply(
                 session,
-                target_channel_id=ch2.channel_id,
-                thread_id=t1.thread_id,
-                turn_id="turn_a",
-                expected_token=token,
+                endpoint_id=ep1,
+                source_id=f"channel:{ch2.channel_id}",
+                stream_id="turn_a",
+                expected_fencing_token=token,
                 content="unauthorized ping",
                 auto_commit=False,
             )
-        assert exc_unjoined.value.code == "channel_access_forbidden"
+        assert exc_unbound.value.code == "source_not_bound"
 
-    # Join ch2 across RG boundary -> reply_to commits directly, records transcript_output AND
-    # auto_wake_blocked (since rg2 has credit limit 0), fanning out auto_wake_blocked to ch2 + t1.
+        with pytest.raises(ForbiddenError) as exc_ro:
+            await gate.reply(
+                session,
+                endpoint_id=ep1,
+                source_id=f"channel:{ch_obs.channel_id}",
+                stream_id="turn_a",
+                expected_fencing_token=token,
+                content="observer write",
+                auto_commit=False,
+            )
+        assert exc_ro.value.code == "source_write_forbidden"
+
+        gate_no_channel = make_switchboard_stack(redis_client).egress_gate
+        gate_no_channel._sinks.pop("channel")
+        with pytest.raises(NotFoundError) as exc_nosink:
+            await gate_no_channel.reply(
+                session,
+                endpoint_id=ep1,
+                source_id=f"channel:{ch1.channel_id}",
+                stream_id="turn_a",
+                expected_fencing_token=token,
+                content="missing sink",
+                auto_commit=False,
+            )
+        assert exc_nosink.value.code == "sink_not_configured"
+
+    # 3. DirectSwitchboardSink reply emits switchboard_reply + actor_callbacks (0 ChannelMessages).
+    direct_listener = await _collect_pubsub_messages(
+        redis_client, [thread_events_key(t1.thread_id)], expected_count=1
+    )
+    async with pg_database.session() as session:
+        direct_receipt = await gate.reply(
+            session,
+            endpoint_id=ep1,
+            source_id="direct:cli",
+            stream_id="turn_a",
+            expected_fencing_token=token,
+            content="direct cli answer",
+            auto_commit=True,
+        )
+        assert direct_receipt.sink_kind == "direct"
+        assert direct_receipt.committed_text == "direct cli answer"
+    direct_frames = await direct_listener
+    assert direct_frames[0][1]["type"] == "switchboard_reply"
+    assert direct_frames[0][1]["content"]["text"] == "direct cli answer"
+    assert len(cb_events) == 1 and cb_events[0][0] == "switchboard_reply"
+
+    # 4. Join ch2 across RG boundary -> gate.reply commits directly and records auto_wake_blocked
+    #    (since rg2 has credit limit 0), fanning out auto_wake_blocked to ch2 + t1.
     async with pg_database.session() as session:
         await repositories.upsert_channel_member(
             session,
@@ -857,24 +967,24 @@ async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
     blocked_listener = await _collect_pubsub_messages(
         redis_client,
         [channel_stream_key(ch2.channel_id), thread_events_key(t1.thread_id)],
-        # ch2 live_event + ch2 execution_step + t1 transcript_output + t1 auto_wake_blocked
-        expected_count=4,
+        # ch2 live_event + ch2 execution_step + t1 auto_wake_blocked live_event
+        expected_count=3,
     )
     async with pg_database.session() as session:
-        cross_res = await gate.reply_to(
+        cross_receipt = await gate.reply(
             session,
-            target_channel_id=ch2.channel_id,
-            thread_id=t1.thread_id,
-            turn_id="turn_a",
-            expected_token=token,
+            endpoint_id=ep1,
+            source_id=f"channel:{ch2.channel_id}",
+            stream_id="turn_a",
+            expected_fencing_token=token,
             content="cross-RG channel ping",
             auto_commit=True,
         )
-        assert cross_res.message.channel_id == ch2.channel_id
-        assert cross_res.woken_members == ()
-        assert len(cross_res.blocked_members) == 1
-        assert cross_res.blocked_members[0].member == f"thread:{t2.thread_id}"
-        assert cross_res.blocked_members[0].reason == "auto_wake_exhausted"
+        assert cross_receipt.details["channel_id"] == ch2.channel_id
+        assert cross_receipt.details["woken_members"] == []
+        assert len(cross_receipt.details["blocked_members"]) == 1
+        assert cross_receipt.details["blocked_members"][0]["member"] == f"thread:{t2.thread_id}"
+        assert cross_receipt.details["blocked_members"][0]["reason"] == "auto_wake_exhausted"
 
     blocked_frames = await blocked_listener
     assert (channel_stream_key(ch2.channel_id), "execution_step") in [
@@ -882,74 +992,73 @@ async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
     ]
     async with pg_database.session() as verify:
         events = await repositories.list_thread_events(verify, t1.thread_id, after_seq=0)
-        ev_types = [e.event_type for e in events]
-        assert "transcript_output" in ev_types
-        assert "auto_wake_blocked" in ev_types
         awb = next(e for e in events if e.event_type == "auto_wake_blocked")
         assert awb.payload_json["channel_id"] == ch2.channel_id
         assert awb.payload_json["blocked_members"][0]["member"] == f"thread:{t2.thread_id}"
 
-    # 3. deliver_draft: staged draft promotion + direct content + max_drafts_per_turn limit.
+    # 5. deliver_draft: staged draft promotion + direct content + max_drafts_per_turn limit.
     staged = gate.stage_draft("turn_a", "recovered draft body")
     async with pg_database.session() as session:
         d1 = await gate.deliver_draft(
             session,
-            target_channel_id=ch1.channel_id,
-            thread_id=t1.thread_id,
-            turn_id="turn_a",
-            expected_token=token,
+            endpoint_id=ep1,
+            source_id=f"channel:{ch1.channel_id}",
+            stream_id="turn_a",
+            expected_fencing_token=token,
             draft_id=staged.draft_id,
             auto_commit=True,
         )
-        assert d1.message.body_text == "recovered draft body"
-        assert d1.message.stream_id == "turn_a"
+        assert d1.committed_text == "recovered draft body"
         assert gate.get_staged_draft("turn_a", staged.draft_id) is None
 
         d2 = await gate.deliver_draft(
             session,
-            target_channel_id=ch1.channel_id,
-            thread_id=t1.thread_id,
-            turn_id="turn_a",
-            expected_token=token,
+            endpoint_id=ep1,
+            source_id=f"channel:{ch1.channel_id}",
+            stream_id="turn_a",
+            expected_fencing_token=token,
             content="direct bounded draft",
             auto_commit=False,
         )
         assert len(d2.post_commit_events) >= 1
         await session.commit()
-    await gate.publish(d2)
+    await gate.publish_receipt(d2)
 
     async with pg_database.session() as session:
         with pytest.raises(ConflictError) as exc_cap:
             await gate.deliver_draft(
                 session,
-                target_channel_id=ch1.channel_id,
-                thread_id=t1.thread_id,
-                turn_id="turn_a",
-                expected_token=token,
+                endpoint_id=ep1,
+                source_id=f"channel:{ch1.channel_id}",
+                stream_id="turn_a",
+                expected_fencing_token=token,
                 content="over cap",
                 auto_commit=False,
             )
         assert exc_cap.value.code == "draft_limit_exceeded"
 
-    # 4. commit_chat_message persists with stream_id=turn_a, user-only auto reply_to, sets FLUSHED.
+    # 6. commit_chat_message persists with stream_id=turn_a, user-only auto reply_to, sets FLUSHED.
     commit_listener = await _collect_pubsub_messages(
         redis_client,
         [channel_stream_key(ch1.channel_id)],
         expected_count=1,
     )
     async with pg_database.session() as session:
-        commit_res = await gate.commit_chat_message(
+        commit_receipt = await gate.commit_chat_message(
             session,
-            target_channel_id=ch1.channel_id,
-            thread_id=t1.thread_id,
-            turn_id="turn_a",
-            expected_token=token,
+            endpoint_id=ep1,
+            source_id=f"channel:{ch1.channel_id}",
+            stream_id="turn_a",
+            expected_fencing_token=token,
             content="final answer",
-            trigger_message=seed.message,
+            sink_context={
+                "channel_id": ch1.channel_id,
+                "trigger_from_kind": "user",
+                "trigger_message_id": seed.message.message_id,
+            },
             auto_commit=True,
         )
-        assert commit_res.message.stream_id == "turn_a"
-        assert commit_res.message.reply_to == seed.message.message_id
+        assert commit_receipt.details["reply_to"] == seed.message.message_id
         assert gate.get_turn_state("turn_a") == TurnEgressState.FLUSHED
     commit_events = await commit_listener
     assert commit_events[0][1]["type"] == "live_event"
@@ -959,16 +1068,16 @@ async def test_egress_gate_execution_step_mn_reply_to_blocked_event_and_commit(
 
     # Already-flushed turn rejects abort and further commits.
     with pytest.raises(ConflictError) as exc_abort:
-        await gate.abort_turn(t1.thread_id, "turn_a")
+        await gate.abort_turn(ep1, "turn_a")
     assert exc_abort.value.code == "invalid_state"
     async with pg_database.session() as session:
         with pytest.raises(ConflictError) as exc_dup:
             await gate.commit_chat_message(
                 session,
-                target_channel_id=ch1.channel_id,
-                thread_id=t1.thread_id,
-                turn_id="turn_a",
-                expected_token=token,
+                endpoint_id=ep1,
+                source_id=f"channel:{ch1.channel_id}",
+                stream_id="turn_a",
+                expected_fencing_token=token,
                 content="duplicate commit",
                 auto_commit=False,
             )
@@ -980,8 +1089,9 @@ async def test_router_and_gate_stale_fencing_rejects_zero_persist_and_archived_d
     redis_client: RedisClient,
 ) -> None:
     """Verify stale fencing rejects with 0 writes and archived default_responder routes cleanly."""
-    router = MessageRouter(redis_client)
-    gate = EgressGate(router=router, redis=redis_client)
+    stack = make_switchboard_stack(redis_client)
+    router = stack.router
+    gate = stack.egress_gate
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_fence_dr")
@@ -1007,7 +1117,6 @@ async def test_router_and_gate_stale_fencing_rejects_zero_persist_and_archived_d
             session, ch.channel_id, default_responder=f"thread:{t_default.thread_id}"
         )
         stale_token = t_sender.fencing_token
-        # Bump fencing_token via enqueue + claim so stale_token is outdated.
         seed_msg = await router.deliver(
             session,
             DeliverInput(
@@ -1040,15 +1149,16 @@ async def test_router_and_gate_stale_fencing_rejects_zero_persist_and_archived_d
             )
         await session.rollback()
 
-    # 2. Stale token on EgressGate.reply_to raises FencingError and persists zero messages.
+    # 2. Stale token on SwitchboardEgressGate.reply (ChannelSwitchboardSink) raises FencingError
+    #    and persists zero ChannelMessages.
     async with pg_database.session() as session:
         with pytest.raises(FencingError):
-            await gate.reply_to(
+            await gate.reply(
                 session,
-                target_channel_id=ch.channel_id,
-                thread_id=t_sender.thread_id,
-                turn_id="turn_stale",
-                expected_token=stale_token,
+                endpoint_id=f"thread:{t_sender.thread_id}",
+                source_id=f"channel:{ch.channel_id}",
+                stream_id="turn_stale",
+                expected_fencing_token=stale_token,
                 content="should not persist via gate",
                 auto_commit=False,
             )
@@ -1079,10 +1189,13 @@ async def test_unacked_wake_hop_floor_cross_channel_reply_idempotency_zero_limit
     pg_database: Database,
     redis_client: RedisClient,
 ) -> None:
-    """Verify P1-5/P2-1/P2-3 router and EgressGate anti-loop & addressing invariants."""
+    """Verify router and ChannelSwitchboardSink anti-loop & addressing invariants."""
     t0 = datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)
-    router = MessageRouter(redis_client, max_wake_hops=10, auto_wake_idle_reset_seconds=60)
-    gate = EgressGate(router=router, redis=redis_client)
+    stack = make_switchboard_stack(
+        redis_client, max_wake_hops=10, auto_wake_idle_reset_seconds=60
+    )
+    router = stack.router
+    gate = stack.egress_gate
 
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(
@@ -1210,35 +1323,43 @@ async def test_unacked_wake_hop_floor_cross_channel_reply_idempotency_zero_limit
         assert proactive_post.message.hop_count == 0
         assert proactive_post.woken_members == (f"thread:{t_default.thread_id}",)
 
-        # 4. EgressGate.commit_chat_message leaves reply_to=None for non-user OR cross-channel
-        #    trigger_message (P1-5 #2).
+        # 4. ChannelSwitchboardSink (via SwitchboardEgressGate) leaves reply_to=None for non-user
+        #    OR cross-channel triggers.
         claimed = await repositories.claim_pending_threads(
             session, worker_id="wk_gate_trig", batch_size=1, lease_ttl_seconds=30
         )
         token = claimed[0].fencing_token
         res_non_user_trig = await gate.commit_chat_message(
             session,
-            target_channel_id=ch1.channel_id,
-            thread_id=t_default.thread_id,
-            turn_id="turn_non_user_trig",
-            expected_token=token,
+            endpoint_id=f"thread:{t_default.thread_id}",
+            source_id=f"channel:{ch1.channel_id}",
+            stream_id="turn_non_user_trig",
+            expected_fencing_token=token,
             content="reply to bot trigger",
-            trigger_message=proactive_post.message,
+            sink_context={
+                "channel_id": ch1.channel_id,
+                "trigger_from_kind": proactive_post.message.from_kind,
+                "trigger_message_id": proactive_post.message.message_id,
+            },
             auto_commit=False,
         )
-        assert res_non_user_trig.message.reply_to is None
+        assert res_non_user_trig.details["reply_to"] is None
 
         res_xch_user_trig = await gate.commit_chat_message(
             session,
-            target_channel_id=ch1.channel_id,
-            thread_id=t_default.thread_id,
-            turn_id="turn_xch_user_trig",
-            expected_token=token,
+            endpoint_id=f"thread:{t_default.thread_id}",
+            source_id=f"channel:{ch1.channel_id}",
+            stream_id="turn_xch_user_trig",
+            expected_fencing_token=token,
             content="reply with cross-channel user trigger",
-            trigger_message=ch2_user_msg.message,
+            sink_context={
+                "channel_id": ch2.channel_id,
+                "trigger_from_kind": ch2_user_msg.message.from_kind,
+                "trigger_message_id": ch2_user_msg.message.message_id,
+            },
             auto_commit=False,
         )
-        assert res_xch_user_trig.message.reply_to is None
+        assert res_xch_user_trig.details["reply_to"] is None
 
         # 5. Quiet-channel cooldown recharge honors auto_wake_credit_limit == 0 (P2-3).
         rg_zero = await repositories.create_resource_group(

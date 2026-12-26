@@ -30,8 +30,6 @@ from typing import Any
 import httpx
 import pytest
 
-from kaly.egress.gate import EgressGate
-from kaly.egress.router import MessageRouter
 from kaly.gateway.deps import GatewayDependencies
 from kaly.gateway.errors import GatewayHTTPError
 from kaly.gateway.router import register_gateway
@@ -69,6 +67,8 @@ from kaly.storage.redis import RedisClient
 from kaly.transport.context import TUNNEL_SCOPE_KEY, TunnelContext
 from kaly.transport.runtime_mcp import RuntimeMcpApp
 from kaly.worker.machine_rpc import LocalMachineCommandDispatcher
+
+from .conftest import make_switchboard_stack
 
 
 def _fake_machine(
@@ -411,10 +411,11 @@ async def test_pg_namespace_isolation_fail_closed_capabilities_and_mcp(
         )
         await s.commit()
 
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    egress = sb.egress_gate
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=_StubDispatcher(),  # type: ignore[arg-type]
     )
@@ -549,6 +550,7 @@ async def test_pg_namespace_isolation_fail_closed_capabilities_and_mcp(
 
     executor_with_custom = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=_StubDispatcher(),  # type: ignore[arg-type]
         custom_handlers={"custom_preformatted_err": _raw_mcp_error_tool},
@@ -751,10 +753,11 @@ async def test_pg_same_namespace_cross_rg_machine_tools_and_derived_ownership(
         )
         await s.commit()
 
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    egress = sb.egress_gate
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=_PositiveDispatcher(),  # type: ignore[arg-type]
     )
@@ -927,10 +930,11 @@ async def test_pg_agent_machine_fork_create_from_source_and_real_tmux_layer3(
         artifact_store=art_store,
         database=pg_database,
     )
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    egress = sb.egress_gate
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=dispatcher,
         artifact_store=art_store,
@@ -1177,6 +1181,7 @@ async def test_pg_agent_machine_fork_create_from_source_and_real_tmux_layer3(
 
         busy_exec = KalyRuntimeToolExecutor(
             database=pg_database,
+            switchboard=sb.switchboard,
             egress_gate=egress,
             machine_dispatcher=_BusyAndRollbackDispatcher("busy"),  # type: ignore[arg-type]
         )
@@ -1186,6 +1191,7 @@ async def test_pg_agent_machine_fork_create_from_source_and_real_tmux_layer3(
         # Duplicate mount alias triggers DB ConflictError -> compensating retire_machine!
         rb_exec = KalyRuntimeToolExecutor(
             database=pg_database,
+            switchboard=sb.switchboard,
             egress_gate=egress,
             machine_dispatcher=_BusyAndRollbackDispatcher("ok"),  # type: ignore[arg-type]
         )
@@ -1483,10 +1489,11 @@ async def test_pg_create_machine_fork_policy_lost_and_layer3_wait_signal_output(
         artifact_store=art_store,
         database=pg_database,
     )
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    egress = sb.egress_gate
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=dispatcher,
         artifact_store=art_store,
@@ -1644,6 +1651,7 @@ async def test_pg_create_machine_fork_policy_lost_and_layer3_wait_signal_output(
 
         lost_exec = KalyRuntimeToolExecutor(
             database=pg_database,
+            switchboard=sb.switchboard,
             egress_gate=egress,
             machine_dispatcher=_LostForkDispatcher(),  # type: ignore[arg-type]
         )
@@ -1728,6 +1736,7 @@ async def test_pg_create_machine_fork_policy_lost_and_layer3_wait_signal_output(
         )
         l3_exec = KalyRuntimeToolExecutor(
             database=pg_database,
+            switchboard=sb.switchboard,
             egress_gate=egress,
             machine_dispatcher=_Layer3Dispatcher(),  # type: ignore[arg-type]
         )
@@ -1807,17 +1816,20 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
     )
     runtime = OpenSolMachineRuntime(profiles={"e2b": boot_e2b}, opensol_module=fake)
     registry = MachineBackendRegistry(opensol_runtime=runtime)
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    router = sb.router
+    egress = sb.egress_gate
     art_store = LocalFsArtifactStore(data_dir=tmp_path / "p23_art")
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=art_store,
     )
     oar_driver = OarTurnDriver(
         database=pg_database,
+        switchboard=sb.switchboard,
         redis=redis_client,
         registry=registry,
         tool_executor=tool_executor,
@@ -1956,6 +1968,7 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
         runner_no_oar = ThreadLoopRunner(
             database=pg_database,
             redis=redis_client,
+            switchboard=sb.switchboard,
             admission_guard=AdmissionGuard(_RevokingAdmission()),  # type: ignore[arg-type]
             model_gateway=_DummyGateway(),  # type: ignore[arg-type]
             egress_gate=egress,
@@ -2006,13 +2019,14 @@ async def test_pg_thread_revocation_event_scopes_oar_credential_eviction(
                 status="failed",
                 reason="revoked_during_oar",
                 host_machine_id=h_cross.machine_id,
-                last_transcript_event_seq=int(kwargs.get("last_transcript_event_seq") or 0),
+                last_folded_event_seq=int(kwargs.get("last_folded_event_seq") or 0),
             )
 
         oar_driver.execute_turn = _fake_oar_execute_turn  # type: ignore[method-assign]
         runner_oar = ThreadLoopRunner(
             database=pg_database,
             redis=redis_client,
+            switchboard=sb.switchboard,
             admission_guard=AdmissionGuard(_RevokingAdmission()),  # type: ignore[arg-type]
             model_gateway=_DummyGateway(),  # type: ignore[arg-type]
             egress_gate=egress,
@@ -2069,8 +2083,8 @@ async def test_pg_create_machine_keep_awake_and_source_machine_errors_rollback(
     """
     from datetime import timedelta
 
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    egress = sb.egress_gate
     art_store = LocalFsArtifactStore(data_dir=tmp_path / "p16_art")
 
     create_calls: list[dict[str, Any]] = []
@@ -2112,6 +2126,7 @@ async def test_pg_create_machine_keep_awake_and_source_machine_errors_rollback(
 
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=_RecordingDispatcher(),  # type: ignore[arg-type]
         artifact_store=art_store,
@@ -2297,8 +2312,9 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
     )
     runtime = OpenSolMachineRuntime(profiles={"e2b": boot_e2b}, opensol_module=fake)
     registry = MachineBackendRegistry(opensol_runtime=runtime)
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    router = sb.router
+    egress = sb.egress_gate
     art_store = LocalFsArtifactStore(data_dir=tmp_path / "p14_art")
 
     executed_tools: list[str] = []
@@ -2341,6 +2357,7 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
     ]
     tool_executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=UnconfiguredMachineCommandDispatcher(),
         artifact_store=art_store,
@@ -2514,6 +2531,7 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
         runner = ThreadLoopRunner(
             database=pg_database,
             redis=redis_client,
+            switchboard=sb.switchboard,
             admission_guard=AdmissionGuard(_ScriptedAdmission()),  # type: ignore[arg-type]
             model_gateway=_ScriptedGateway(),  # type: ignore[arg-type]
             egress_gate=egress,
@@ -2648,6 +2666,23 @@ async def test_pg_runner_preturn_revocation_and_mid_batch_tool_revocation(
         }
         assert tool_returns_by_id["tc_p14_1"] == {"ok": True, "step": 1}
         assert tool_returns_by_id["tc_p14_2"] == {"status": "revoked_before_execution"}
+        async with pg_database.session() as s:
+            rev_events = await repositories.list_thread_events(
+                s, th_a.thread_id, after_seq=0, limit=200
+            )
+        assert any(
+            ev.event_type == "tool_call"
+            and ev.payload_json.get("tool_call_id") == "tc_p14_2"
+            and ev.payload_json.get("origin") == "builtin"
+            for ev in rev_events
+        )
+        assert any(
+            ev.event_type == "tool_result"
+            and ev.payload_json.get("tool_call_id") == "tc_p14_2"
+            and ev.payload_json.get("status") == "cancelled"
+            and ev.payload_json.get("output") == {"status": "revoked_before_execution"}
+            for ev in rev_events
+        )
         repaired_snap, _notices = await repair_interrupted_history(
             None,
             thread_id=th_a.thread_id,
@@ -2682,8 +2717,8 @@ async def test_pg_attached_machine_forces_null_keep_awake_tool_and_gateway(
 
     from fastapi import FastAPI
 
-    router = MessageRouter(redis_client)
-    egress = EgressGate(router=router, redis=redis_client)
+    sb = make_switchboard_stack(redis_client)
+    egress = sb.egress_gate
     art_store = LocalFsArtifactStore(data_dir=tmp_path / "p34_art")
 
     create_calls: list[dict[str, Any]] = []
@@ -2730,6 +2765,7 @@ async def test_pg_attached_machine_forces_null_keep_awake_tool_and_gateway(
     dispatcher = _AlwaysReturnsAwakeDispatcher()
     executor = KalyRuntimeToolExecutor(
         database=pg_database,
+        switchboard=sb.switchboard,
         egress_gate=egress,
         machine_dispatcher=dispatcher,  # type: ignore[arg-type]
         artifact_store=art_store,

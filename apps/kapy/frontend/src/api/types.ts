@@ -245,6 +245,96 @@ export interface ResourceGroupRetireRequest {
 export type ChannelStatus = "active" | "archived";
 export type DispatchPolicy = "targeted" | "moderator" | "broadcast";
 export type ChannelMemberRole = "member" | "moderator" | "observer";
+export type SwitchboardPriority = "low" | "normal" | "high";
+export type ChannelWakePriority = "normal" | "high";
+export type ChannelAmbientDelivery = "context_on_wake" | "low" | "none";
+export type SwitchboardSinkKind = "direct" | "channel" | string;
+
+export interface SwitchboardSource {
+  endpoint_id?: string;
+  source_id: string;
+  display_name?: string | null;
+  writable: boolean;
+  coalesce_low: boolean;
+  sink_kind: SwitchboardSinkKind;
+  sink_config?: Record<string, unknown>;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SwitchboardSourceInput {
+  source_id: string;
+  display_name?: string | null;
+  writable?: boolean;
+  coalesce_low?: boolean;
+  sink_kind?: SwitchboardSinkKind;
+  sink_config?: Record<string, unknown>;
+}
+
+export interface SwitchboardEndpoint {
+  endpoint_id: string;
+  namespace: string;
+  resource_group_id: string;
+  consumer_kind: string;
+  consumer_id: string;
+  status: "active" | "retired" | string;
+  protocol_version: string;
+  last_inbox_seq: number;
+  max_consumed_inbox_seq: number;
+  low_max_defer_seconds: number | null;
+  sources: SwitchboardSource[];
+  created_at?: string;
+  updated_at?: string;
+  retired_at?: string | null;
+}
+
+export interface SwitchboardEndpointPatchRequest {
+  low_max_defer_seconds?: number | null;
+}
+
+export interface SwitchboardInboxEnqueueRequest {
+  source_id?: string;
+  priority?: SwitchboardPriority;
+  content: MessageContent | string;
+  sender?: string | null;
+  idempotency_key?: string | null;
+  external_message_id?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface SwitchboardInboxItem {
+  inbox_id: string;
+  inbox_seq: number;
+  endpoint_id: string;
+  source_id: string;
+  priority: SwitchboardPriority;
+  arrived_at: string;
+  due_at: string | null;
+  status: "pending" | "consumed" | "withdrawn" | "dropped" | string;
+  idempotency_key?: string | null;
+  external_message_id?: string | null;
+  sender?: string | null;
+  drop_reason?: string | null;
+  consumed_at?: string | null;
+  created?: boolean;
+  thread_id?: string;
+}
+
+export interface SwitchboardPollResponse {
+  endpoint_id: string;
+  thread_id?: string;
+  woken: boolean;
+  pending_low_count: number;
+}
+
+export interface SwitchboardWithdrawResponse {
+  endpoint_id?: string;
+  thread_id?: string;
+  inbox_id?: string | null;
+  external_message_id?: string | null;
+  message_id?: string | null;
+  withdrawn_count: number;
+}
 
 export interface ChannelMember {
   channel_id?: string;
@@ -252,6 +342,8 @@ export interface ChannelMember {
   actor_id: string;
   role: ChannelMemberRole;
   auto_wake: boolean;
+  wake_priority?: ChannelWakePriority;
+  ambient_delivery?: ChannelAmbientDelivery;
   last_consumed_seq: number;
   created_at?: string;
   updated_at?: string;
@@ -262,6 +354,8 @@ export interface ChannelMemberInput {
   actor_id: string;
   role?: ChannelMemberRole;
   auto_wake?: boolean;
+  wake_priority?: ChannelWakePriority;
+  ambient_delivery?: ChannelAmbientDelivery;
 }
 
 export interface Channel {
@@ -349,6 +443,7 @@ export interface ChannelDeliverRequest {
   reply_to?: string | null;
   stream_id?: string | null;
   display_name?: string | null;
+  priority_hint?: SwitchboardPriority | null;
   content: MessageContent | string;
   metadata?: Record<string, unknown>;
 }
@@ -376,6 +471,8 @@ export interface ThreadChannelMembership {
   channel_id: string;
   role: ChannelMemberRole;
   auto_wake: boolean;
+  wake_priority?: ChannelWakePriority;
+  ambient_delivery?: ChannelAmbientDelivery;
   last_consumed_seq: number;
   created_at?: string;
   updated_at?: string;
@@ -385,6 +482,8 @@ export interface ThreadChannelMembershipInput {
   channel_id: string;
   role?: ChannelMemberRole;
   auto_wake?: boolean;
+  wake_priority?: ChannelWakePriority;
+  ambient_delivery?: ChannelAmbientDelivery;
 }
 
 /**
@@ -408,9 +507,11 @@ export interface Thread {
   status: ThreadStatus;
   profile_id: string | null;
   has_pending_work?: boolean;
+  low_max_defer_seconds?: number | null;
   harness_config?: Record<string, unknown> | null;
   last_config_hash: string | null;
   last_seq: number;
+  sources?: SwitchboardSource[];
   channel_memberships: ThreadChannelMembership[];
   machines: ThreadMachineMount[];
   created_at?: string;
@@ -422,15 +523,121 @@ export interface ThreadCreateRequest {
   resource_group_id: string;
   thread_id?: string;
   profile_id?: string | null;
+  low_max_defer_seconds?: number | null;
   harness_config?: Record<string, unknown> | null;
+  sources?: SwitchboardSourceInput[];
   channel_memberships?: ThreadChannelMembershipInput[];
   machine_mounts?: ThreadMachineMount[];
 }
 
+export type ThreadTrajectoryEventType =
+  | "input_ingested"
+  | "context_injected"
+  | "assistant_step"
+  | "tool_call"
+  | "tool_result"
+  | "egress_held"
+  | "reply_committed"
+  | "turn_silent_done";
+
+export type ContextInjectedKind =
+  | "recovery_notice"
+  | "machine_state_update"
+  | "egress_recovery_prompt"
+  | "context_rebuilt_notice";
+
+export type ToolCallOrigin = "builtin" | "runtime_mcp" | "ext_mcp" | "oar_native";
+
+export type ToolResultStatus =
+  | "completed"
+  | "failed"
+  | "policy_denied"
+  | "cancelled"
+  | "interrupted";
+
+export interface TokenUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+}
+
+export interface AssistantStepToolCall {
+  tool_call_id: string;
+  tool_name: string;
+  args: Record<string, unknown>;
+  thought_signature?: string | null;
+}
+
+export interface AssistantStepPayload {
+  turn_id?: string;
+  step?: number;
+  harness_type?: AgentHarness | string;
+  provider_family?: string | null;
+  model?: string | null;
+  thinking?: string | null;
+  thought_signature?: string | null;
+  text?: string | null;
+  tool_calls?: AssistantStepToolCall[];
+  finish_reason?: string | null;
+  usage?: TokenUsage;
+}
+
+export interface ToolCallPayload {
+  turn_id?: string;
+  step?: number | null;
+  tool_call_id?: string;
+  tool_name?: string;
+  args?: Record<string, unknown>;
+  origin?: ToolCallOrigin | string;
+}
+
+export interface ToolResultPayload {
+  turn_id?: string;
+  step?: number | null;
+  tool_call_id?: string;
+  tool_name?: string;
+  status?: ToolResultStatus | string;
+  output?: unknown;
+  artifact_id?: string | null;
+  sha256?: string | null;
+  truncated?: boolean;
+}
+
+export interface ContextInjectedPayload {
+  turn_id?: string;
+  kind?: ContextInjectedKind | string;
+  text?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface EgressHeldPayload {
+  turn_id?: string;
+  step?: number | null;
+  draft_id?: string;
+  reason?: string;
+  held_text?: string;
+}
+
+export interface ReplyCommittedPayload {
+  turn_id?: string;
+  source_id?: string;
+  method?: "stream" | "reply_tool" | "deliver_draft" | string;
+  text?: string;
+  attachments?: MessageAttachment[];
+  external_message_id?: string | null;
+  receipt?: Record<string, unknown>;
+  draft_id?: string;
+}
+
+export interface TurnSilentDonePayload {
+  turn_id?: string;
+  step?: number | null;
+}
+
 export interface ThreadEvent {
   seq: number;
-  event_type?: string;
-  type?: string;
+  event_type?: ThreadTrajectoryEventType | string;
+  type?: ThreadTrajectoryEventType | string;
   turn_id?: string | null;
   causation_message_id?: string | null;
   created_at?: string;
@@ -450,7 +657,9 @@ export interface ThreadCancelRequest {
 }
 
 export interface ThreadWithdrawRequest {
-  message_id: string;
+  inbox_id?: string;
+  external_message_id?: string;
+  message_id?: string;
 }
 
 export interface ThreadArchiveRequest {
@@ -787,12 +996,28 @@ export interface StreamEphemeralDeltaFrame {
   type: "ephemeral_delta";
   sub_id: string;
   channel_id?: string;
+  endpoint_id?: string;
+  source_id?: string;
   from?: ActorRef;
   stream_id?: string;
   thread_id?: string;
   turn_id?: string;
   part_index: number;
   delta: string | EphemeralDeltaPayload;
+}
+
+export interface StreamSwitchboardReplyFrame {
+  type: "switchboard_reply";
+  sub_id: string;
+  reply_id?: string;
+  endpoint_id?: string;
+  source_id?: string;
+  thread_id?: string;
+  stream_id?: string;
+  idempotency_key?: string | null;
+  content?: MessageContent;
+  metadata?: Record<string, unknown>;
+  created_at?: string;
 }
 
 export interface StreamErrorFrame {
@@ -814,5 +1039,6 @@ export type ServerStreamFrame =
   | StreamLiveEventFrame
   | StreamExecutionStepFrame
   | StreamEphemeralDeltaFrame
+  | StreamSwitchboardReplyFrame
   | StreamErrorFrame
   | StreamPongFrame;

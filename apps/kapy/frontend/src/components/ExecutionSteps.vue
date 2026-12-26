@@ -2,9 +2,18 @@
 /**
  * Collapsible execution-step trace rendered inline on channel messages or
  * in-flight turns (`execution_step` frames from `WS /api/stream`).
+ *
+ * Delegates individual trajectory card rendering to `TrajectoryEventItem.vue`
+ * while summarizing turn activity badges on the collapsible toggle header.
  */
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import type { ExecutionStepRecord } from "../api/stream";
+import {
+  describeTrajectoryEvent,
+  summarizeExecutionSteps,
+  trajectoryBadgeClass,
+} from "../utils/helpers";
+import TrajectoryEventItem from "./TrajectoryEventItem.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -20,26 +29,22 @@ const props = withDefaults(
 
 const expanded = ref(props.defaultExpanded);
 
-function stepTitle(step: ExecutionStepRecord): string {
-  const ev = step.event;
-  const kind =
-    (typeof ev.event_type === "string" && ev.event_type) ||
-    (typeof ev.type === "string" && ev.type) ||
-    "step";
-  const toolName =
-    (typeof ev.tool_name === "string" && ev.tool_name) ||
-    (typeof ev.name === "string" && ev.name) ||
-    "";
-  return toolName ? `${kind}: ${toolName}` : kind;
-}
+const summaryBadges = computed(() => summarizeExecutionSteps(props.steps));
 
-function formatPayload(event: Record<string, unknown>): string {
-  try {
-    return JSON.stringify(event, null, 2);
-  } catch {
-    return String(event);
-  }
-}
+const stepRows = computed(() =>
+  props.steps.map((step) => ({
+    key: `${step.thread_id}:${step.thread_seq}`,
+    step,
+    view: describeTrajectoryEvent(step.event),
+    metaText: [
+      `thread=${step.thread_id}`,
+      `seq=${step.thread_seq}`,
+      step.turn_id ? `turn=${step.turn_id}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  })),
+);
 </script>
 
 <template>
@@ -51,25 +56,30 @@ function formatPayload(event: Record<string, unknown>): string {
       data-testid="execution-steps-toggle"
       @click="expanded = !expanded"
     >
-      <span>{{ label }} ({{ steps.length }})</span>
+      <span class="row-wrap" style="gap: 6px; align-items: center">
+        <span>{{ label }} ({{ steps.length }})</span>
+        <span
+          v-for="(badge, idx) in summaryBadges"
+          :key="`sum:${idx}:${badge.label}`"
+          class="badge"
+          :class="trajectoryBadgeClass(badge.tone)"
+          data-testid="exec-steps-summary-badge"
+        >
+          {{ badge.label }}
+        </span>
+      </span>
       <span class="mono">{{ expanded ? "[-]" : "[+]" }}</span>
     </button>
 
     <div v-if="expanded" class="exec-steps-list" data-testid="execution-steps-list">
-      <div
-        v-for="step in steps"
-        :key="`${step.thread_id}:${step.thread_seq}`"
-        class="exec-step-item"
-      >
-        <div class="row-wrap" style="justify-content: space-between">
-          <strong class="mono">{{ stepTitle(step) }}</strong>
-          <span class="muted mono">
-            thread={{ step.thread_id }} · seq={{ step.thread_seq }}
-            <template v-if="step.turn_id"> · turn={{ step.turn_id }}</template>
-          </span>
-        </div>
-        <pre class="exec-step-payload mono">{{ formatPayload(step.event) }}</pre>
-      </div>
+      <TrajectoryEventItem
+        v-for="row in stepRows"
+        :key="row.key"
+        :view="row.view"
+        :raw-event="row.step.event"
+        :meta-text="row.metaText"
+        test-id-prefix="exec-step"
+      />
     </div>
   </div>
 </template>

@@ -30,8 +30,8 @@ from typing import Any
 
 from fastapi import FastAPI
 
+from .channel_switchboard import build_switchboard_channel_stack
 from .config import KalySettings
-from .egress.gate import EgressGate
 from .egress.router import MessageRouter
 from .gateway.deps import GatewayDependencies
 from .gateway.machine_dispatch import (
@@ -42,6 +42,7 @@ from .gateway.router import register_gateway
 from .loop.oar_driver import OarTurnDriver
 from .loop.runner import ThreadLoopRunner
 from .loop.tools import KalyRuntimeToolExecutor
+from .loop.wake_hook import ThreadWakeHook
 from .machine.keepalive import KeepAwakeManager
 from .machine.registry import MachineBackendRegistry, create_default_registry
 from .machine.snapshots import PortableSnapshotBackend
@@ -53,6 +54,8 @@ from .spi.standalone import LocalFsArtifactStore
 from .storage import repositories
 from .storage.db import Database
 from .storage.redis import MACHINE_REVOCATIONS_CHANNEL, RedisClient
+from .switchboard.egress import SwitchboardEgressGate
+from .switchboard.service import SwitchboardService
 from .worker.machine_rpc import (
     LocalMachineCommandDispatcher,
     MachineRpcWorker,
@@ -191,9 +194,10 @@ class WorkerRuntime:
     registry: MachineBackendRegistry
     keep_awake_manager: KeepAwakeManager
     snapshot_backend: PortableSnapshotBackend
+    switchboard: SwitchboardService
     message_router: MessageRouter
     member_service: ChannelMemberService
-    egress_gate: EgressGate
+    egress_gate: SwitchboardEgressGate
     admission_guard: AdmissionGuard
     machine_dispatcher: LocalMachineCommandDispatcher
     tool_executor: KalyRuntimeToolExecutor
@@ -380,21 +384,18 @@ def create_worker_runtime(
         max_keep_awake_seconds=resolved.max_keep_awake_seconds,
     )
 
-    message_router = MessageRouter(
-        resolved_infra.redis,
+    stack = build_switchboard_channel_stack(
+        redis=resolved_infra.redis,
+        wake_hook=ThreadWakeHook(),
         max_wake_hops=resolved.max_wake_hops,
         auto_wake_idle_reset_seconds=resolved.auto_wake_idle_reset_seconds,
-    )
-    member_service = ChannelMemberService(
-        router=message_router,
-        redis=resolved_infra.redis,
         callback_allowed_hosts=resolved.member_callback_allowed_hosts,
+        actor_callbacks=resolved_infra.integration.actor_callbacks,
     )
-    egress_gate = EgressGate(
-        router=message_router,
-        member_service=member_service,
-        redis=resolved_infra.redis,
-    )
+    switchboard = stack.switchboard
+    message_router = stack.router
+    member_service = stack.member_service
+    egress_gate = stack.egress_gate
     admission_guard = AdmissionGuard(resolved_infra.integration.admission)
 
     machine_dispatcher = LocalMachineCommandDispatcher(
@@ -406,8 +407,8 @@ def create_worker_runtime(
     )
     tool_executor = KalyRuntimeToolExecutor(
         database=resolved_infra.database,
+        switchboard=switchboard,
         egress_gate=egress_gate,
-        member_service=member_service,
         machine_dispatcher=machine_dispatcher,
         artifact_store=effective_artifact_store,
         telemetry=resolved_infra.integration.telemetry,
@@ -416,24 +417,31 @@ def create_worker_runtime(
     )
     oar_driver = OarTurnDriver(
         database=resolved_infra.database,
+        switchboard=switchboard,
         registry=resolved_registry,
         tool_executor=tool_executor,
         artifact_store=effective_artifact_store,
         redis=resolved_infra.redis,
         telemetry=resolved_infra.integration.telemetry,
         host_asgi_app=resolved_infra.integration.host_asgi_app,
+        trajectory_inline_max_bytes=resolved.trajectory_inline_max_bytes,
     )
     runner = ThreadLoopRunner(
         database=resolved_infra.database,
         redis=resolved_infra.redis,
+        switchboard=switchboard,
         admission_guard=admission_guard,
         model_gateway=resolved_infra.integration.model_gateway,
         egress_gate=egress_gate,
         tool_executor=tool_executor,
+        artifact_store=effective_artifact_store,
         telemetry=resolved_infra.integration.telemetry,
         actor_callbacks=resolved_infra.integration.actor_callbacks,
         oar_driver=oar_driver,
         machine_registry=resolved_registry,
+        max_contiguous_runs_per_lease=resolved.max_contiguous_runs_per_lease,
+        lease_ttl_seconds=resolved.lease_ttl_seconds,
+        trajectory_inline_max_bytes=resolved.trajectory_inline_max_bytes,
     )
     pool = WorkerPool(
         database=resolved_infra.database,
@@ -484,6 +492,7 @@ def create_worker_runtime(
         registry=resolved_registry,
         keep_awake_manager=keep_awake_manager,
         snapshot_backend=snapshot_backend,
+        switchboard=switchboard,
         message_router=message_router,
         member_service=member_service,
         egress_gate=egress_gate,
@@ -602,6 +611,7 @@ def create_app(
 
     worker_runtime: WorkerRuntime | None = None
     machine_dispatcher: MachineCommandDispatcher
+    switchboard: SwitchboardService
     message_router: MessageRouter
     member_service: ChannelMemberService
 
@@ -613,20 +623,21 @@ def create_app(
             enable_machine_rpc=False,
         )
         machine_dispatcher = worker_runtime.machine_dispatcher
+        switchboard = worker_runtime.switchboard
         message_router = worker_runtime.message_router
         member_service = worker_runtime.member_service
     else:
         machine_dispatcher = RedisMachineCommandDispatcher(infra.redis)
-        message_router = MessageRouter(
-            infra.redis,
+        stack = build_switchboard_channel_stack(
+            redis=infra.redis,
+            wake_hook=ThreadWakeHook(),
             max_wake_hops=resolved.max_wake_hops,
             auto_wake_idle_reset_seconds=resolved.auto_wake_idle_reset_seconds,
-        )
-        member_service = ChannelMemberService(
-            router=message_router,
-            redis=infra.redis,
             callback_allowed_hosts=resolved.member_callback_allowed_hosts,
         )
+        switchboard = stack.switchboard
+        message_router = stack.router
+        member_service = stack.member_service
 
     api_token = (
         resolved.api_token.get_secret_value() if resolved.api_token is not None else None
@@ -644,6 +655,7 @@ def create_app(
     deps = GatewayDependencies(
         infra.database,
         infra.redis,
+        switchboard=switchboard,
         message_router=message_router,
         member_service=member_service,
         machine_dispatcher=machine_dispatcher,

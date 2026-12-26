@@ -1,7 +1,8 @@
-"""Shared internal ASGI body, header, context, and upstream-streaming helpers."""
+"""Shared internal ASGI body, header, MCP JSON-RPC, context, and upstream-streaming helpers."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -88,6 +89,63 @@ async def read_bounded_body(receive: ASGIReceive, max_bytes: int) -> bytes:
         if not event.get("more_body", False):
             break
     return b"".join(chunks)
+
+
+def header_value(scope: Mapping[str, Any], name: str) -> str | None:
+    """Return the first case-insensitive header value from an ASGI ``scope``, or ``None``."""
+    target = name.lower().encode("latin-1")
+    for raw_k, raw_v in scope.get("headers") or []:
+        if raw_k.lower() == target:
+            return raw_v.decode("latin-1")
+    return None
+
+
+def extract_mcp_tool_call_id(
+    scope: Mapping[str, Any], params: Mapping[str, Any]
+) -> str | None:
+    """Extract ``tool_call_id`` in precedence: ``X-Tool-Call-Id`` > ``params`` > ``_meta``."""
+    hdr = header_value(scope, "x-tool-call-id")
+    if hdr and hdr.strip():
+        return hdr.strip()
+    direct = params.get("tool_call_id")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    meta = params.get("_meta")
+    if isinstance(meta, Mapping):
+        meta_id = meta.get("tool_call_id")
+        if isinstance(meta_id, str) and meta_id.strip():
+            return meta_id.strip()
+    return None
+
+
+def mcp_rpc_result(req_id: Any, result: Any) -> dict[str, Any]:
+    """Build a JSON-RPC 2.0 success envelope."""
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def mcp_rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    """Build a JSON-RPC 2.0 error envelope."""
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def make_mcp_tool_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
+    """Wrap a tool outcome into an MCP ``CallToolResult`` dictionary."""
+    if (
+        isinstance(payload, Mapping)
+        and isinstance(payload.get("content"), list)
+        and "isError" in payload
+    ):
+        result = dict(payload)
+        result["isError"] = bool(payload.get("isError")) or is_error
+        return result
+    if isinstance(payload, str):
+        text = payload
+    else:
+        text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return {
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error,
+    }
 
 
 def filter_request_headers(
@@ -187,7 +245,12 @@ __all__ = [
     "PayloadTooLargeError",
     "STRIPPED_REQUEST_HEADERS",
     "STRIPPED_RESPONSE_HEADERS",
+    "extract_mcp_tool_call_id",
     "filter_request_headers",
+    "header_value",
+    "make_mcp_tool_result",
+    "mcp_rpc_error",
+    "mcp_rpc_result",
     "read_bounded_body",
     "require_tunnel_context",
     "stream_upstream_http",

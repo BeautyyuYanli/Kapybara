@@ -9,6 +9,8 @@
  *   is configured, and invokes `onUnauthorized` on HTTP `401` before throwing.
  * - Preserves raw binary request/response payloads on machine file upload and
  *   download endpoints to match `apps/kapy/backend/src/kapy/api/proxy_routes.py`.
+ * - Exposes Switchboard v1 endpoint/source/inbox/poll/withdraw helpers
+ *   (`/api/switchboard/*`) alongside Thread `/inbox` and `/poll` convenience routes.
  */
 
 import { getWebToken, requireAuth } from "./auth";
@@ -62,6 +64,14 @@ import type {
   RevocationRequest,
   SnapshotCreateRequest,
   SnapshotResponse,
+  SwitchboardEndpoint,
+  SwitchboardEndpointPatchRequest,
+  SwitchboardInboxEnqueueRequest,
+  SwitchboardInboxItem,
+  SwitchboardPollResponse,
+  SwitchboardSource,
+  SwitchboardSourceInput,
+  SwitchboardWithdrawResponse,
   Thread,
   ThreadArchiveRequest,
   ThreadCancelRequest,
@@ -670,6 +680,76 @@ export class KapyHttpClient {
   }
 
   // -------------------------------------------------------------------------
+  // Kaly Proxy: Switchboard v1 (`/api/switchboard/endpoints/*`)
+  // -------------------------------------------------------------------------
+
+  getSwitchboardEndpoint(endpointId: string): Promise<SwitchboardEndpoint> {
+    return this.requestJson<SwitchboardEndpoint>(
+      "GET",
+      `/api/switchboard/endpoints/${seg(endpointId)}`,
+    );
+  }
+
+  patchSwitchboardEndpoint(
+    endpointId: string,
+    payload: SwitchboardEndpointPatchRequest,
+  ): Promise<SwitchboardEndpoint> {
+    return this.requestJson<SwitchboardEndpoint>(
+      "PATCH",
+      `/api/switchboard/endpoints/${seg(endpointId)}`,
+      { body: payload },
+    );
+  }
+
+  bindSwitchboardSource(
+    endpointId: string,
+    payload: SwitchboardSourceInput,
+  ): Promise<SwitchboardSource> {
+    return this.requestJson<SwitchboardSource>(
+      "POST",
+      `/api/switchboard/endpoints/${seg(endpointId)}/sources`,
+      { body: payload },
+    );
+  }
+
+  unbindSwitchboardSource(endpointId: string, sourceId: string): Promise<unknown> {
+    return this.requestJson<unknown>(
+      "DELETE",
+      `/api/switchboard/endpoints/${seg(endpointId)}/sources`,
+      { query: [["source_id", sourceId]] },
+    );
+  }
+
+  enqueueSwitchboardInbox(
+    endpointId: string,
+    payload: SwitchboardInboxEnqueueRequest,
+  ): Promise<SwitchboardInboxItem> {
+    return this.requestJson<SwitchboardInboxItem>(
+      "POST",
+      `/api/switchboard/endpoints/${seg(endpointId)}/inbox`,
+      { body: payload },
+    );
+  }
+
+  pollSwitchboardEndpoint(endpointId: string): Promise<SwitchboardPollResponse> {
+    return this.requestJson<SwitchboardPollResponse>(
+      "POST",
+      `/api/switchboard/endpoints/${seg(endpointId)}/poll`,
+    );
+  }
+
+  withdrawSwitchboardInbox(
+    endpointId: string,
+    payload: ThreadWithdrawRequest,
+  ): Promise<SwitchboardWithdrawResponse> {
+    return this.requestJson<SwitchboardWithdrawResponse>(
+      "POST",
+      `/api/switchboard/endpoints/${seg(endpointId)}/withdraw`,
+      { body: payload },
+    );
+  }
+
+  // -------------------------------------------------------------------------
   // Kaly Proxy: Threads (`/api/threads`)
   // -------------------------------------------------------------------------
 
@@ -683,12 +763,12 @@ export class KapyHttpClient {
   }
 
   /**
-   * Fetch durable thread events by `seq` with optional repeated `event_types` filter,
-   * normalizing bare arrays or `{ events | items }` envelopes.
+   * Fetch durable thread events by `seq` with optional repeated `event_types` and `turn_id`
+   * filters, normalizing bare arrays or `{ events | items }` envelopes.
    */
   async listThreadEvents(
     threadId: string,
-    options?: { afterSeq?: number; limit?: number; eventTypes?: string[] },
+    options?: { afterSeq?: number; limit?: number; eventTypes?: string[]; turnId?: string },
   ): Promise<ThreadEvent[]> {
     const query: Array<[string, string]> = [];
     if (options?.afterSeq !== undefined) {
@@ -704,12 +784,33 @@ export class KapyHttpClient {
         }
       }
     }
+    if (options?.turnId?.trim()) {
+      query.push(["turn_id", options.turnId.trim()]);
+    }
     const resp = await this.requestJson<ThreadEvent[] | ThreadEventsResponse>(
       "GET",
       `/api/threads/${seg(threadId)}/events`,
       { query },
     );
     return unwrapList<ThreadEvent>(resp, ["events", "items"]);
+  }
+
+  enqueueThreadInbox(
+    threadId: string,
+    payload: SwitchboardInboxEnqueueRequest,
+  ): Promise<SwitchboardInboxItem> {
+    return this.requestJson<SwitchboardInboxItem>(
+      "POST",
+      `/api/threads/${seg(threadId)}/inbox`,
+      { body: payload },
+    );
+  }
+
+  pollThread(threadId: string): Promise<SwitchboardPollResponse> {
+    return this.requestJson<SwitchboardPollResponse>(
+      "POST",
+      `/api/threads/${seg(threadId)}/poll`,
+    );
   }
 
   mountThreadMachine(threadId: string, payload: ThreadMachineMount): Promise<Thread> {

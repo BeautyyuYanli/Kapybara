@@ -142,7 +142,15 @@ def test_pyproject_entry_point_and_dependencies() -> None:
     assert ep["kapy"] == "kapy_integration.adapter:build_adapter"
 
     deps = [dep.lower() for dep in data["project"]["dependencies"]]
-    for forbidden in ("kapy-backend", "kapy", "opentelemetry", "fastapi", "redis"):
+    for forbidden in (
+        "kapy-backend",
+        "kapy",
+        "kaly-member",
+        "kaly_member",
+        "opentelemetry",
+        "fastapi",
+        "redis",
+    ):
         assert not any(
             dep == forbidden or dep.startswith((f"{forbidden}>", f"{forbidden}=", f"{forbidden}["))
             for dep in deps

@@ -78,6 +78,22 @@ class KalySettings(BaseSettings):
             "and publishes wake nudges."
         ),
     )
+    max_contiguous_runs_per_lease: int = Field(
+        default=10,
+        ge=1,
+        description=(
+            "Maximum consecutive Switchboard runs executed inside a single Worker lease "
+            "before yielding cleanly for multi-Thread fairness."
+        ),
+    )
+    trajectory_inline_max_bytes: int = Field(
+        default=262144,
+        ge=1,
+        description=(
+            "Maximum UTF-8 byte size for storing tool_result outputs inline in "
+            "kaly_thread_events before spilling to ArtifactStore or storing a bounded preview."
+        ),
+    )
     machine_idle_stop_ttl_seconds: int = Field(
         default=900,
         ge=1,

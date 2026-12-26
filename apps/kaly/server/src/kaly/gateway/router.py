@@ -23,6 +23,7 @@ from . import (
     routes_machines,
     routes_member,
     routes_resource_groups,
+    routes_switchboard,
     routes_threads,
 )
 from .deps import GatewayDependencies
@@ -49,6 +50,7 @@ def create_gateway_router(deps: GatewayDependencies) -> APIRouter:
     combined = APIRouter(dependencies=[Depends(_bind_fallback_deps)])
     combined.include_router(routes_resource_groups.router)
     combined.include_router(routes_channels.router)
+    combined.include_router(routes_switchboard.router)
     combined.include_router(routes_threads.router)
     combined.include_router(routes_machines.router)
     combined.include_router(routes_member.router)

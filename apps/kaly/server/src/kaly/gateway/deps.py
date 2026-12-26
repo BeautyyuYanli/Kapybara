@@ -38,6 +38,7 @@ from kaly.storage.redis import (
     thread_control_key,
     thread_events_key,
 )
+from kaly.switchboard.service import SwitchboardService
 
 from .errors import GatewayHTTPError
 from .machine_dispatch import (
@@ -241,6 +242,7 @@ class GatewayDependencies:
         database: Database,
         redis: RedisClient,
         *,
+        switchboard: SwitchboardService | None = None,
         message_router: MessageRouter | None = None,
         member_service: ChannelMemberService | None = None,
         machine_dispatcher: MachineCommandDispatcher | None = None,
@@ -261,22 +263,22 @@ class GatewayDependencies:
         ws_replay_batch_size: int = 200,
         on_revocation: Callable[[Mapping[str, Any]], Awaitable[None] | None] | None = None,
     ) -> None:
+        from kaly.channel_switchboard import build_switchboard_channel_stack
+
         from .stream import GatewayStreamRegistry
 
         self.database: Database = database
         self.redis: RedisClient = redis
-        self.message_router: MessageRouter = (
-            message_router if message_router is not None else MessageRouter(redis)
+        stack = build_switchboard_channel_stack(
+            redis=redis,
+            switchboard=switchboard,
+            router=message_router,
+            member_service=member_service,
+            callback_allowed_hosts=member_callback_allowed_hosts,
         )
-        self.member_service: ChannelMemberService = (
-            member_service
-            if member_service is not None
-            else ChannelMemberService(
-                router=self.message_router,
-                redis=redis,
-                callback_allowed_hosts=member_callback_allowed_hosts,
-            )
-        )
+        self.switchboard: SwitchboardService = stack.switchboard
+        self.message_router: MessageRouter = stack.router
+        self.member_service: ChannelMemberService = stack.member_service
         self.machine_dispatcher: MachineCommandDispatcher = (
             machine_dispatcher
             if machine_dispatcher is not None

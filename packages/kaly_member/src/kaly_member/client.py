@@ -25,6 +25,7 @@ from .models import (
     MemberDeltaKind,
     MessageContent,
     MessageEnvelope,
+    PriorityHint,
     SendMessageResponse,
     WebhookDispatchResult,
 )
@@ -71,6 +72,7 @@ class MessageContext:
         reply_to: str | None | object = _UNSET,
         display_name: str | None = None,
         idempotency_key: str | None = None,
+        priority_hint: PriorityHint | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> SendMessageResponse:
         """Commit a reply defaulting ``reply_to`` to ``self.message.message_id``."""
@@ -84,6 +86,7 @@ class MessageContext:
             reply_to=effective_reply_to,
             display_name=display_name,
             idempotency_key=idempotency_key,
+            priority_hint=priority_hint,
             metadata=metadata,
         )
 
@@ -94,6 +97,7 @@ class MessageContext:
         reply_to: str | None | object = _UNSET,
         display_name: str | None = None,
         idempotency_key: str | None = None,
+        priority_hint: PriorityHint | None = None,
         metadata: Mapping[str, Any] | None = None,
         stream_id: str | None = None,
         part_index: int = 0,
@@ -110,6 +114,7 @@ class MessageContext:
             reply_to=effective_reply_to,
             display_name=display_name,
             idempotency_key=idempotency_key,
+            priority_hint=priority_hint,
             metadata=metadata,
             stream_id=stream_id,
             part_index=part_index,
@@ -322,9 +327,16 @@ class MemberClient:
         stream_id: str | None = None,
         display_name: str | None = None,
         idempotency_key: str | None = None,
+        priority_hint: PriorityHint | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> SendMessageResponse:
-        """Commit a structured Channel message authored by this member."""
+        """Commit a structured Channel message authored by this member.
+
+        Optional ``priority_hint`` (``"low" | "normal" | "high"``) advises
+        downstream Switchboard scheduling: ``"low"`` always downgrades woken
+        deliveries, whereas ``"high"`` elevates priority only when the sender
+        is ``user`` or holds ``role == "moderator"``.
+        """
         if isinstance(content, MessageContent):
             content_payload: str | dict[str, Any] = content.model_dump()
         elif isinstance(content, Mapping):
@@ -344,6 +356,8 @@ class MemberClient:
             body["display_name"] = display_name
         if idempotency_key is not None:
             body["idempotency_key"] = idempotency_key
+        if priority_hint is not None:
+            body["priority_hint"] = priority_hint
         if metadata is not None:
             body["metadata"] = dict(metadata)
 
@@ -448,13 +462,19 @@ class MemberClient:
         reply_to: str | None = None,
         display_name: str | None = None,
         idempotency_key: str | None = None,
+        priority_hint: PriorityHint | None = None,
         metadata: Mapping[str, Any] | None = None,
         stream_id: str | None = None,
         part_index: int = 0,
         flush_interval: float = 0.08,
         flush_max_chars: int = 4096,
     ) -> OutboundReplyStream:
-        """Open an ``OutboundReplyStream`` coalescing deltas and committing on exit."""
+        """Open an ``OutboundReplyStream`` coalescing deltas and committing on exit.
+
+        Passes ``priority_hint`` (``"low" | "normal" | "high"``) through to the
+        final ``send_message()`` commit (with the same sender-role elevation
+        rules as ``send_message()``).
+        """
         return OutboundReplyStream(
             client=self,
             channel_id=channel_id,
@@ -462,6 +482,7 @@ class MemberClient:
             reply_to=reply_to,
             display_name=display_name,
             idempotency_key=idempotency_key,
+            priority_hint=priority_hint,
             metadata=metadata,
             stream_id=stream_id,
             part_index=part_index,

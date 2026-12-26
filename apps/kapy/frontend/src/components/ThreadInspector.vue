@@ -4,10 +4,15 @@
  *
  * Surfaces each Thread's 4-state lifecycle (`idle | running | interrupted | archived`),
  * `profile_id` matched against Kapy Agents, `harness` (`pydantic_ai | oar`),
- * `last_config_hash` drift vs `Agent.active_snapshot_hash` (LD-9), M:N
- * `channel_memberships` (`channel_id`, `role`, `auto_wake` toggle, `last_consumed_seq`,
- * and `Leave`), mounted Machines with unmount controls, durable thread event
- * inspection, and direct thread actions (`compact`, `rebuild-context`, `archive`).
+ * `last_config_hash` drift vs `Agent.active_snapshot_hash` (LD-9), bound
+ * Switchboard v1 `sources` & `low_max_defer_seconds`, M:N `channel_memberships`
+ * (`channel_id`, `role`, `auto_wake`, `wake_priority`, `ambient_delivery`,
+ * `last_consumed_seq`, and `Leave`), mounted Machines with unmount controls,
+ * faithful durable thread trajectory inspection (`input_ingested`,
+ * `context_injected`, `assistant_step`, `tool_call`, `tool_result` with
+ * expandable output & truncation/artifact indicators, `egress_held`,
+ * `reply_committed`, `turn_silent_done`) with optional `turn_id` filtering,
+ * and direct thread actions (`compact`, `rebuild-context`, `archive`).
  */
 import { computed, reactive, ref, watch } from "vue";
 import { formatApiError, kapyApi } from "../api/http";
@@ -18,7 +23,12 @@ import type {
   ThreadEvent,
   ThreadStatus,
 } from "../api/types";
-import { formatHarnessLabel } from "../utils/helpers";
+import {
+  describeTrajectoryEvent,
+  formatHarnessLabel,
+  type TrajectoryEventView,
+} from "../utils/helpers";
+import TrajectoryEventItem from "./TrajectoryEventItem.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -43,7 +53,26 @@ const threadErrors = reactive<Record<string, string | null>>({});
 const expandedEvents = reactive<Record<string, boolean>>({});
 const eventsByThread = reactive<Record<string, ThreadEvent[]>>({});
 const loadingEvents = reactive<Record<string, boolean>>({});
+const turnFilterByThread = reactive<Record<string, string>>({});
 const archivingThreadId = ref<string | null>(null);
+
+interface InspectorEventRow {
+  ev: ThreadEvent;
+  view: TrajectoryEventView;
+  metaText: string;
+}
+
+const eventRowsByThread = computed<Record<string, InspectorEventRow[]>>(() => {
+  const result: Record<string, InspectorEventRow[]> = {};
+  for (const [threadId, events] of Object.entries(eventsByThread)) {
+    result[threadId] = events.map((ev) => ({
+      ev,
+      view: describeTrajectoryEvent(ev),
+      metaText: ev.turn_id ? `seq=${ev.seq} · turn=${ev.turn_id}` : `seq=${ev.seq}`,
+    }));
+  }
+  return result;
+});
 
 watch(
   () => props.threads,
@@ -55,6 +84,7 @@ watch(
       expandedEvents,
       eventsByThread,
       loadingEvents,
+      turnFilterByThread,
     ]) {
       for (const key of Object.keys(map)) {
         if (!activeIds.has(key)) {
@@ -168,21 +198,27 @@ function handleUnmountMachine(threadId: string, machineId: string): void {
   void runThreadAction(threadId, () => kapyApi.unmountThreadMachine(threadId, machineId));
 }
 
+async function loadThreadEvents(threadId: string): Promise<void> {
+  loadingEvents[threadId] = true;
+  threadErrors[threadId] = null;
+  try {
+    const turnId = (turnFilterByThread[threadId] ?? "").trim();
+    const opts = turnId ? { limit: 30, turnId } : { limit: 30 };
+    eventsByThread[threadId] = await kapyApi.listThreadEvents(threadId, opts);
+  } catch (err) {
+    threadErrors[threadId] = formatApiError(err, "Failed to load thread events");
+  } finally {
+    loadingEvents[threadId] = false;
+  }
+}
+
 async function toggleEvents(threadId: string): Promise<void> {
   const next = !expandedEvents[threadId];
   expandedEvents[threadId] = next;
   if (!next) {
     return;
   }
-  loadingEvents[threadId] = true;
-  threadErrors[threadId] = null;
-  try {
-    eventsByThread[threadId] = await kapyApi.listThreadEvents(threadId, { limit: 30 });
-  } catch (err) {
-    threadErrors[threadId] = formatApiError(err, "Failed to load thread events");
-  } finally {
-    loadingEvents[threadId] = false;
-  }
+  await loadThreadEvents(threadId);
 }
 </script>
 
@@ -239,7 +275,15 @@ async function toggleEvents(threadId: string): Promise<void> {
 
         <div class="row-wrap">
           <span class="badge">harness={{ row.harnessLabel }}</span>
+          <span class="badge">sources={{ row.thread.sources?.length ?? 0 }}</span>
           <span class="badge">channels={{ row.thread.channel_memberships?.length ?? 0 }}</span>
+          <span
+            v-if="row.thread.low_max_defer_seconds != null"
+            class="badge"
+            data-testid="thread-low-defer-badge"
+          >
+            low_defer={{ row.thread.low_max_defer_seconds }}s
+          </span>
         </div>
 
         <div class="col" style="gap: 3px; font-size: 12px">
@@ -261,6 +305,39 @@ async function toggleEvents(threadId: string): Promise<void> {
               </code>
               will take effect on the next turn.
             </span>
+          </div>
+        </div>
+
+        <!-- Switchboard v1 Sources -->
+        <div
+          v-if="row.thread.sources && row.thread.sources.length > 0"
+          class="col"
+          style="gap: 4px"
+          data-testid="thread-sources-section"
+        >
+          <strong style="font-size: 12px">
+            Switchboard Sources ({{ row.thread.sources.length }})
+          </strong>
+          <div
+            v-for="src in row.thread.sources"
+            :key="src.source_id"
+            class="file-entry"
+            style="cursor: default"
+            data-testid="thread-source-item"
+          >
+            <div class="col" style="gap: 2px">
+              <span class="mono">
+                <strong>{{ src.source_id }}</strong>
+                <span v-if="src.display_name" class="muted"> ({{ src.display_name }})</span>
+              </span>
+              <div class="row-wrap">
+                <span class="badge">{{ src.sink_kind }}</span>
+                <span class="badge">{{ src.writable ? "rw" : "ro" }}</span>
+                <span class="badge">
+                  {{ src.coalesce_low ? "coalesce_low" : "individual_low" }}
+                </span>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -288,6 +365,20 @@ async function toggleEvents(threadId: string): Promise<void> {
               </span>
               <div class="row-wrap">
                 <span class="badge">{{ membership.role }}</span>
+                <span
+                  v-if="membership.wake_priority"
+                  class="badge"
+                  data-testid="membership-wake-priority-badge"
+                >
+                  priority={{ membership.wake_priority }}
+                </span>
+                <span
+                  v-if="membership.ambient_delivery"
+                  class="badge"
+                  data-testid="membership-ambient-delivery-badge"
+                >
+                  ambient={{ membership.ambient_delivery }}
+                </span>
                 <span class="muted mono">seq={{ membership.last_consumed_seq }}</span>
                 <label class="checkbox-row" style="font-size: 11.5px">
                   <input
@@ -438,24 +529,47 @@ async function toggleEvents(threadId: string): Promise<void> {
         <div
           v-if="expandedEvents[row.thread.thread_id]"
           class="col"
-          style="gap: 4px"
+          style="gap: 6px"
           data-testid="thread-events-list"
         >
+          <form
+            class="row"
+            style="gap: 6px"
+            data-testid="thread-events-filter-form"
+            @submit.prevent="loadThreadEvents(row.thread.thread_id)"
+          >
+            <input
+              v-model="turnFilterByThread[row.thread.thread_id]"
+              type="text"
+              class="input mono"
+              style="font-size: 11.5px; padding: 3px 6px"
+              placeholder="Filter by turn_id..."
+              data-testid="thread-events-turn-filter"
+            />
+            <button
+              type="submit"
+              class="btn btn-sm"
+              :disabled="loadingEvents[row.thread.thread_id]"
+              data-testid="thread-events-filter-btn"
+            >
+              Filter
+            </button>
+          </form>
+
           <span v-if="loadingEvents[row.thread.thread_id]" class="muted">Loading events...</span>
-          <span v-else-if="!eventsByThread[row.thread.thread_id]?.length" class="muted">
+          <span v-else-if="!eventRowsByThread[row.thread.thread_id]?.length" class="muted">
             No durable events yet.
           </span>
-          <div
-            v-for="ev in eventsByThread[row.thread.thread_id]"
-            :key="ev.seq"
-            class="exec-step-item"
-          >
-            <div class="row-wrap" style="justify-content: space-between">
-              <strong class="mono">{{ ev.event_type || ev.type || "event" }}</strong>
-              <span class="muted mono">seq={{ ev.seq }}</span>
-            </div>
-            <pre class="exec-step-payload mono">{{ JSON.stringify(ev, null, 2) }}</pre>
-          </div>
+          <TrajectoryEventItem
+            v-for="item in eventRowsByThread[row.thread.thread_id]"
+            :key="item.ev.seq"
+            :view="item.view"
+            :raw-event="item.ev"
+            :meta-text="item.metaText"
+            test-id-prefix="thread-event"
+            :show-summary="true"
+            :hide-text-for-reply-committed="true"
+          />
         </div>
       </article>
     </div>

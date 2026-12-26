@@ -30,11 +30,12 @@ apps/kapy/backend/
 - **控制面 HTTP 客户端（`KalyHttpClient`）**：基于共享连接池 `httpx.AsyncClient(base_url=settings.kaly_base_url)`，每请求携带 `Authorization: Bearer <KAPY_KALY_API_TOKEN>`，封装 `/v3/*` 控制端点：
   - `ResourceGroup`：`create` / `get` / `list_channels` / `list_threads` / `update_credits` / `retire`
   - `Channel`：`create`（`dispatch_policy: targeted | moderator | broadcast`，无内建成员） / `get` / `patch`（更新 `dispatch_policy` 或规范 `"kind:id"` `default_responder`） / `upsert_member` / `delete_member` / `list_messages`（支持 `target_member`）/ `search_messages`（支持 `target_member`）/ `archive`（控制面已移除 `deliver_channel_message`）
-  - `Thread`：`create`（纯透传，不写书签）/ `get` / `events`（支持 `event_types`）/ `mount_machine` / `unmount_machine` / `cancel` / `withdraw`（按 `{"message_id": str}` 撤回）/ `compact` / `rebuild_context` / `archive`
+  - `Thread`：`create`（纯透传，不写书签）/ `get`（含 `Switchboard v1` `sources` 与 `low_max_defer_seconds`）/ `events`（忠实轨迹流，支持 `event_types` 与 `turn_id`）/ `inbox` / `poll` / `mount_machine` / `unmount_machine` / `cancel` / `withdraw`（按 `{"message_id": str}` / `{"external_message_id": str}` / `{"inbox_id": str}` 经 `Switchboard v1` 撤回）/ `compact` / `rebuild_context` / `archive`
+  - `Switchboard v1`：`get_endpoint` / `patch_endpoint` / `bind_source` / `unbind_source` / `enqueue_inbox` / `poll_endpoint` / `withdraw`
   - `Machine`：`create`（统一 `source`）/ `list` / `get`（含静态 `capabilities`）/ `fork` / `exec` / `keep_awake` / `files/{list,read,write,upload,download}` / `create_snapshot` / `delete_snapshot` / `retire`
   - `Governance`：`tombstones` / `revocations` / `healthz`
 - **成员面 OBO 代理（`kaly_member.MemberClient`）**：
-  - `POST /api/channels/{channel_id}/deliver` 复用共享 `httpx.AsyncClient`，通过 `kaly_member.MemberClient` + `MemberCredentials.on_behalf_of(api_token=settings.kaly_api_token, actor_kind=..., actor_id=..., display_name=...)` 调用 `POST /v3/member/channels/{channel_id}/messages`（携带 `X-Kaly-Member` / `X-Kaly-Namespace` / `X-Kaly-Display-Name` 头），发送纯结构化 `{content, to, reply_to, idempotency_key, metadata}` 并透传 `{message, message_id, channel_id, seq, created, woken_members}`。
+  - `POST /api/channels/{channel_id}/deliver` 复用共享 `httpx.AsyncClient`，通过 `kaly_member.MemberClient` + `MemberCredentials.on_behalf_of(api_token=settings.kaly_api_token, actor_kind=..., actor_id=..., display_name=...)` 调用 `POST /v3/member/channels/{channel_id}/messages`（携带 `X-Kaly-Member` / `X-Kaly-Namespace` / `X-Kaly-Display-Name` 头），发送纯结构化 `{content, to, reply_to, stream_id, priority_hint, idempotency_key, metadata}` 并透传 `{message, message_id, channel_id, seq, created, woken_members}`。
 - **WebSocket 转发（`/api/stream` -> 外部 `WS /v3/stream`）**：
   - Vue 前端连接 `kapy-backend` 的 `WS /api/stream`（不直接暴露 `KAPY_KALY_API_TOKEN` 给浏览器）；
   - `kapy-backend` 将客户端订阅帧透传到外部 `kaly-gateway` 的 `WS /v3/stream`（使用请求头 `Authorization: Bearer <KAPY_KALY_API_TOKEN>`，满足 **LD-1**）；
@@ -62,7 +63,7 @@ apps/kapy/backend/
 ### 4.1 面向 Vue 前端的接口（`/api/*`）
 
 - **轻量配置 CRUD**：`/api/providers`、`/api/machine-profiles`、`/api/agents`（编辑 Agent 立即刷新 `active_snapshot_hash`，下一 Turn 生效）；
-- **Kaly v3 能力代理**：`/api/resource-groups/*`（含 `/channels` 与 `/threads` 列表）、`/api/channels/*`（仅 `POST /api/channels` 同步记录 `kapy_channel_bookmarks`）、`/api/threads/*`（纯透传）、`/api/machines/*`、`WS /api/stream`；
+- **Kaly v3 能力代理**：`/api/resource-groups/*`（含 `/channels` 与 `/threads` 列表）、`/api/channels/*`（仅 `POST /api/channels` 同步记录 `kapy_channel_bookmarks`）、`/api/threads/*`（纯透传）、`/api/switchboard/*`（Switchboard v1 端点/源/收件箱/轮询/撤回透传）、`/api/machines/*`、`WS /api/stream`；
 - **简单单租户鉴权**：单枚可选 `KAPY_WEB_TOKEN`（通过 HTTP `Authorization: Bearer` 与 WS 首帧 `{"type": "auth", "token": "..."}` 校验；本机 `127.0.0.1` 开发可关闭）。
 
 ### 4.2 面向 `packages/kapy_integration` 的内部回调接口（`/internal/kaly/*`）

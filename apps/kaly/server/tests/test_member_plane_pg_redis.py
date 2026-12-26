@@ -73,8 +73,9 @@ from websockets.exceptions import ConnectionClosedError
 
 from kaly.app import create_app
 from kaly.config import KalySettings
-from kaly.egress import ActorRef, DeliverInput, EgressGate, MessageContent, MessageRouter
+from kaly.egress import ActorRef, DeliverInput, MessageContent
 from kaly.gateway import GatewayDependencies, register_gateway
+from kaly.loop._stream import emit_execution_step_committed
 from kaly.member import (
     MemberTokenError,
     derive_member_signing_key,
@@ -85,10 +86,16 @@ from kaly.member import (
 from kaly.storage import repositories
 from kaly.storage.db import Database
 from kaly.storage.errors import BadRequestError, ForbiddenError
-from kaly.storage.models import ChannelMember, MemberCallback, MemberCallbackDelivery
+from kaly.storage.models import (
+    ChannelMember,
+    MemberCallback,
+    MemberCallbackDelivery,
+    SwitchboardSource,
+)
 from kaly.storage.redis import RedisClient, channel_stream_key
 from kaly.worker.member_callbacks import MemberCallbackWorker
 
+from .conftest import make_switchboard_stack
 from .test_storage_pg import make_alembic_config
 
 
@@ -666,7 +673,9 @@ async def test_quiet_channel_cooldown_recharge_and_causal_hop_chain(
     redis_client: RedisClient,
 ) -> None:
     """Verify causal hop_count escalation across bots and quiet-channel cooldown recharge."""
-    router = MessageRouter(redis_client, max_wake_hops=3, auto_wake_idle_reset_seconds=60)
+    router = make_switchboard_stack(
+        redis_client, max_wake_hops=3, auto_wake_idle_reset_seconds=60
+    ).router
     t0 = datetime(2026, 12, 18, 10, 0, 0, tzinfo=UTC)
 
     async with pg_database.session() as s:
@@ -1045,20 +1054,24 @@ async def test_member_ws_full_duplex_membership_woken_only_and_isolation(
                 assert (b1_live["type"], b1_live["seq"]) == ("live_event", 5)
 
                 # 3. Emit an internal Thread execution_step on ch1: Member WS MUST NEVER see it!
+                ep_id = f"thread:{th_id}"
                 async with pg_database.session() as session:
                     th_row = await repositories.get_thread(session, th_id)
-                    assert th_row is not None
-                    gate = EgressGate(router=MessageRouter(redis_client), redis=redis_client)
-                    await gate.emit_execution_step(
-                        session,
-                        thread_id=th_id,
-                        expected_token=th_row.fencing_token,
-                        turn_id="turn_hidden",
-                        event_type="tool_call",
-                        payload={"tool": "secret_internal_tool"},
-                        origin_channel_id=ch1_id,
-                        auto_commit=True,
-                    )
+                    ch1_src = await session.get(SwitchboardSource, (ep_id, f"channel:{ch1_id}"))
+                    assert th_row is not None and ch1_src is not None
+                    th_token = th_row.fencing_token
+                gate = make_switchboard_stack(redis_client).egress_gate
+                await emit_execution_step_committed(
+                    database=pg_database,
+                    egress_gate=gate,
+                    endpoint_id=ep_id,
+                    thread_id=th_id,
+                    fencing_token=th_token,
+                    turn_id="turn_hidden",
+                    event_type="tool_call",
+                    payload={"tool": "secret_internal_tool"},
+                    origin_source=ch1_src,
+                )
 
                 # 4. Upstream publish_delta from b1 fans out to b2 with pure from + stream_id.
                 await ws_b1.send(
@@ -1482,7 +1495,7 @@ async def test_member_callback_modes_retries_leases_drops_and_tombstone_purge(
     """Cover callback mode=all/wake, channel_ids filter, 429 Retry-After, max_attempts,
     expired lease reclamation/fencing, callback_deleted/unsubscribed/tombstoned drops,
     malformed URL permanent fail, and Stage-3 RG/namespace tombstone purge."""
-    router = MessageRouter(redis_client)
+    router = make_switchboard_stack(redis_client).router
     t0 = datetime(2026, 12, 18, 14, 0, 0, tzinfo=UTC)
 
     async with pg_database.session() as s:

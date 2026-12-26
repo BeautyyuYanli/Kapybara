@@ -1285,3 +1285,175 @@ def test_kapy_integration_structural_and_runtime_compatibility() -> None:
     finally:
         if added and kapy_src in sys.path:
             sys.path.remove(kapy_src)
+
+
+@pytest.mark.asyncio
+async def test_direct_model_gateway_preserves_thinking_signatures_and_empty_text_parts() -> None:
+    """Verify thinking/signature extraction across OpenAI, Anthropic, and Gemini."""
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/chat/completions"):
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "oai answer",
+                                "reasoning_content": "oai chain of thought",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10},
+                },
+            )
+        if url.endswith("/v1/messages"):
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("stream"):
+                sse = (
+                    'data: {"type":"content_block_delta","delta":'
+                    '{"type":"thinking_delta","thinking":"deep thought"}}\n\n'
+                    'data: {"type":"content_block_delta","delta":'
+                    '{"type":"signature_delta","signature":"anth_sig_1"}}\n\n'
+                    'data: {"type":"content_block_delta","delta":'
+                    '{"type":"text_delta","text":"final answer"}}\n\n'
+                    'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+                    '"usage":{"output_tokens":9}}\n\n'
+                )
+                return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+            return httpx.Response(
+                200,
+                json={
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "thinking": "invoked thought",
+                            "signature": "anth_inv_sig",
+                        },
+                        {"type": "text", "text": "hello"},
+                    ],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 3, "output_tokens": 4},
+                },
+            )
+        if "streamGenerateContent" in url:
+            sse = (
+                'data: {"candidates":[{"content":{"parts":['
+                '{"thought":true,"text":"gem think","thoughtSignature":"gem_sig_1"},'
+                '{"text":"gem text"},'
+                '{"text":"","thoughtSignature":"gem_empty_stream_sig"}'
+                ']},"finishReason":"STOP"}],'
+                '"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":6,'
+                '"totalTokenCount":11}}\n\n'
+            )
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+        if "generateContent" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"thought": True, "text": "gem inv think"},
+                                    {"text": "gem inv text"},
+                                    {"text": "", "thoughtSignature": "gem_empty_inv_sig"},
+                                ]
+                            },
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 2,
+                        "candidatesTokenCount": 3,
+                        "totalTokenCount": 5,
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        gw = DirectModelGateway(client=client)
+
+        oai_inv = await gw.invoke(
+            provider_config={
+                "type": "openai",
+                "base_url": "https://oai.test/v1",
+                "model": "o3-mini",
+            },
+            credentials={"api_key": "k"},
+            payload={"messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert oai_inv["content"] == "oai answer"
+        assert oai_inv["thinking"] == "oai chain of thought"
+
+        anth_inv = await gw.invoke(
+            provider_config={
+                "type": "anthropic",
+                "base_url": "https://anth.test",
+                "model": "claude-sonnet-4",
+            },
+            credentials={"api_key": "k"},
+            payload={"messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert anth_inv["thinking"] == "invoked thought"
+        assert anth_inv["thought_signature"] == "anth_inv_sig"
+
+        anth_chunks = [
+            c
+            async for c in gw.stream(
+                provider_config={
+                    "type": "anthropic",
+                    "base_url": "https://anth.test",
+                    "model": "claude-sonnet-4",
+                },
+                credentials={"api_key": "k"},
+                payload={"messages": [{"role": "user", "content": "hi"}]},
+            )
+        ]
+        assert any(c.kind == "thinking_delta" and c.text == "deep thought" for c in anth_chunks)
+        assert any(
+            c.kind == "thinking_delta" and c.thought_signature == "anth_sig_1" for c in anth_chunks
+        )
+
+        # Gemini invoke preserves thoughtSignature even on an empty-text trailing part.
+        gem_inv = await gw.invoke(
+            provider_config={
+                "type": "google",
+                "base_url": "https://gem.test",
+                "model": "gemini-2.5-pro",
+            },
+            credentials={"api_key": "k"},
+            payload={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        )
+        assert gem_inv["thinking"] == "gem inv think"
+        assert gem_inv["thought_signature"] == "gem_empty_inv_sig"
+
+        # Gemini stream preserves thoughtSignature on both thought parts and empty-text parts.
+        gem_chunks = [
+            c
+            async for c in gw.stream(
+                provider_config={
+                    "type": "google",
+                    "base_url": "https://gem.test",
+                    "model": "gemini-2.5-pro",
+                },
+                credentials={"api_key": "k"},
+                payload={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            )
+        ]
+        assert any(
+            c.kind == "thinking_delta"
+            and c.text == "gem think"
+            and c.thought_signature == "gem_sig_1"
+            for c in gem_chunks
+        )
+        assert any(
+            c.kind == "text_delta"
+            and c.text is None
+            and c.thought_signature == "gem_empty_stream_sig"
+            for c in gem_chunks
+        )

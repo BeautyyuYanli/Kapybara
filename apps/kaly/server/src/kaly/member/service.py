@@ -2,7 +2,8 @@
 
 Shared by both external Member Plane endpoints (``/v3/member/*``,
 ``WS /v3/member/stream``) and internal Kaly ``Thread`` runtime components
-(``EgressGate``, ``KalyRuntimeToolExecutor``, ``/mcp/runtime``):
+(``ChannelSwitchboardSink`` in ``kaly.channel_switchboard``, behind
+``SwitchboardEgressGate``):
 
 - ``publish_channel_delta`` publishes strictly to ``channel_stream_key(cid)``
   with a Turn- and Thread-free ``ephemeral_delta`` envelope (zero
@@ -44,6 +45,7 @@ from kaly.storage.models import (
     ChannelMessage,
     MemberCallback,
     MemberCallbackMode,
+    SwitchboardPriority,
 )
 from kaly.storage.redis import RedisClient, channel_stream_key
 
@@ -263,7 +265,8 @@ class ChannelMemberService:
 
     All methods operate flush-only inside the caller's ``AsyncSession`` (never
     calling ``session.commit()``), leaving transaction commit and post-commit
-    Redis publication to the calling boundary (Gateway route or ``EgressGate``).
+    Redis publication to the calling boundary (Gateway route or
+    ``ChannelSwitchboardSink`` behind ``SwitchboardEgressGate``).
     """
 
     def __init__(
@@ -530,6 +533,7 @@ class ChannelMemberService:
         to: Sequence[str] = (),
         reply_to: str | None = None,
         stream_id: str | None = None,
+        priority_hint: SwitchboardPriority | None = None,
         display_name: str | None = None,
         idempotency_key: str | None = None,
         metadata: Mapping[str, Any] | None = None,
@@ -547,6 +551,7 @@ class ChannelMemberService:
                 to=to,
                 reply_to=reply_to,
                 stream_id=stream_id,
+                priority_hint=priority_hint,
                 idempotency_key=idempotency_key,
                 metadata=metadata or {},
                 min_hop_count=min_hop_count,

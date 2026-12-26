@@ -10,7 +10,7 @@ context — never trusting sandbox-supplied auth headers or query params.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -59,12 +59,24 @@ class TunnelContext:
     machine_id: str
     turn_id: str | None = None
     fencing_token: int = 0
-    min_hop_count: int = 0
+    sink_contexts_by_source: Mapping[str, Sequence[Mapping[str, Any]]] = field(
+        default_factory=dict
+    )
+    all_sink_contexts: Sequence[Mapping[str, Any]] = ()
     runtime_config: Mapping[str, Any] = field(default_factory=dict)
     ephemeral_credentials: Mapping[str, Any] = field(default_factory=dict, repr=False)
     tool_policies: Mapping[str, ToolPolicyDecision] = field(default_factory=dict)
     mcp_servers: Mapping[str, ExternalMcpServerConfig] = field(default_factory=dict)
     capabilities: Mapping[str, Any] = field(default_factory=dict)
+
+    def build_sink_context(self, source_id: str) -> dict[str, Any]:
+        """Build opaque ``sink_context`` envelope forwarded to a ``SwitchboardReplySink``."""
+        source_entries = self.sink_contexts_by_source.get(source_id, ())
+        return {
+            "namespace": self.namespace,
+            "source_items": [dict(item) for item in source_entries],
+            "all_items": [dict(item) for item in self.all_sink_contexts],
+        }
 
 
 def get_tunnel_context(scope: Mapping[str, Any]) -> TunnelContext | None:

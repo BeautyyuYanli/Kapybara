@@ -30,10 +30,12 @@ Implements Design 03 §4–5, LD-5, LD-6, and LD-11 on top of ``kaly.storage.rep
   non-``user`` candidate in ascending ``(pool_id, member)`` order otherwise).
 - **Stage 3 — Message commit & zero-delay parallel fan-out**:
   Persists ``ChannelMessage(to_members, reply_to, stream_id, hop_count,
-  woken_members)``, queues the Channel ``live_event`` Redis frame, enqueues
-  ``InboxDelivery`` + ``WAKE_CHANNEL`` / ``steer`` nudges for woken ``thread``
-  members, and enqueues zero-delay ``MemberCallbackDelivery`` rows +
-  ``MEMBER_CALLBACK_WAKE_CHANNEL`` nudges for matching non-``thread`` webhooks.
+  woken_members)``, queues the Channel ``live_event`` Redis frame, delegates
+  Switchboard-backed ``thread`` deliveries to ``ChannelSwitchboardAdapter``
+  (enqueuing prioritized items + optional ``context_on_wake`` unread prefixes
+  onto ``Switchboard v1``), and enqueues zero-delay ``MemberCallbackDelivery``
+  rows + ``MEMBER_CALLBACK_WAKE_CHANNEL`` nudges for matching non-``thread``
+  webhooks.
 """
 
 from __future__ import annotations
@@ -42,7 +44,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,20 +62,26 @@ from kaly.storage.models import (
     WRITABLE_CHANNEL_ROLES,
     ChannelMember,
     ChannelMessage,
-    InboxDelivery,
     MemberCallback,
     ResourceGroup,
+    SwitchboardEndpoint,
+    SwitchboardInboxItem,
+    SwitchboardPriority,
     Thread,
     ThreadEvent,
+    serialize_thread_event,
 )
 from kaly.storage.redis import (
     MEMBER_CALLBACK_WAKE_CHANNEL,
-    WAKE_CHANNEL,
+    PostCommitNotification,
     RedisClient,
     channel_stream_key,
-    thread_control_key,
+    publish_notifications_best_effort,
     thread_events_key,
 )
+
+if TYPE_CHECKING:
+    from kaly.channel_switchboard import ChannelSwitchboardAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +121,7 @@ class DeliverInput:
     to: Sequence[str] = ()
     reply_to: str | None = None
     stream_id: str | None = None
+    priority_hint: SwitchboardPriority | None = None
     idempotency_key: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
     min_hop_count: int = 0
@@ -138,20 +147,12 @@ class BlockedMemberInfo:
 
 
 @dataclass(frozen=True)
-class PostCommitNotification:
-    """Single Redis Pub/Sub notification queued for publication strictly after PG commit."""
-
-    topic: str
-    payload: dict[str, Any]
-
-
-@dataclass(frozen=True)
 class DeliveryResult:
     """Transactional output of ``MessageRouter.deliver`` plus post-commit fan-out payloads."""
 
     message: ChannelMessage
     created: bool
-    deliveries: tuple[InboxDelivery, ...] = ()
+    deliveries: tuple[SwitchboardInboxItem, ...] = ()
     woken_members: tuple[str, ...] = ()
     blocked_members: tuple[BlockedMemberInfo, ...] = ()
     post_commit_events: tuple[PostCommitNotification, ...] = ()
@@ -195,39 +196,41 @@ def serialize_channel_message(msg: ChannelMessage) -> dict[str, Any]:
     }
 
 
-def serialize_thread_event(event: ThreadEvent) -> dict[str, Any]:
-    """Serialize a persisted ``ThreadEvent`` for HTTP pagination and WebSocket streaming."""
-    return {
-        "event_id": event.event_id,
-        "thread_id": event.thread_id,
-        "seq": event.seq,
-        "turn_id": event.turn_id,
-        "causation_message_id": event.causation_message_id,
-        "event_type": event.event_type,
-        "payload": dict(event.payload_json),
-        "created_at": event.created_at.isoformat(),
-    }
+_PRIVATE_EXECUTION_STEP_TYPES: frozenset[str] = frozenset(
+    {"input_ingested", "reply_committed"}
+)
 
 
-async def publish_notifications_best_effort(
-    redis: RedisClient | None,
-    notifications: Sequence[PostCommitNotification],
-) -> int:
-    """Publish queued post-commit Redis notifications best-effort; returns published count."""
-    if redis is None or not notifications:
-        return 0
-    published = 0
-    for note in notifications:
-        try:
-            await redis.publish_json(note.topic, note.payload)
-            published += 1
-        except Exception:
-            logger.warning(
-                "Failed to publish post-commit notification to Redis topic %s",
-                note.topic,
-                exc_info=True,
-            )
-    return published
+def build_channel_execution_step_notification(
+    *,
+    channel_id: str,
+    thread_id: str,
+    thread_seq: int,
+    event_dict: Mapping[str, Any],
+    turn_id: str | None = None,
+    causation_message_id: str | None = None,
+) -> PostCommitNotification | None:
+    """Build a Control-Plane ``execution_step`` Channel frame unless ``event_dict`` is private.
+
+    Suppresses private Thread trajectory events (``input_ingested``,
+    ``reply_committed``, and legacy ``transcript_*``) so they remain strictly on
+    ``thread_events_key(thread_id)`` and never leak onto Channel streams.
+    """
+    event_type = str(event_dict.get("event_type") or "")
+    if event_type in _PRIVATE_EXECUTION_STEP_TYPES or event_type.startswith("transcript_"):
+        return None
+    return PostCommitNotification(
+        topic=channel_stream_key(channel_id),
+        payload={
+            "type": "execution_step",
+            "channel_id": channel_id,
+            "thread_id": thread_id,
+            "thread_seq": thread_seq,
+            "turn_id": turn_id,
+            "causation_message_id": causation_message_id,
+            "event": dict(event_dict),
+        },
+    )
 
 
 def build_thread_event_notifications(
@@ -241,9 +244,10 @@ def build_thread_event_notifications(
 
     Always emits ``live_event`` to ``thread_events_key(event.thread_id)``. When
     ``channel_id`` is provided and ``event.event_type`` is not a private
-    ``transcript_*`` event, also fans out ``execution_step`` to
-    ``channel_stream_key(channel_id)`` (consumed exclusively by Control Plane
-    ``WS /v3/stream`` subscribers with ``include_execution_steps=True``).
+    ``input_ingested`` / ``reply_committed`` / ``transcript_*`` event, also fans
+    out ``execution_step`` to ``channel_stream_key(channel_id)`` (consumed
+    exclusively by Control Plane ``WS /v3/stream`` subscribers with
+    ``include_execution_steps=True``).
     """
     effective_turn_id = turn_id if turn_id is not None else event.turn_id
     effective_causation = (
@@ -264,21 +268,17 @@ def build_thread_event_notifications(
             },
         )
     ]
-    if channel_id is not None and not event.event_type.startswith("transcript_"):
-        notes.append(
-            PostCommitNotification(
-                topic=channel_stream_key(channel_id),
-                payload={
-                    "type": "execution_step",
-                    "channel_id": channel_id,
-                    "thread_id": event.thread_id,
-                    "thread_seq": event.seq,
-                    "turn_id": effective_turn_id,
-                    "causation_message_id": effective_causation,
-                    "event": serialized,
-                },
-            )
+    if channel_id is not None:
+        step_note = build_channel_execution_step_notification(
+            channel_id=channel_id,
+            thread_id=event.thread_id,
+            thread_seq=event.seq,
+            event_dict=serialized,
+            turn_id=effective_turn_id,
+            causation_message_id=effective_causation,
         )
+        if step_note is not None:
+            notes.append(step_note)
     return notes
 
 
@@ -339,10 +339,22 @@ class MessageRouter:
         *,
         max_wake_hops: int = 16,
         auto_wake_idle_reset_seconds: int = 300,
+        switchboard_adapter: ChannelSwitchboardAdapter | None = None,
     ) -> None:
         self._redis = redis
         self._max_wake_hops = max(1, max_wake_hops)
         self._auto_wake_idle_reset_seconds = max(0, auto_wake_idle_reset_seconds)
+        self._switchboard_adapter = switchboard_adapter
+
+    def _get_switchboard_adapter(self) -> ChannelSwitchboardAdapter:
+        if self._switchboard_adapter is None:
+            from kaly.channel_switchboard import ChannelSwitchboardAdapter
+            from kaly.switchboard.service import SwitchboardService
+
+            self._switchboard_adapter = ChannelSwitchboardAdapter(
+                SwitchboardService(redis=self._redis)
+            )
+        return self._switchboard_adapter
 
     @property
     def redis(self) -> RedisClient | None:
@@ -560,7 +572,8 @@ class MessageRouter:
         elif channel.dispatch_policy == "broadcast":
             routed_candidates = list(eligible_wake_order)
 
-        # Canonical ascending lock acquisition across sender (if fenced) and woken Threads.
+        # Canonical ascending lock acquisition (`Channel -> SwitchboardEndpoint -> Thread`)
+        # across sender (if fenced), woken Threads, and `ambient_delivery == "low"` Threads.
         sender_fencing_tid = (
             payload.expected_thread_fencing[0]
             if payload.expected_thread_fencing is not None
@@ -569,9 +582,26 @@ class MessageRouter:
         lock_tid_set: set[str] = {
             c.removeprefix("thread:") for c in routed_candidates if c.startswith("thread:")
         }
+        for member in active_members:
+            if (
+                member.actor_kind == "thread"
+                and member.ambient_delivery == "low"
+                and f"{member.actor_kind}:{member.actor_id}" != sender_compact
+            ):
+                lock_tid_set.add(member.actor_id)
         if sender_fencing_tid is not None:
             lock_tid_set.add(sender_fencing_tid)
         thread_lock_ids = sorted(lock_tid_set)
+
+        if thread_lock_ids:
+            endpoint_lock_ids = [f"thread:{tid}" for tid in thread_lock_ids]
+            await session.execute(
+                select(SwitchboardEndpoint)
+                .where(col(SwitchboardEndpoint.endpoint_id).in_(endpoint_lock_ids))
+                .order_by(col(SwitchboardEndpoint.endpoint_id).asc())
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
 
         locked_threads: dict[str, Thread] = {}
         if thread_lock_ids:
@@ -616,6 +646,7 @@ class MessageRouter:
 
         # Hop cap & ResourceGroup anti-loop credit gate (LD-11).
         blocked_by_compact: dict[str, BlockedMemberInfo] = {}
+        remaining_credits_by_compact: dict[str, int | None] = {}
 
         if hop_count >= self._max_wake_hops:
             for compact in active_candidates:
@@ -749,6 +780,8 @@ class MessageRouter:
                             reason=credit_res.reason or "auto_wake_exhausted",
                             remaining_credits=credit_res.remaining_credits,
                         )
+                    else:
+                        remaining_credits_by_compact[compact] = credit_res.remaining_credits
 
         unblocked_woken_compacts = [
             compact for compact in active_candidates if compact not in blocked_by_compact
@@ -780,48 +813,21 @@ class MessageRouter:
         primary = append_res.message
         notifications: list[PostCommitNotification] = [_build_channel_live_frame(primary)]
 
-        deliveries: list[InboxDelivery] = []
-        checked_tombstone_rgs: set[str] = {channel.resource_group_id}
-
-        for compact in unblocked_woken_compacts:
-            if not compact.startswith("thread:"):
-                continue
-            tid = compact.removeprefix("thread:")
-            target_thread = locked_threads[tid]
-            need_tombstone_check = target_thread.resource_group_id not in checked_tombstone_rgs
-            delivery = await repositories.enqueue_inbox_delivery_locked(
-                session,
-                thread=target_thread,
-                channel_message_id=primary.message_id,
-                check_tombstone=need_tombstone_check,
-                now=effective_now,
-            )
-            checked_tombstone_rgs.add(target_thread.resource_group_id)
-            deliveries.append(delivery)
-
-            notifications.append(
-                PostCommitNotification(
-                    topic=WAKE_CHANNEL,
-                    payload={
-                        "type": "wake",
-                        "thread_id": tid,
-                        "channel_id": payload.channel_id,
-                        "message_id": primary.message_id,
-                    },
-                )
-            )
-            notifications.append(
-                PostCommitNotification(
-                    topic=thread_control_key(tid),
-                    payload={
-                        "type": "steer",
-                        "thread_id": tid,
-                        "channel_id": payload.channel_id,
-                        "message_id": primary.message_id,
-                        "delivery_id": delivery.delivery_id,
-                    },
-                )
-            )
+        # Delegate Switchboard-backed thread deliveries to ChannelSwitchboardAdapter.
+        adapter = self._get_switchboard_adapter()
+        deliveries, sw_notifications = await adapter.deliver_channel_message(
+            session,
+            channel=channel,
+            message=primary,
+            active_members=active_members,
+            woken_compacts=unblocked_woken_compacts,
+            sender_kind=payload.from_actor.kind,
+            sender_member=sender_member,
+            priority_hint=payload.priority_hint,
+            remaining_credits_by_compact=remaining_credits_by_compact,
+            now=effective_now,
+        )
+        notifications.extend(sw_notifications)
 
         # Zero-delay MemberCallback outbox enqueue for matching non-thread Channel members.
         non_thread_pairs = [
@@ -904,6 +910,7 @@ __all__ = [
     "MessageContent",
     "MessageRouter",
     "PostCommitNotification",
+    "build_channel_execution_step_notification",
     "build_thread_event_notifications",
     "publish_notifications_best_effort",
     "serialize_channel_message",

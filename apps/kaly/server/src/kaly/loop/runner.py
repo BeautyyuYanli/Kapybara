@@ -1,34 +1,45 @@
 """Single-Thread persistent Agent Loop execution engine (``ThreadLoopRunner``).
 
-Implements Design 02 (all sections), Design 03 §1–5, Design 06 §3, and the
-orthogonal M:N Channel/Thread architecture for a single leased Thread wakeup
-holding ``(thread_id, fencing_token)``:
+Implements Design 02 (all sections), Design 03 §1–3, Design 06 §3, and
+``Switchboard v1`` Priority × Timeline decoupling (ZERO imports of ``Channel``,
+``ChannelMember``, ``ChannelMessage``, ``ChannelMemberService``,
+``MessageRouter``, or ``kaly.egress``):
 
-1. Control & Inbox preview with pre-turn cancel handling.
+1. Control & Switchboard schedule preview with pre-turn cancel handling.
 2. Admission & strict intra-turn config lock (``AdmissionGuard``):
-   - ``denied`` -> ``admission_denied`` + ``drop_pending_deliveries`` +
+   - ``denied`` -> ``admission_denied`` + ``switchboard.drop_pending_items`` +
      ``input_dropped`` events + clear credentials + release to ``idle``.
    - ``transient_error`` -> per-thread exponential backoff via ``next_wake_at``
      preserving ``has_pending_work=True``.
    - ``admitted`` -> lock ``(config_hash, runtime_config, ephemeral_credentials)``,
      compute normalized ``effective_tool_policies`` once, record ``config_changed``.
-3. Checkpoint load, 4-step ``rebuild_context_from_thread`` (on ``rebuild_context``,
+3. Checkpoint load, best-effort ``rebuild_context_from_thread`` over the
+   faithful ``kaly_thread_events`` trajectory ledger (on ``rebuild_context``,
    missing/invalidated/corrupted checkpoint, harness switch, or OAR host-machine
    loss), interruption repair (``repair_interrupted_history`` and unresolved
-   ``ToolEffect`` closure), unfolded ``transcript_input``/``transcript_output``
-   catch-up, machine-change notices, cross-provider history sanitization
+   ``ToolEffect`` closure emitting ``tool_result(status="interrupted")`` and
+   ``context_injected(kind="recovery_notice")``), post-checkpoint trajectory
+   tail catch-up, machine-change ``context_injected(kind="machine_state_update")``
+   notices, cross-provider history sanitization
    (``sanitize_history_for_provider_switch``), and pre-turn / mid-turn ``compact``
    control signal handling.
-4. Shared multi-channel FIFO inbox consumption (``ingest_inbox_deliveries``),
-   recording ``transcript_input`` events and advancing per-Channel
-   ``kaly_channel_members.last_consumed_seq`` atomically (respecting ``withdrawn``
-   inputs, detached Channels, causal ``turn_min_hop_count``, and
-   low-budget auto-wake convergence hints).
+4. ``Switchboard v1`` single-source batch claiming
+   (``claim_and_record_next_batch``) recording ``input_ingested`` events and
+   intra-lease continuation loop (bounded by ``max_contiguous_runs_per_lease``)
+   that drains ``Tier A`` due work and post-run ``Tier B`` ``low`` work within
+   one lease while renewing lease TTL between runs.
 5. Active Redis ``thread_control_key`` listener + step-boundary DB fallback for
-   dual-mode ``cooperative`` & ``force`` cancel, mid-turn ``steer``,
-   ``compact``, ``revocation_check``, and ``worker_draining``.
-6. Dual-harness execution:
-   - ``pydantic_ai`` bounded multi-step streaming loop with ``TurnStreamFilter``,
+   dual-mode ``cooperative`` & ``force`` cancel, mid-run ``high`` steer
+   (Law 2 causal prefix promotion via ``drain_mid_run_steer``), ``compact``,
+   ``revocation_check``, and ``worker_draining``.
+6. Dual-harness execution & faithful trajectory persistence:
+   - ``pydantic_ai`` bounded multi-step streaming loop persisting
+     ``assistant_step`` (full ``thinking``, ``thought_signature``, intermediate
+     & final ``text``, ``tool_calls``, ``usage``), ``tool_call`` / bounded
+     ``tool_result`` (with lossless ``ArtifactStore`` spill above
+     ``trajectory_inline_max_bytes``, plus ``policy_denied`` and ``cancelled``
+     outcomes), ``egress_held``, ``context_injected(kind="egress_recovery_prompt")``,
+     ``reply_committed``, and ``turn_silent_done``, with ``SourceStreamFilter``,
      dynamic target ``DeltaCoalescer``, draft resets on tool calls, two-phase
      ``ToolEffect``, ``deliver_draft`` private recovery, and guardrails
      (``request_limit``, ``turn_timeout_seconds``, repeated-tool loop detection).
@@ -40,7 +51,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
-import json
 import logging
 import time
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
@@ -50,12 +60,6 @@ from typing import Any, Literal
 
 from sqlmodel import col, select
 
-from kaly.egress.gate import EgressGate, TurnStreamFilter
-from kaly.egress.router import (
-    PostCommitNotification,
-    build_thread_event_notifications,
-    publish_notifications_best_effort,
-)
 from kaly.machine.registry import MachineBackendRegistry
 from kaly.spi.plumbing import (
     AdmissionGuard,
@@ -65,6 +69,7 @@ from kaly.spi.protocols import (
     ActorCallbackSink,
     AdmissionRequest,
     AdmissionResult,
+    ArtifactStore,
     ModelGateway,
     ModelStreamChunk,
     StreamingModelGateway,
@@ -75,13 +80,10 @@ from kaly.storage.db import Database
 from kaly.storage.errors import ConflictError, FencingError
 from kaly.storage.ids import new_id
 from kaly.storage.models import (
-    Channel,
-    ChannelMember,
-    ChannelMessage,
     ControlSignal,
     HarnessType,
-    InboxDelivery,
     Machine,
+    SwitchboardSource,
     Thread,
     ThreadCheckpoint,
     ThreadEvent,
@@ -89,38 +91,56 @@ from kaly.storage.models import (
     ToolEffect,
 )
 from kaly.storage.redis import (
+    WAKE_CHANNEL,
+    PostCommitNotification,
     RedisClient,
+    publish_notifications_best_effort,
     thread_control_key,
 )
+from kaly.switchboard.egress import SourceStreamFilter, SwitchboardEgressGate
+from kaly.switchboard.service import SwitchboardService
 from kaly.transport.context import ToolPolicyDecision, TunnelContext
 from kaly.transport.runtime_mcp import resolve_effective_tool_policy
 
 from ._stream import (
     DeltaCoalescer,
-    drain_mid_turn_inbox,
+    append_and_build_execution_step,
+    drain_mid_run_steer,
     emit_execution_step_committed,
-    finalize_turn_stream_filter,
+    finalize_source_stream_filter,
     publish_thinking_delta,
+)
+from ._trajectory import (
+    DEFAULT_TRAJECTORY_INLINE_MAX_BYTES,
+    ToolResultStatus,
+    ToolResultTrajectoryPayload,
+    build_assistant_step_payload,
+    build_context_injected_payload,
+    build_tool_call_payload,
+    build_tool_result_payload,
+    parse_tool_arguments,
+    prepare_tool_result_output,
+    stringify_or_compact_json,
 )
 from .checkpoint import (
     CompactionResult,
     ContinuableSnapshot,
     TieredCompaction,
     build_machine_state_entries,
+    build_thread_live_notification,
+    claim_and_record_next_batch,
     close_unresolved_tool_effects_interrupted,
     compact_json,
     compute_machine_state_digest,
     format_machine_state_update,
     format_recovery_notice,
-    ingest_inbox_deliveries,
-    list_pending_inbox_deliveries,
-    load_transcript_events,
+    load_trajectory_events,
     make_text_message,
     make_tool_call_part,
     make_tool_return_part,
     normalize_message_alternation,
     normalize_provider_family,
-    project_transcript_event,
+    project_trajectory_events,
     rebuild_context_from_thread,
     record_tool_effect_finished,
     record_tool_effect_started,
@@ -160,6 +180,7 @@ class TurnOutcome:
     harness_type: HarnessType = "pydantic_ai"
     committed_message_id: str | None = None
     steps_executed: int = 0
+    runs_executed: int = 1
     usage: dict[str, int] = field(default_factory=dict)
 
 
@@ -204,6 +225,7 @@ class _TurnControlState:
 class _LlmStepOutput:
     text: str = ""
     thinking: str = ""
+    thought_signature: str | None = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, int] = field(default_factory=dict)
     finish_reason: str | None = None
@@ -247,57 +269,32 @@ def _resolve_provider_config(runtime_config: Mapping[str, Any]) -> dict[str, Any
 def _build_system_prompt(
     runtime_config: Mapping[str, Any],
     *,
-    authorized_channel_ids: Collection[str],
-    default_channel_id: str | None,
+    authorized_source_ids: Collection[str],
+    default_source_id: str | None,
 ) -> str:
     sections: list[str] = []
     custom = runtime_config.get("system_prompt")
     if isinstance(custom, str) and custom.strip():
         sections.append(custom.strip())
-    targets_preview = ", ".join(
-        f"channel:{cid}" for cid in sorted(authorized_channel_ids)[:10]
-    )
-    if default_channel_id is not None:
+    targets_preview = ", ".join(sorted(authorized_source_ids)[:10])
+    if default_source_id is not None:
         sections.append(
-            f"Addressing rules: Direct replies default to channel:{default_channel_id}; "
-            "you may also start with '@to: channel:<id>', call "
-            "reply_to(channel_id, content, to=...), or output DONE alone to finish silently."
+            f"Addressing rules: Direct replies default to {default_source_id}; "
+            "you may also start with '@to: <source_id>', call "
+            "reply(source_id, content, attachments=...), or output DONE alone to finish silently."
         )
     else:
         sections.append(
-            "Addressing rules: Start every direct reply with '@to: channel:<id>' on the "
-            "first line, use reply_to(channel_id, content, to=...), or output DONE alone "
+            "Addressing rules: Start every direct reply with '@to: <source_id>' on the "
+            "first line, use reply(source_id, content, attachments=...), or output DONE alone "
             f"to end silently. Authorized targets include: {targets_preview or '(none)'}."
         )
     sections.append(
         "Anti-loop rule: When receiving a polite acknowledgment, pure confirmation, or message "
-        "from a non-human sender (from.kind != 'user') requiring no substantive follow-up, "
+        "from a non-human sender requiring no substantive follow-up, "
         "output DONE alone and terminate silently."
     )
     return "\n\n".join(sections)
-
-
-def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
-    if isinstance(raw_args, Mapping):
-        return dict(raw_args)
-    if isinstance(raw_args, str):
-        text = raw_args.strip()
-        if not text:
-            return {}
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, dict):
-                return parsed
-            return {"value": parsed}
-        except json.JSONDecodeError:
-            return {"_raw": raw_args}
-    return {}
-
-
-def _serialize_tool_return(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    return compact_json(value)
 
 
 def _build_provider_payload(
@@ -329,8 +326,11 @@ def _build_provider_payload(
                         blocks.append({"type": "text", "text": txt})
                 elif kind == "thinking":
                     txt = str(part.get("content") or "")
-                    if txt:
-                        blocks.append({"type": "thinking", "thinking": txt})
+                    raw_sig = part.get("thought_signature")
+                    sig = raw_sig.strip() if isinstance(raw_sig, str) else ""
+                    # Anthropic Messages API rejects unsigned thinking blocks (HTTP 400).
+                    if txt and sig:
+                        blocks.append({"type": "thinking", "thinking": txt, "signature": sig})
                 elif kind == "tool-call":
                     blocks.append(
                         {
@@ -345,7 +345,7 @@ def _build_provider_payload(
                         {
                             "type": "tool_result",
                             "tool_use_id": str(part["tool_call_id"]),
-                            "content": _serialize_tool_return(part.get("content")),
+                            "content": stringify_or_compact_json(part.get("content")),
                         }
                     )
             if blocks:
@@ -434,7 +434,7 @@ def _build_provider_payload(
                         {
                             "role": "tool",
                             "tool_call_id": str(part["tool_call_id"]),
-                            "content": _serialize_tool_return(part.get("content")),
+                            "content": stringify_or_compact_json(part.get("content")),
                         }
                     )
                 elif kind == "text":
@@ -493,8 +493,8 @@ def _build_provider_payload(
 def _tool_batch_signature(tool_calls: Sequence[Mapping[str, Any]]) -> str:
     canonical = [
         {
-            "name": str(tc.get("name") or ""),
-            "args": _parse_tool_arguments(tc.get("arguments")),
+            "name": str(tc.get("tool_name") or ""),
+            "args": dict(tc["args"]) if isinstance(tc.get("args"), Mapping) else {},
         }
         for tc in tool_calls
     ]
@@ -528,15 +528,20 @@ class ThreadLoopRunner:
         *,
         database: Database,
         redis: RedisClient | None,
+        switchboard: SwitchboardService,
         admission_guard: AdmissionGuard,
         model_gateway: ModelGateway,
-        egress_gate: EgressGate,
+        egress_gate: SwitchboardEgressGate,
         tool_executor: KalyRuntimeToolExecutor,
+        artifact_store: ArtifactStore | None = None,
         telemetry: TelemetrySink | None = None,
         actor_callbacks: ActorCallbackSink | None = None,
         oar_driver: OarTurnDriver | None = None,
         machine_registry: MachineBackendRegistry | None = None,
         compaction: TieredCompaction | None = None,
+        max_contiguous_runs_per_lease: int = 10,
+        lease_ttl_seconds: int = 30,
+        trajectory_inline_max_bytes: int = DEFAULT_TRAJECTORY_INLINE_MAX_BYTES,
         default_request_limit: int = 20,
         default_turn_timeout_seconds: float = 300.0,
         default_max_identical_tool_repeats: int = 3,
@@ -547,15 +552,22 @@ class ThreadLoopRunner:
     ) -> None:
         self._database = database
         self._redis = redis
+        self._switchboard = switchboard
         self._admission_guard = admission_guard
         self._model_gateway = model_gateway
         self._egress_gate = egress_gate
         self._tool_executor = tool_executor
+        self._artifact_store: ArtifactStore | None = (
+            artifact_store if artifact_store is not None else tool_executor.artifact_store
+        )
         self._telemetry = telemetry
         self._actor_callbacks = actor_callbacks
         self._oar_driver = oar_driver
         self._machine_registry = machine_registry
         self._compaction = compaction if compaction is not None else TieredCompaction()
+        self._max_contiguous_runs_per_lease = max(1, max_contiguous_runs_per_lease)
+        self._lease_ttl_seconds = max(5, lease_ttl_seconds)
+        self._trajectory_inline_max_bytes = max(1, trajectory_inline_max_bytes)
         self._default_request_limit = max(1, default_request_limit)
         self._default_turn_timeout_seconds = max(0.1, default_turn_timeout_seconds)
         self._default_max_identical_tool_repeats = max(2, default_max_identical_tool_repeats)
@@ -572,32 +584,203 @@ class ThreadLoopRunner:
         *,
         drain_event: asyncio.Event | None = None,
     ) -> TurnOutcome:
-        """Execute one leased Thread turn from claim through checkpoint & lease release.
+        """Execute one leased Thread wakeup (including bounded intra-lease continuations).
 
-        Parameters:
-        - ``thread_id`` / ``fencing_token``: the active DB lease obtained via
-          ``repositories.claim_pending_threads``.
-        - ``drain_event``: optional Worker shutdown signal; when set during an
-          active turn, the runner saves an ``interrupted`` checkpoint, emits
-          ``worker_draining``, and releases the lease with ``has_pending_work=True``
-          for rapid replica takeover.
+        Within one DB lease, after each clean ``completed`` run, inspects
+        ``Switchboard v1`` for further ``Tier A`` due work or ``Tier B`` ``low``
+        work and runs up to ``max_contiguous_runs_per_lease`` runs sequentially,
+        renewing lease TTL between runs. If pending items remain at the cap,
+        releases the lease with ``has_pending_work=True, next_wake_at=now`` and
+        publishes ``WAKE_CHANNEL`` for fair Worker scheduling.
         """
+        endpoint_id = f"thread:{thread_id}"
+        runs_executed = 0
+        total_steps = 0
+        total_usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        last_turn_id = new_id("turn")
+        last_committed_id: str | None = None
+        last_harness: HarnessType = "pydantic_ai"
+        last_config_hash: str | None = None
+
+        try:
+            while True:
+                outcome, can_continue, cfg_hash = await self._run_single_turn_in_lease(
+                    thread_id=thread_id,
+                    fencing_token=fencing_token,
+                    run_index=runs_executed,
+                    drain_event=drain_event,
+                )
+                if cfg_hash is not None:
+                    last_config_hash = cfg_hash
+
+                if not can_continue:
+                    if runs_executed > 0 and outcome.status == "noop":
+                        return TurnOutcome(
+                            thread_id=thread_id,
+                            turn_id=last_turn_id,
+                            status="completed",
+                            harness_type=last_harness,
+                            committed_message_id=last_committed_id,
+                            steps_executed=total_steps,
+                            runs_executed=runs_executed,
+                            usage=total_usage,
+                        )
+                    if runs_executed > 0:
+                        for k in ("input_tokens", "output_tokens", "total_tokens"):
+                            total_usage[k] += outcome.usage.get(k) or 0
+                        return TurnOutcome(
+                            thread_id=thread_id,
+                            turn_id=outcome.turn_id,
+                            status=outcome.status,
+                            reason=outcome.reason,
+                            harness_type=outcome.harness_type,
+                            committed_message_id=outcome.committed_message_id or last_committed_id,
+                            steps_executed=total_steps + outcome.steps_executed,
+                            runs_executed=runs_executed + 1,
+                            usage=total_usage,
+                        )
+                    return outcome
+
+                runs_executed += 1
+                total_steps += outcome.steps_executed
+                last_turn_id = outcome.turn_id
+                last_harness = outcome.harness_type
+                if outcome.committed_message_id is not None:
+                    last_committed_id = outcome.committed_message_id
+                for k in ("input_tokens", "output_tokens", "total_tokens"):
+                    total_usage[k] += outcome.usage.get(k) or 0
+
+                # Evaluate post-run intra-lease continuation (Tier A due or Tier B low).
+                draining = drain_event is not None and drain_event.is_set()
+                async with self._database.session() as session:
+                    ts = datetime.now(UTC)
+                    schedule = await self._switchboard.compute_schedule(
+                        session, endpoint_id, now=ts
+                    )
+                    has_wake_sig = await self._has_wake_control_signal(session, thread_id)
+                    has_more_any = schedule.pending_total > 0 or has_wake_sig
+
+                    if not has_more_any:
+                        await repositories.release_lease(
+                            session,
+                            thread_id=thread_id,
+                            expected_token=fencing_token,
+                            status="idle",
+                            last_config_hash=last_config_hash,
+                            has_pending_work=False,
+                            next_wake_at=None,
+                            now=ts,
+                        )
+                        await session.commit()
+                        return TurnOutcome(
+                            thread_id=thread_id,
+                            turn_id=last_turn_id,
+                            status="completed",
+                            harness_type=last_harness,
+                            committed_message_id=last_committed_id,
+                            steps_executed=total_steps,
+                            runs_executed=runs_executed,
+                            usage=total_usage,
+                        )
+
+                    if draining or runs_executed >= self._max_contiguous_runs_per_lease:
+                        next_wake = None if (schedule.has_immediate_work or has_wake_sig) else ts
+                        await repositories.release_lease(
+                            session,
+                            thread_id=thread_id,
+                            expected_token=fencing_token,
+                            status="idle",
+                            last_config_hash=last_config_hash,
+                            has_pending_work=True,
+                            next_wake_at=next_wake,
+                            wake_requested_at=ts,
+                            now=ts,
+                        )
+                        await session.commit()
+                        if not draining:
+                            yield_notifications = [
+                                PostCommitNotification(
+                                    topic=WAKE_CHANNEL,
+                                    payload={"type": "wake", "thread_id": thread_id},
+                                )
+                            ]
+                            await publish_notifications_best_effort(
+                                self._redis, yield_notifications
+                            )
+                        return TurnOutcome(
+                            thread_id=thread_id,
+                            turn_id=last_turn_id,
+                            status="completed",
+                            reason="worker_draining" if draining else None,
+                            harness_type=last_harness,
+                            committed_message_id=last_committed_id,
+                            steps_executed=total_steps,
+                            runs_executed=runs_executed,
+                            usage=total_usage,
+                        )
+
+                    # Renew lease TTL before starting the next contiguous run.
+                    await repositories.renew_lease(
+                        session,
+                        thread_id=thread_id,
+                        expected_token=fencing_token,
+                        lease_ttl_seconds=self._lease_ttl_seconds,
+                        now=ts,
+                    )
+                    await session.commit()
+        except FencingError:
+            logger.warning(
+                "Fencing lost during turn %s on thread %s (token=%d); aborting locally",
+                last_turn_id,
+                thread_id,
+                fencing_token,
+            )
+            return TurnOutcome(
+                thread_id=thread_id,
+                turn_id=last_turn_id,
+                status="interrupted",
+                reason="fencing_lost",
+                runs_executed=runs_executed,
+            )
+        finally:
+            self._admission_guard.clear_credentials(thread_id)
+
+    async def _run_single_turn_in_lease(
+        self,
+        *,
+        thread_id: str,
+        fencing_token: int,
+        run_index: int,
+        drain_event: asyncio.Event | None = None,
+    ) -> tuple[TurnOutcome, bool, str | None]:
+        """Execute one Switchboard run inside an active lease.
+
+        Returns ``(outcome, can_continue, config_hash)``. When ``can_continue`` is
+        ``True``, the lease is intentionally kept open for the caller's intra-lease
+        continuation check; otherwise the lease has already been released.
+        """
+        endpoint_id = f"thread:{thread_id}"
         turn_id = new_id("turn")
         control = _TurnControlState()
         control_listener_task: asyncio.Task[None] | None = None
 
         try:
             # ------------------------------------------------------------------
-            # 0. Load Thread state, pre-turn ControlSignals, and detect prior interruption
+            # 0. Load Thread state, pre-turn ControlSignals, and Switchboard preview
             # ------------------------------------------------------------------
             async with self._database.session() as session:
                 thread = await repositories.get_thread(session, thread_id)
                 if thread is None:
-                    return TurnOutcome(
-                        thread_id=thread_id,
-                        turn_id=turn_id,
-                        status="noop",
-                        reason="thread_not_found",
+                    return (
+                        TurnOutcome(
+                            thread_id=thread_id,
+                            turn_id=turn_id,
+                            status="noop",
+                            reason="thread_not_found",
+                            runs_executed=0,
+                        ),
+                        False,
+                        None,
                     )
                 initial_thread_last_seq = thread.last_seq
                 mounts = await repositories.list_thread_machines(session, thread_id)
@@ -608,10 +791,7 @@ class ThreadLoopRunner:
                 pre_signals = await repositories.consume_control_signals(
                     session, thread_id=thread_id, expected_token=fencing_token
                 )
-                pending_deliveries_preview = await list_pending_inbox_deliveries(session, thread_id)
-                preview_origin_channel_id = await self._resolve_preview_origin_channel_id(
-                    session, thread_id, pending_deliveries_preview
-                )
+                schedule_preview = await self._switchboard.compute_schedule(session, endpoint_id)
                 recent_events = await self._load_recent_events(session, thread_id, limit=10)
                 await session.commit()
 
@@ -632,13 +812,40 @@ class ThreadLoopRunner:
             if want_revocation_check:
                 await self._evict_thread_machine_credentials(thread)
             if pre_cancel_mode is not None:
-                return await self._handle_pre_turn_cancel(
-                    thread=thread,
+                return (
+                    await self._handle_pre_turn_cancel(
+                        thread=thread,
+                        fencing_token=fencing_token,
+                        turn_id=turn_id,
+                        mode=pre_cancel_mode,
+                        reason=pre_cancel_reason,
+                    ),
+                    False,
+                    thread.last_config_hash,
+                )
+
+            if (
+                run_index > 0
+                and schedule_preview.pending_total == 0
+                and not want_compact
+                and not want_rebuild
+                and not was_interrupted
+            ):
+                await self._release_clean_idle(
+                    thread_id=thread_id,
                     fencing_token=fencing_token,
-                    turn_id=turn_id,
-                    mode=pre_cancel_mode,
-                    reason=pre_cancel_reason,
-                    origin_channel_id=preview_origin_channel_id,
+                    last_config_hash=thread.last_config_hash,
+                )
+                return (
+                    TurnOutcome(
+                        thread_id=thread_id,
+                        turn_id=turn_id,
+                        status="noop",
+                        reason="no_pending_items",
+                        runs_executed=0,
+                    ),
+                    False,
+                    thread.last_config_hash,
                 )
 
             # ------------------------------------------------------------------
@@ -649,10 +856,9 @@ class ThreadLoopRunner:
                 fencing_token=fencing_token,
                 turn_id=turn_id,
                 was_interrupted=was_interrupted,
-                origin_channel_id=preview_origin_channel_id,
             )
             if isinstance(admission_or_outcome, TurnOutcome):
-                return admission_or_outcome
+                return admission_or_outcome, False, thread.last_config_hash
             admission = admission_or_outcome
 
             runtime_config = dict(admission.runtime_config)
@@ -670,7 +876,6 @@ class ThreadLoopRunner:
                 fencing_token=fencing_token,
                 turn_id=turn_id,
                 config_hash=config_hash,
-                origin_channel_id=preview_origin_channel_id,
             )
 
             # ------------------------------------------------------------------
@@ -680,6 +885,7 @@ class ThreadLoopRunner:
                 (m for m in mounts if m.is_execution_host and m.permissions == "rw"), None
             )
             exec_host_machine_id = exec_host_mount.machine_id if exec_host_mount else None
+            has_pending_items = schedule_preview.pending_total > 0
             (
                 snapshot,
                 latest_checkpoint,
@@ -704,8 +910,7 @@ class ThreadLoopRunner:
                 inferred_at=inferred_at,
                 want_rebuild=want_rebuild,
                 rebuild_reason=rebuild_reason,
-                has_pending_deliveries=bool(pending_deliveries_preview),
-                origin_channel_id=preview_origin_channel_id,
+                has_pending_items=has_pending_items,
             )
 
             # Handle explicit pre-turn `compact` control signal for built-in loop.
@@ -716,37 +921,45 @@ class ThreadLoopRunner:
                     turn_id=turn_id,
                     config_hash=config_hash,
                     snapshot=snapshot,
-                    origin_channel_id=preview_origin_channel_id,
+                    origin_source=None,
                 )
-                if not pending_deliveries_preview:
+                if not schedule_preview.has_immediate_work and run_index == 0:
                     await self._release_clean_idle(
                         thread_id=thread_id,
                         fencing_token=fencing_token,
                         last_config_hash=config_hash,
                     )
-                    return TurnOutcome(
-                        thread_id=thread_id,
-                        turn_id=turn_id,
-                        status="completed",
-                        reason="compacted",
-                        harness_type=harness_type,
+                    return (
+                        TurnOutcome(
+                            thread_id=thread_id,
+                            turn_id=turn_id,
+                            status="completed",
+                            reason="compacted",
+                            harness_type=harness_type,
+                        ),
+                        False,
+                        config_hash,
                     )
 
             # ------------------------------------------------------------------
-            # 3. Shared Multi-Channel Inbox Consumption & Transcript Recording
+            # 3. Switchboard Batch Claim & input_ingested Recording
             # ------------------------------------------------------------------
+            allow_undue_low = (run_index > 0) or not (want_compact or want_rebuild)
             async with self._database.session() as session:
-                ingest_res = await ingest_inbox_deliveries(
+                ingest_res = await claim_and_record_next_batch(
                     session,
-                    thread=thread,
+                    switchboard=self._switchboard,
+                    thread_id=thread_id,
                     expected_token=fencing_token,
                     turn_id=turn_id,
+                    allow_undue_low=allow_undue_low,
                 )
+                bound_sources = await self._switchboard.list_sources(session, endpoint_id)
                 await session.commit()
-            if ingest_res.post_commit_events:
+            if ingest_res is not None and ingest_res.post_commit_events:
                 await publish_notifications_best_effort(self._redis, ingest_res.post_commit_events)
 
-            has_effective_input = bool(ingest_res.ingested_messages)
+            has_effective_input = ingest_res is not None and len(ingest_res.batch.items) > 0
             standalone_oar_compact = (
                 want_compact
                 and harness_type == "oar"
@@ -759,22 +972,42 @@ class ThreadLoopRunner:
                     fencing_token=fencing_token,
                     last_config_hash=config_hash,
                 )
-                return TurnOutcome(
-                    thread_id=thread_id,
-                    turn_id=turn_id,
-                    status="noop",
-                    reason="no_pending_deliveries",
-                    harness_type=harness_type,
+                return (
+                    TurnOutcome(
+                        thread_id=thread_id,
+                        turn_id=turn_id,
+                        status="noop",
+                        reason="no_pending_deliveries",
+                        harness_type=harness_type,
+                        runs_executed=0,
+                    ),
+                    False,
+                    config_hash,
                 )
 
-            origin_channel_id: str | None = (
-                ingest_res.touched_channel_ids[0]
-                if len(ingest_res.touched_channel_ids) == 1
-                else None
+            sources_by_id: dict[str, SwitchboardSource] = {
+                s.source_id: s for s in bound_sources
+            }
+            writable_sources = [s for s in bound_sources if s.writable]
+            authorized_source_ids = [s.source_id for s in writable_sources]
+            default_source_id = (
+                writable_sources[0].source_id if len(writable_sources) == 1 else None
             )
-            causation_message_id = ingest_res.causation_message_id
-            turn_min_hop_count = ingest_res.turn_min_hop_count
-            trigger_messages_by_channel = dict(ingest_res.trigger_messages_by_channel)
+
+            origin_source: SwitchboardSource | None = (
+                sources_by_id.get(ingest_res.batch.source_id) if ingest_res is not None else None
+            )
+            causation_message_id = (
+                ingest_res.batch.last_external_message_id if ingest_res is not None else None
+            )
+            sink_contexts_by_source: dict[str, list[dict[str, Any]]] = {}
+            all_sink_contexts: list[dict[str, Any]] = []
+            if ingest_res is not None:
+                for item in ingest_res.batch.items:
+                    if item.sink_context:
+                        sc = dict(item.sink_context)
+                        sink_contexts_by_source.setdefault(item.source_id, []).append(sc)
+                        all_sink_contexts.append(sc)
 
             tunnel_ctx = TunnelContext(
                 tunnel_id=f"local_{turn_id}",
@@ -784,7 +1017,10 @@ class ThreadLoopRunner:
                 machine_id=exec_host_machine_id or "",
                 turn_id=turn_id,
                 fencing_token=fencing_token,
-                min_hop_count=turn_min_hop_count,
+                sink_contexts_by_source={
+                    sid: tuple(items) for sid, items in sink_contexts_by_source.items()
+                },
+                all_sink_contexts=tuple(all_sink_contexts),
                 runtime_config=runtime_config,
                 ephemeral_credentials=ephemeral_credentials,
                 tool_policies=effective_tool_policies,
@@ -794,6 +1030,7 @@ class ThreadLoopRunner:
             await emit_execution_step_committed(
                 database=self._database,
                 egress_gate=self._egress_gate,
+                endpoint_id=endpoint_id,
                 thread_id=thread_id,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
@@ -801,9 +1038,10 @@ class ThreadLoopRunner:
                 payload={
                     "harness_type": harness_type,
                     "config_hash": config_hash,
-                    "delivery_count": len(ingest_res.consumed_deliveries),
+                    "source_id": ingest_res.batch.source_id if ingest_res is not None else None,
+                    "item_count": len(ingest_res.batch.items) if ingest_res is not None else 0,
                 },
-                origin_channel_id=origin_channel_id,
+                origin_source=origin_source,
                 causation_message_id=causation_message_id,
             )
 
@@ -829,11 +1067,34 @@ class ThreadLoopRunner:
             inbound_blocks: list[str] = list(pre_inbound_notices)
             if machine_state_block and not standalone_oar_compact:
                 inbound_blocks.append(machine_state_block)
-            if not standalone_oar_compact:
-                inbound_blocks.extend(ingest_res.inbound_blocks)
+                await emit_execution_step_committed(
+                    database=self._database,
+                    egress_gate=self._egress_gate,
+                    endpoint_id=endpoint_id,
+                    thread_id=thread_id,
+                    fencing_token=fencing_token,
+                    turn_id=turn_id,
+                    event_type="context_injected",
+                    payload=build_context_injected_payload(
+                        turn_id=turn_id,
+                        kind="machine_state_update",
+                        text=machine_state_block,
+                        details={
+                            "digest": current_machine_digest,
+                            "previous_digest": prev_machine_digest,
+                            "mounted_machine_ids": [
+                                str(e.get("machine_id") or "") for e in current_machine_entries
+                            ],
+                        },
+                    ),
+                    origin_source=origin_source,
+                    causation_message_id=causation_message_id,
+                )
+            if not standalone_oar_compact and ingest_res is not None:
+                inbound_blocks.extend(ingest_res.batch.rendered_blocks)
 
             # ------------------------------------------------------------------
-            # 4. Start Redis Control Listener & Compute Single-Query Addressing
+            # 4. Start Redis Control Listener
             # ------------------------------------------------------------------
             if self._redis is not None:
                 control_listener_task = asyncio.create_task(
@@ -841,15 +1102,11 @@ class ThreadLoopRunner:
                     name=f"kaly-ctrl-{thread_id}",
                 )
 
-            authorized_channel_ids, default_channel_id = await self._compute_addressing_context(
-                thread, origin_channel_id=origin_channel_id
-            )
-
             # ------------------------------------------------------------------
             # 5. Execute Selected Harness (OAR vs Built-in Pydantic AI Loop)
             # ------------------------------------------------------------------
             if harness_type == "oar":
-                return await self._execute_oar_harness(
+                oar_turn_outcome, oar_can_continue = await self._execute_oar_harness(
                     thread=thread,
                     fencing_token=fencing_token,
                     turn_id=turn_id,
@@ -861,9 +1118,10 @@ class ThreadLoopRunner:
                     want_compact=want_compact,
                     latest_checkpoint=latest_checkpoint,
                     rebuilt_context_text=rebuilt_context_text,
-                    authorized_channel_ids=authorized_channel_ids,
-                    default_channel_id=default_channel_id,
-                    origin_channel_id=origin_channel_id,
+                    sources_by_id=sources_by_id,
+                    authorized_source_ids=authorized_source_ids,
+                    default_source_id=default_source_id,
+                    origin_source=origin_source,
                     control=control,
                     drain_event=drain_event,
                     causation_message_id=causation_message_id,
@@ -875,9 +1133,10 @@ class ThreadLoopRunner:
                         if standalone_oar_compact
                         else current_machine_entries
                     ),
-                    min_hop_count=turn_min_hop_count,
-                    trigger_messages_by_channel=trigger_messages_by_channel,
+                    sink_contexts_by_source=sink_contexts_by_source,
+                    all_sink_contexts=all_sink_contexts,
                 )
+                return oar_turn_outcome, oar_can_continue, config_hash
 
             if inbound_blocks:
                 snapshot.messages.append(make_text_message("user", "\n\n".join(inbound_blocks)))
@@ -898,7 +1157,7 @@ class ThreadLoopRunner:
                 )
                 await session.commit()
 
-            return await self._run_builtin_loop(
+            builtin_outcome, builtin_can_continue = await self._run_builtin_loop(
                 thread=thread,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
@@ -909,35 +1168,22 @@ class ThreadLoopRunner:
                 effective_tool_policies=effective_tool_policies,
                 tunnel_ctx=tunnel_ctx,
                 snapshot=snapshot,
-                authorized_channel_ids=authorized_channel_ids,
-                default_channel_id=default_channel_id,
-                origin_channel_id=origin_channel_id,
+                sources_by_id=sources_by_id,
+                authorized_source_ids=authorized_source_ids,
+                default_source_id=default_source_id,
+                origin_source=origin_source,
                 causation_message_id=causation_message_id,
-                min_hop_count=turn_min_hop_count,
-                trigger_messages_by_channel=trigger_messages_by_channel,
+                sink_contexts_by_source=sink_contexts_by_source,
+                all_sink_contexts=all_sink_contexts,
                 control=control,
                 drain_event=drain_event,
             )
-
-        except FencingError:
-            logger.warning(
-                "Fencing lost during turn %s on thread %s (token=%d); aborting locally",
-                turn_id,
-                thread_id,
-                fencing_token,
-            )
-            return TurnOutcome(
-                thread_id=thread_id,
-                turn_id=turn_id,
-                status="interrupted",
-                reason="fencing_lost",
-            )
+            return builtin_outcome, builtin_can_continue, config_hash
         finally:
             if control_listener_task is not None and not control_listener_task.done():
                 control_listener_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await control_listener_task
-            self._admission_guard.clear_credentials(thread_id)
 
     # ------------------------------------------------------------------
     # Turn Preparation & OAR Dispatch Helpers
@@ -980,35 +1226,6 @@ class ThreadLoopRunner:
             want_revocation_check,
         )
 
-    @staticmethod
-    async def _resolve_preview_origin_channel_id(
-        session: Any,
-        thread_id: str,
-        pending_deliveries: Sequence[InboxDelivery],
-    ) -> str | None:
-        if not pending_deliveries:
-            return None
-        msg_ids = list({d.channel_message_id for d in pending_deliveries})
-        if not msg_ids:
-            return None
-        channel_ids = list(
-            (
-                await session.execute(
-                    select(col(ChannelMessage.channel_id))
-                    .join(
-                        ChannelMember,
-                        (col(ChannelMember.channel_id) == col(ChannelMessage.channel_id))
-                        & (col(ChannelMember.thread_id) == thread_id),
-                    )
-                    .where(col(ChannelMessage.message_id).in_(msg_ids))
-                    .distinct()
-                )
-            )
-            .scalars()
-            .all()
-        )
-        return channel_ids[0] if len(channel_ids) == 1 else None
-
     async def _admit_turn(
         self,
         *,
@@ -1016,7 +1233,6 @@ class ThreadLoopRunner:
         fencing_token: int,
         turn_id: str,
         was_interrupted: bool,
-        origin_channel_id: str | None = None,
     ) -> AdmissionResult | TurnOutcome:
         attempt = self._admission_failures.get(thread.thread_id, 0) + 1
         admission_outcome = await self._admission_guard.check(
@@ -1042,7 +1258,6 @@ class ThreadLoopRunner:
                 turn_id=turn_id,
                 status_code=admission_outcome.status_code,
                 reason=admission_outcome.reason or "admission_denied",
-                origin_channel_id=origin_channel_id,
             )
 
         if admission_outcome.status == "transient_error":
@@ -1081,27 +1296,27 @@ class ThreadLoopRunner:
         fencing_token: int,
         turn_id: str,
         config_hash: str,
-        origin_channel_id: str | None = None,
     ) -> None:
         if thread.last_config_hash == config_hash:
             return
         prev_hash = thread.last_config_hash
+        endpoint_id = f"thread:{thread.thread_id}"
         async with self._database.session() as session:
             t_row = await repositories.get_thread(session, thread.thread_id)
             if t_row is not None:
                 t_row.last_config_hash = config_hash
-            step = await self._egress_gate.emit_execution_step(
+            _ev, notes = await append_and_build_execution_step(
                 session,
+                egress_gate=self._egress_gate,
+                endpoint_id=endpoint_id,
                 thread_id=thread.thread_id,
                 expected_token=fencing_token,
                 turn_id=turn_id,
                 event_type="config_changed",
                 payload={"from_hash": prev_hash, "to_hash": config_hash},
-                origin_channel_id=origin_channel_id,
-                auto_commit=False,
             )
             await session.commit()
-        await self._egress_gate.publish(step)
+        await publish_notifications_best_effort(self._redis, notes)
         thread.last_config_hash = config_hash
 
     async def _compute_machine_state_delta(
@@ -1174,7 +1389,7 @@ class ThreadLoopRunner:
         state: Literal["complete", "interrupted"],
         config_hash: str,
         snapshot: ContinuableSnapshot,
-        last_transcript_event_seq: int | None = None,
+        last_folded_event_seq: int | None = None,
         now: datetime | None = None,
     ) -> ThreadCheckpoint:
         return await repositories.save_checkpoint(
@@ -1185,7 +1400,7 @@ class ThreadLoopRunner:
             harness_type="pydantic_ai",
             state=state,
             config_hash=config_hash,
-            last_transcript_event_seq=last_transcript_event_seq,
+            last_folded_event_seq=last_folded_event_seq,
             snapshot_payload=snapshot.to_dict(),
             last_machine_state_digest=snapshot.last_machine_state_digest,
             now=now,
@@ -1211,8 +1426,7 @@ class ThreadLoopRunner:
         inferred_at: str | None,
         want_rebuild: bool,
         rebuild_reason: str | None,
-        has_pending_deliveries: bool,
-        origin_channel_id: str | None = None,
+        has_pending_items: bool,
     ) -> tuple[
         ContinuableSnapshot,
         ThreadCheckpoint | None,
@@ -1237,13 +1451,10 @@ class ThreadLoopRunner:
         pre_inbound_notices: list[str] = []
 
         if need_rebuild:
-            # Standalone idle rebuild on OAR must leave the checkpoint invalidated
-            # (with harness_session_id=None) so the next active OAR turn runs Thread
-            # Transcript Projection and seeds `rebuilt_context_text` into a fresh session.
             rebuild_ckpt_state: Literal["complete", "invalidated"] = (
                 "invalidated"
                 if harness_type == "oar"
-                and not has_pending_deliveries
+                and not has_pending_items
                 and not (was_interrupted and not want_rebuild)
                 else "complete"
             )
@@ -1259,16 +1470,12 @@ class ThreadLoopRunner:
                     checkpoint_state=rebuild_ckpt_state,
                     event_type=rebuild_event_type,
                     reason=effective_rebuild_reason,
+                    turn_id=turn_id,
                     oar_runtime=target_oar_runtime if harness_type == "oar" else None,
                     host_machine_id=exec_host_machine_id if harness_type == "oar" else None,
                 )
                 await session.commit()
-            rebuild_notes = build_thread_event_notifications(
-                rebuild_res.event,
-                channel_id=origin_channel_id,
-                turn_id=turn_id,
-            )
-            await publish_notifications_best_effort(self._redis, rebuild_notes)
+            await publish_notifications_best_effort(self._redis, rebuild_res.post_commit_events)
             return (
                 rebuild_res.snapshot,
                 rebuild_res.checkpoint,
@@ -1299,48 +1506,82 @@ class ThreadLoopRunner:
                     else None
                 ),
             )
+            # Load any unfolded post-checkpoint trajectory events BEFORE appending new
+            # recovery_notice / tool_result(interrupted) events so we only fold the prior tail.
+            unfolded_machine_local: list[ThreadEvent] = []
+            if latest_checkpoint is not None:
+                async with self._database.session() as session:
+                    unfolded_machine_local = await load_trajectory_events(
+                        session,
+                        thread.thread_id,
+                        after_seq=latest_checkpoint.last_folded_event_seq,
+                    )
             if was_interrupted:
                 eff_reason = inferred_reason or "worker_crash"
+                eff_at = inferred_at or datetime.now(UTC).isoformat()
                 repaired_calls = [
                     (eff.tool_call_id, eff.tool_name)
                     for eff in unresolved_effects
                     if eff.status == "started"
                 ]
-                if unresolved_effects:
-                    async with self._database.session() as session:
+                recovery_text = format_recovery_notice(
+                    interrupted_at=eff_at,
+                    interrupted_reason=eff_reason,
+                    unresolved_calls=repaired_calls,
+                )
+                repaired_tool_events: list[ThreadEvent] = []
+                async with self._database.session() as session:
+                    if unresolved_effects:
                         await close_unresolved_tool_effects_interrupted(
                             session,
                             thread_id=thread.thread_id,
                             expected_token=fencing_token,
                             unresolved_effects=unresolved_effects,
                             reason=eff_reason,
+                            turn_id=turn_id,
+                            emitted_events=repaired_tool_events,
                         )
-                        await session.commit()
-                pre_inbound_notices.append(
-                    format_recovery_notice(
-                        interrupted_at=inferred_at or datetime.now(UTC).isoformat(),
-                        interrupted_reason=eff_reason,
-                        unresolved_calls=repaired_calls,
-                    )
-                )
-            # Fold any post-checkpoint transcript events recorded prior to crash.
-            if latest_checkpoint is not None:
-                async with self._database.session() as session:
-                    unfolded = await load_transcript_events(
+                    ctx_ev = await repositories.append_thread_event(
                         session,
-                        thread.thread_id,
-                        after_seq=latest_checkpoint.last_transcript_event_seq,
+                        thread_id=thread.thread_id,
+                        expected_token=fencing_token,
+                        event_type="context_injected",
+                        turn_id=turn_id,
+                        payload_json=build_context_injected_payload(
+                            turn_id=turn_id,
+                            kind="recovery_notice",
+                            text=recovery_text,
+                            details={
+                                "interrupted_reason": eff_reason,
+                                "interrupted_at": eff_at,
+                                "unresolved_call_ids": [cid for cid, _ in repaired_calls],
+                            },
+                        ),
                     )
-                if unfolded:
-                    projected_unfolded = [
-                        msg
-                        for ev in unfolded
-                        if (msg := project_transcript_event(ev)) is not None
-                    ]
-                    if projected_unfolded:
-                        pre_inbound_notices.append(
-                            render_replay_prompt_text(projected_unfolded)
-                        )
+                    await session.commit()
+                await publish_notifications_best_effort(
+                    self._redis,
+                    [
+                        *(
+                            build_thread_live_notification(ev, turn_id=ev.turn_id or turn_id)
+                            for ev in repaired_tool_events
+                        ),
+                        build_thread_live_notification(ctx_ev, turn_id=turn_id),
+                    ],
+                )
+                pre_inbound_notices.append(recovery_text)
+            # Fold post-checkpoint trajectory tail from prior crash.
+            if unfolded_machine_local:
+                tail_proj = project_trajectory_events(
+                    unfolded_machine_local,
+                    locality="machine_local",
+                    harness_type="oar",
+                    target_provider_family=target_provider_family,
+                )
+                if tail_proj.messages:
+                    pre_inbound_notices.append(
+                        render_replay_prompt_text(tail_proj.messages)
+                    )
             return (
                 snapshot,
                 latest_checkpoint,
@@ -1353,9 +1594,25 @@ class ThreadLoopRunner:
         assert parsed_snap is not None
         snapshot = parsed_snap
 
+        # Load any unfolded post-checkpoint trajectory events BEFORE appending new
+        # recovery_notice / tool_result(interrupted) events so we only fold the prior crash tail.
+        async with self._database.session() as session:
+            unfolded = await load_trajectory_events(
+                session,
+                thread.thread_id,
+                after_seq=latest_checkpoint.last_folded_event_seq,
+            )
+
         if was_interrupted:
+            repaired_tool_events = []
+            ctx_events: list[ThreadEvent] = []
+            orig_interrupted_reason = snapshot.interrupted_reason
+            orig_interrupted_at = snapshot.interrupted_at
+            unresolved_call_ids = [
+                eff.tool_call_id for eff in unresolved_effects if eff.status == "started"
+            ]
             async with self._database.session() as session:
-                snapshot, _notices = await repair_interrupted_history(
+                snapshot, injected_notices = await repair_interrupted_history(
                     session,
                     thread_id=thread.thread_id,
                     expected_token=fencing_token,
@@ -1364,23 +1621,55 @@ class ThreadLoopRunner:
                     current_mounts=mounts,
                     interrupted_reason=inferred_reason,
                     interrupted_at=inferred_at,
+                    turn_id=turn_id,
+                    emitted_events=repaired_tool_events,
                 )
+                for notice in injected_notices:
+                    ctx_events.append(
+                        await repositories.append_thread_event(
+                            session,
+                            thread_id=thread.thread_id,
+                            expected_token=fencing_token,
+                            event_type="context_injected",
+                            turn_id=turn_id,
+                            payload_json=build_context_injected_payload(
+                                turn_id=turn_id,
+                                kind="recovery_notice",
+                                text=notice,
+                                details={
+                                    "interrupted_reason": inferred_reason
+                                    or orig_interrupted_reason
+                                    or "worker_crash",
+                                    "interrupted_at": inferred_at or orig_interrupted_at,
+                                    "unresolved_call_ids": unresolved_call_ids,
+                                },
+                            ),
+                        )
+                    )
                 await session.commit()
-
-        # Fold any post-checkpoint transcript_input / transcript_output events recorded
-        # before a prior turn crash (after interruption repair so tool-call pairing stays valid).
-        async with self._database.session() as session:
-            unfolded = await load_transcript_events(
-                session,
-                thread.thread_id,
-                after_seq=latest_checkpoint.last_transcript_event_seq,
+            await publish_notifications_best_effort(
+                self._redis,
+                [
+                    *(
+                        build_thread_live_notification(ev, turn_id=ev.turn_id or turn_id)
+                        for ev in repaired_tool_events
+                    ),
+                    *(build_thread_live_notification(ev, turn_id=turn_id) for ev in ctx_events),
+                ],
             )
+
+        # Fold any post-checkpoint trajectory events recorded before a prior turn crash
+        # (after interruption repair so tool-call pairing stays valid).
         if unfolded:
-            for ev in unfolded:
-                msg = project_transcript_event(ev)
-                if msg is not None:
-                    snapshot.messages.append(msg)
-            snapshot.messages = normalize_message_alternation(snapshot.messages)
+            tail_proj = project_trajectory_events(
+                unfolded,
+                locality="control_plane",
+                harness_type="pydantic_ai",
+                target_provider_family=snapshot.provider_family or target_provider_family,
+            )
+            if tail_proj.messages:
+                snapshot.messages.extend(tail_proj.messages)
+                snapshot.messages = normalize_message_alternation(snapshot.messages)
 
         # Cross-provider history sanitization (LD-9).
         if (
@@ -1412,8 +1701,9 @@ class ThreadLoopRunner:
         turn_id: str,
         config_hash: str,
         snapshot: ContinuableSnapshot,
-        origin_channel_id: str | None = None,
+        origin_source: SwitchboardSource | None = None,
     ) -> CompactionResult:
+        endpoint_id = f"thread:{thread.thread_id}"
         compacted = await self._compaction.compact(snapshot.messages, force=True)
         snapshot.messages = compacted.messages
         async with self._database.session() as session:
@@ -1425,8 +1715,10 @@ class ThreadLoopRunner:
                 config_hash=config_hash,
                 snapshot=snapshot,
             )
-            step = await self._egress_gate.emit_execution_step(
+            _ev, notes = await append_and_build_execution_step(
                 session,
+                egress_gate=self._egress_gate,
+                endpoint_id=endpoint_id,
                 thread_id=thread.thread_id,
                 expected_token=fencing_token,
                 turn_id=turn_id,
@@ -1438,11 +1730,10 @@ class ThreadLoopRunner:
                     "original_chars": compacted.original_chars,
                     "final_chars": compacted.final_chars,
                 },
-                origin_channel_id=origin_channel_id,
-                auto_commit=False,
+                origin_source=origin_source,
             )
             await session.commit()
-        await self._egress_gate.publish(step)
+        await publish_notifications_best_effort(self._redis, notes)
         return compacted
 
     async def _evict_thread_machine_credentials(self, thread: Thread) -> None:
@@ -1485,17 +1776,18 @@ class ThreadLoopRunner:
         want_compact: bool,
         latest_checkpoint: ThreadCheckpoint | None,
         rebuilt_context_text: str | None,
-        authorized_channel_ids: Collection[str],
-        default_channel_id: str | None,
-        origin_channel_id: str | None,
+        sources_by_id: Mapping[str, SwitchboardSource],
+        authorized_source_ids: Collection[str],
+        default_source_id: str | None,
+        origin_source: SwitchboardSource | None,
         control: _TurnControlState,
         drain_event: asyncio.Event | None,
         causation_message_id: str | None,
         last_machine_state_digest: str | None = None,
         mounted_machines: Sequence[Mapping[str, Any]] | None = None,
-        min_hop_count: int = 0,
-        trigger_messages_by_channel: Mapping[str, ChannelMessage] | None = None,
-    ) -> TurnOutcome:
+        sink_contexts_by_source: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        all_sink_contexts: Sequence[Mapping[str, Any]] = (),
+    ) -> tuple[TurnOutcome, bool]:
         if self._oar_driver is None:
             raise RuntimeError(
                 "Thread configured for harness='oar' but OarTurnDriver is not wired"
@@ -1531,14 +1823,15 @@ class ThreadLoopRunner:
             checkpoint=latest_checkpoint,
             rebuilt_context_text=rebuilt_context_text,
             egress_gate=self._egress_gate,
-            authorized_channel_ids=authorized_channel_ids,
-            default_channel_id=default_channel_id,
-            origin_channel_id=origin_channel_id,
+            sources_by_id=sources_by_id,
+            authorized_source_ids=authorized_source_ids,
+            default_source_id=default_source_id,
+            origin_source=origin_source,
             control_queue=control.oar_queue,
             drain_event=drain_event,
             causation_message_id=causation_message_id,
-            min_hop_count=min_hop_count,
-            trigger_messages_by_channel=trigger_messages_by_channel,
+            sink_contexts_by_source=sink_contexts_by_source,
+            all_sink_contexts=all_sink_contexts,
             last_machine_state_digest=last_machine_state_digest,
             mounted_machines=mounted_machines,
             want_compact=want_compact,
@@ -1550,7 +1843,8 @@ class ThreadLoopRunner:
             turn_id=turn_id,
             config_hash=config_hash,
             oar_outcome=oar_outcome,
-            origin_channel_id=origin_channel_id,
+            origin_source=origin_source,
+            standalone_oar_compact=standalone_oar_compact,
         )
 
     # ------------------------------------------------------------------
@@ -1565,7 +1859,7 @@ class ThreadLoopRunner:
         turn_id: str,
         config_hash: str,
         control: _TurnControlState,
-        origin_channel_id: str | None = None,
+        origin_source: SwitchboardSource | None = None,
         snapshot: ContinuableSnapshot | None = None,
         partial_tool_return_parts: Sequence[dict[str, Any]] | None = None,
         remaining_tool_calls: Sequence[Mapping[str, Any]] | None = None,
@@ -1593,17 +1887,26 @@ class ThreadLoopRunner:
         self._admission_guard.clear_credentials(thread.thread_id)
         if snapshot is not None:
             combined_parts: list[dict[str, Any]] = list(partial_tool_return_parts or ())
-            for rem_tc in remaining_tool_calls or ():
-                combined_parts.append(
-                    make_tool_return_part(
-                        tool_call_id=str(rem_tc["id"]),
-                        tool_name=str(rem_tc.get("name") or ""),
-                        content={"status": "revoked_before_execution"},
+            revoked_notes: list[PostCommitNotification] = []
+            async with self._database.session() as session:
+                for rem_tc in remaining_tool_calls or ():
+                    part, notes = await self._append_non_executed_tool_trajectory(
+                        session,
+                        endpoint_id=f"thread:{thread.thread_id}",
+                        thread_id=thread.thread_id,
+                        fencing_token=fencing_token,
+                        turn_id=turn_id,
+                        step=steps_executed or None,
+                        tool_call=rem_tc,
+                        status="cancelled",
+                        output={"status": "revoked_before_execution"},
+                        origin_source=origin_source,
+                        causation_message_id=None,
                     )
-                )
-            if combined_parts:
-                snapshot.messages.append({"role": "user", "parts": combined_parts})
-                async with self._database.session() as session:
+                    combined_parts.append(part)
+                    revoked_notes.extend(notes)
+                if combined_parts:
+                    snapshot.messages.append({"role": "user", "parts": combined_parts})
                     await self._save_control_plane_checkpoint(
                         session,
                         thread_id=thread.thread_id,
@@ -1612,10 +1915,12 @@ class ThreadLoopRunner:
                         config_hash=config_hash,
                         snapshot=snapshot,
                     )
-                    await session.commit()
+                await session.commit()
+            if revoked_notes:
+                await publish_notifications_best_effort(self._redis, revoked_notes)
         with contextlib.suppress(ConflictError):
             await self._egress_gate.abort_turn(
-                thread.thread_id,
+                f"thread:{thread.thread_id}",
                 turn_id,
                 reason="revoked",
             )
@@ -1625,7 +1930,7 @@ class ThreadLoopRunner:
             turn_id=turn_id,
             status_code=renew.status_code,
             reason=renew.reason or "revoked",
-            origin_channel_id=origin_channel_id,
+            origin_source=origin_source,
             steps_executed=steps_executed,
             usage=usage,
         )
@@ -1639,7 +1944,7 @@ class ThreadLoopRunner:
         config_hash: str,
         provider_config: Mapping[str, Any],
         snapshot: ContinuableSnapshot,
-        origin_channel_id: str | None,
+        origin_source: SwitchboardSource | None,
         control: _TurnControlState,
         drain_event: asyncio.Event | None,
         steps_executed: int,
@@ -1653,7 +1958,7 @@ class ThreadLoopRunner:
                 config_hash=config_hash,
                 provider_config=provider_config,
                 snapshot=snapshot,
-                origin_channel_id=origin_channel_id,
+                origin_source=origin_source,
                 reason="worker_draining",
                 is_drain=True,
                 steps_executed=steps_executed,
@@ -1667,7 +1972,7 @@ class ThreadLoopRunner:
                 config_hash=config_hash,
                 provider_config=provider_config,
                 snapshot=snapshot,
-                origin_channel_id=origin_channel_id,
+                origin_source=origin_source,
                 reason=control.cancel_reason or "force_cancelled",
                 is_drain=False,
                 steps_executed=steps_executed,
@@ -1681,7 +1986,7 @@ class ThreadLoopRunner:
                 config_hash=config_hash,
                 provider_config=provider_config,
                 snapshot=snapshot,
-                origin_channel_id=origin_channel_id,
+                origin_source=origin_source,
                 reason=control.cancel_reason or "cooperative_cancelled",
                 steps_executed=steps_executed,
                 usage=usage,
@@ -1701,19 +2006,21 @@ class ThreadLoopRunner:
         effective_tool_policies: dict[str, ToolPolicyDecision],
         tunnel_ctx: TunnelContext,
         snapshot: ContinuableSnapshot,
-        authorized_channel_ids: Sequence[str],
-        default_channel_id: str | None,
-        origin_channel_id: str | None,
+        sources_by_id: Mapping[str, SwitchboardSource],
+        authorized_source_ids: Sequence[str],
+        default_source_id: str | None,
+        origin_source: SwitchboardSource | None,
         causation_message_id: str | None,
-        min_hop_count: int = 0,
-        trigger_messages_by_channel: dict[str, ChannelMessage] | None = None,
+        sink_contexts_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
+        all_sink_contexts: Sequence[Mapping[str, Any]],
         control: _TurnControlState,
         drain_event: asyncio.Event | None,
-    ) -> TurnOutcome:
-        current_min_hop = min_hop_count
-        current_triggers: dict[str, ChannelMessage] = (
-            dict(trigger_messages_by_channel) if trigger_messages_by_channel is not None else {}
-        )
+    ) -> tuple[TurnOutcome, bool]:
+        endpoint_id = f"thread:{thread.thread_id}"
+        current_sink_by_source: dict[str, list[dict[str, Any]]] = {
+            sid: [dict(x) for x in items] for sid, items in sink_contexts_by_source.items()
+        }
+        current_all_sinks: list[dict[str, Any]] = [dict(x) for x in all_sink_contexts]
         current_tunnel_ctx = tunnel_ctx
         request_limit = max(
             1, int(runtime_config.get("request_limit", self._default_request_limit))
@@ -1743,8 +2050,8 @@ class ThreadLoopRunner:
         )
         system_prompt = _build_system_prompt(
             runtime_config,
-            authorized_channel_ids=authorized_channel_ids,
-            default_channel_id=default_channel_id,
+            authorized_source_ids=authorized_source_ids,
+            default_source_id=default_source_id,
         )
 
         deadline = time.monotonic() + turn_timeout
@@ -1766,12 +2073,12 @@ class ThreadLoopRunner:
                 turn_id=turn_id,
                 config_hash=config_hash,
                 control=control,
-                origin_channel_id=origin_channel_id,
+                origin_source=origin_source,
                 steps_executed=steps_executed,
                 usage=total_usage,
             )
             if revoked_outcome is not None:
-                return revoked_outcome
+                return revoked_outcome, False
 
             abort_outcome = await self._check_active_abort(
                 thread=thread,
@@ -1780,14 +2087,14 @@ class ThreadLoopRunner:
                 config_hash=config_hash,
                 provider_config=provider_config,
                 snapshot=snapshot,
-                origin_channel_id=origin_channel_id,
+                origin_source=origin_source,
                 control=control,
                 drain_event=drain_event,
                 steps_executed=steps_executed,
                 usage=total_usage,
             )
             if abort_outcome is not None:
-                return abort_outcome
+                return abort_outcome, False
 
             if control.compact_event.is_set():
                 control.compact_event.clear()
@@ -1797,27 +2104,36 @@ class ThreadLoopRunner:
                     turn_id=turn_id,
                     config_hash=config_hash,
                     snapshot=snapshot,
-                    origin_channel_id=origin_channel_id,
+                    origin_source=origin_source,
                 )
 
-            # Mid-turn steer inbox drain at safe step boundary.
-            steered = await drain_mid_turn_inbox(
+            # Mid-run steer drain at safe step boundary (Law 2: ONLY pending high + prefix).
+            steered_batches = await drain_mid_run_steer(
                 database=self._database,
                 redis=self._redis,
-                thread=thread,
+                switchboard=self._switchboard,
+                thread_id=thread.thread_id,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
             )
-            if steered.inbound_blocks:
-                if steered.turn_min_hop_count > current_min_hop:
-                    current_min_hop = steered.turn_min_hop_count
-                    current_tunnel_ctx = replace(
-                        current_tunnel_ctx, min_hop_count=current_min_hop
-                    )
-                if steered.trigger_messages_by_channel:
-                    current_triggers.update(steered.trigger_messages_by_channel)
+            if steered_batches:
+                steered_texts: list[str] = []
+                for res in steered_batches:
+                    steered_texts.append(res.batch.rendered_text)
+                    for item in res.batch.items:
+                        if item.sink_context:
+                            sc = dict(item.sink_context)
+                            current_sink_by_source.setdefault(item.source_id, []).append(sc)
+                            current_all_sinks.append(sc)
+                current_tunnel_ctx = replace(
+                    current_tunnel_ctx,
+                    sink_contexts_by_source={
+                        sid: tuple(items) for sid, items in current_sink_by_source.items()
+                    },
+                    all_sink_contexts=tuple(current_all_sinks),
+                )
                 snapshot.messages.append(
-                    make_text_message("user", "\n\n".join(steered.inbound_blocks))
+                    make_text_message("user", "\n\n".join(steered_texts))
                 )
                 snapshot.messages = normalize_message_alternation(snapshot.messages)
                 async with self._database.session() as session:
@@ -1842,7 +2158,7 @@ class ThreadLoopRunner:
                 final_failure_reason = "request_limit_exceeded"
                 break
 
-            # 3. Invoke LLM (streaming preferred, with TurnStreamFilter & coalescing).
+            # 3. Invoke LLM (streaming preferred, with SourceStreamFilter & coalescing).
             steps_executed += 1
             control.stream_abort_event.clear()
             if (
@@ -1852,10 +2168,10 @@ class ThreadLoopRunner:
             ):
                 control.stream_abort_event.set()
 
-            stream_filter = TurnStreamFilter(
+            stream_filter = SourceStreamFilter(
                 turn_id=turn_id,
-                authorized_channel_ids=authorized_channel_ids,
-                default_channel_id=default_channel_id,
+                authorized_source_ids=authorized_source_ids,
+                default_source_id=default_source_id,
             )
             payload = _build_provider_payload(
                 provider_family=provider_family,
@@ -1873,6 +2189,7 @@ class ThreadLoopRunner:
                     credentials=ephemeral_credentials,
                     payload=payload,
                     stream_filter=stream_filter,
+                    sources_by_id=sources_by_id,
                     control=control,
                     drain_event=drain_event,
                     timeout_seconds=remaining_seconds,
@@ -1892,45 +2209,58 @@ class ThreadLoopRunner:
                     config_hash=config_hash,
                     provider_config=provider_config,
                     snapshot=snapshot,
-                    origin_channel_id=origin_channel_id,
+                    origin_source=origin_source,
                     control=control,
                     drain_event=drain_event,
                     steps_executed=steps_executed,
                     usage=total_usage,
                 )
                 if abort_outcome is not None:
-                    return abort_outcome
+                    return abort_outcome, False
 
-            # Persist complete ModelResponse milestone to kaly_thread_events (Design 02 §2.1).
+            # Normalize tool calls before persisting assistant_step and appending to snapshot.
+            normalized_step_calls = self._normalize_step_tool_calls(step_output)
             await emit_execution_step_committed(
                 database=self._database,
                 egress_gate=self._egress_gate,
+                endpoint_id=endpoint_id,
                 thread_id=thread.thread_id,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
-                event_type="model_response",
-                payload={
-                    "step": steps_executed,
-                    "finish_reason": step_output.finish_reason,
-                    "tool_call_count": len(step_output.tool_calls),
-                    "usage": step_output.usage,
-                },
-                origin_channel_id=origin_channel_id,
+                event_type="assistant_step",
+                payload=build_assistant_step_payload(
+                    turn_id=turn_id,
+                    step=steps_executed,
+                    harness_type="pydantic_ai",
+                    provider_family=normalize_provider_family(provider_family),
+                    model=(
+                        str(provider_config["model"])
+                        if provider_config.get("model")
+                        else None
+                    ),
+                    thinking=step_output.thinking or None,
+                    thought_signature=step_output.thought_signature,
+                    text=step_output.text or None,
+                    tool_calls=normalized_step_calls,
+                    finish_reason=step_output.finish_reason,
+                    usage=step_output.usage,
+                ),
+                origin_source=origin_source,
                 causation_message_id=causation_message_id,
             )
 
-            self._append_assistant_step_message(snapshot, step_output)
+            self._append_assistant_step_message(snapshot, step_output, normalized_step_calls)
 
             # 4. Tool Execution Branch
-            if step_output.tool_calls:
+            if normalized_step_calls:
                 if step_output.emitted_text_delta:
                     await self._egress_gate.reset_draft(
-                        thread.thread_id,
+                        endpoint_id,
                         turn_id,
                         reason="tool_call_superseded",
                     )
 
-                sig = _tool_batch_signature(step_output.tool_calls)
+                sig = _tool_batch_signature(normalized_step_calls)
                 if sig == last_tool_sig:
                     identical_tool_repeats += 1
                 else:
@@ -1944,9 +2274,9 @@ class ThreadLoopRunner:
                         turn_id=turn_id,
                         step_num=steps_executed,
                         repeat_count=identical_tool_repeats,
-                        tool_calls=step_output.tool_calls,
+                        tool_calls=normalized_step_calls,
                         snapshot=snapshot,
-                        origin_channel_id=origin_channel_id,
+                        origin_source=origin_source,
                         causation_message_id=causation_message_id,
                     )
                     final_failure_reason = "loop_detected"
@@ -1960,8 +2290,8 @@ class ThreadLoopRunner:
                     effective_tool_policies=effective_tool_policies,
                     tunnel_ctx=current_tunnel_ctx,
                     snapshot=snapshot,
-                    tool_calls=step_output.tool_calls,
-                    origin_channel_id=origin_channel_id,
+                    tool_calls=normalized_step_calls,
+                    origin_source=origin_source,
                     causation_message_id=causation_message_id,
                     control=control,
                     drain_event=drain_event,
@@ -1969,24 +2299,27 @@ class ThreadLoopRunner:
                     usage=total_usage,
                 )
                 if batch_outcome.revoked_outcome is not None:
-                    return batch_outcome.revoked_outcome
+                    return batch_outcome.revoked_outcome, False
                 if batch_outcome.degraded_to_force is not None:
                     if batch_outcome.tool_return_parts:
                         snapshot.messages.append(
                             {"role": "user", "parts": batch_outcome.tool_return_parts}
                         )
-                    return await self._abort_turn_interrupted(
-                        thread=thread,
-                        fencing_token=fencing_token,
-                        turn_id=turn_id,
-                        config_hash=config_hash,
-                        provider_config=provider_config,
-                        snapshot=snapshot,
-                        origin_channel_id=origin_channel_id,
-                        reason=batch_outcome.degraded_to_force,
-                        is_drain=(batch_outcome.degraded_to_force == "worker_draining"),
-                        steps_executed=steps_executed,
-                        usage=total_usage,
+                    return (
+                        await self._abort_turn_interrupted(
+                            thread=thread,
+                            fencing_token=fencing_token,
+                            turn_id=turn_id,
+                            config_hash=config_hash,
+                            provider_config=provider_config,
+                            snapshot=snapshot,
+                            origin_source=origin_source,
+                            reason=batch_outcome.degraded_to_force,
+                            is_drain=(batch_outcome.degraded_to_force == "worker_draining"),
+                            steps_executed=steps_executed,
+                            usage=total_usage,
+                        ),
+                        False,
                     )
 
                 if batch_outcome.tool_return_parts:
@@ -2009,32 +2342,38 @@ class ThreadLoopRunner:
                     batch_outcome.cancelled_cooperatively
                     or control.cooperative_cancel_event.is_set()
                 ):
-                    return await self._finish_cooperative_cancel(
-                        thread=thread,
-                        fencing_token=fencing_token,
-                        turn_id=turn_id,
-                        config_hash=config_hash,
-                        provider_config=provider_config,
-                        snapshot=snapshot,
-                        origin_channel_id=origin_channel_id,
-                        reason=control.cancel_reason or "cooperative_cancelled",
-                        steps_executed=steps_executed,
-                        usage=total_usage,
+                    return (
+                        await self._finish_cooperative_cancel(
+                            thread=thread,
+                            fencing_token=fencing_token,
+                            turn_id=turn_id,
+                            config_hash=config_hash,
+                            provider_config=provider_config,
+                            snapshot=snapshot,
+                            origin_source=origin_source,
+                            reason=control.cancel_reason or "cooperative_cancelled",
+                            steps_executed=steps_executed,
+                            usage=total_usage,
+                        ),
+                        False,
                     )
                 continue
 
             # 5. Final Text Branch (no tool calls returned)
-            fin = await finalize_turn_stream_filter(
+            fin = await finalize_source_stream_filter(
                 database=self._database,
                 egress_gate=self._egress_gate,
                 stream_filter=stream_filter,
+                endpoint_id=endpoint_id,
                 thread_id=thread.thread_id,
                 fencing_token=fencing_token,
                 turn_id=turn_id,
-                min_hop_count=current_min_hop,
-                trigger_messages_by_channel=current_triggers,
-                namespace=thread.namespace,
-                authorized_channel_ids=list(authorized_channel_ids),
+                sources_by_id=sources_by_id,
+                sink_context_builder=current_tunnel_ctx.build_sink_context,
+                authorized_source_ids=list(authorized_source_ids),
+                step=steps_executed,
+                origin_source=origin_source,
+                causation_message_id=causation_message_id,
             )
             if fin.action == "committed":
                 committed_message_id = fin.committed_message_id
@@ -2044,9 +2383,29 @@ class ThreadLoopRunner:
 
             if egress_retries < max_egress_retries:
                 egress_retries += 1
-                snapshot.messages.append(
-                    make_text_message("user", fin.recovery_prompt or "")
+                recovery_text = fin.recovery_prompt or ""
+                await emit_execution_step_committed(
+                    database=self._database,
+                    egress_gate=self._egress_gate,
+                    endpoint_id=endpoint_id,
+                    thread_id=thread.thread_id,
+                    fencing_token=fencing_token,
+                    turn_id=turn_id,
+                    event_type="context_injected",
+                    payload=build_context_injected_payload(
+                        turn_id=turn_id,
+                        kind="egress_recovery_prompt",
+                        text=recovery_text,
+                        details={
+                            "draft_id": fin.staged_draft_id,
+                            "reason": fin.violation_reason,
+                            "retry_attempt": egress_retries,
+                        },
+                    ),
+                    origin_source=origin_source,
+                    causation_message_id=causation_message_id,
                 )
+                snapshot.messages.append(make_text_message("user", recovery_text))
                 continue
 
             final_failure_reason = "egress_protocol_violation"
@@ -2059,7 +2418,7 @@ class ThreadLoopRunner:
             config_hash=config_hash,
             provider_config=provider_config,
             snapshot=snapshot,
-            origin_channel_id=origin_channel_id,
+            origin_source=origin_source,
             causation_message_id=causation_message_id,
             steps_executed=steps_executed,
             total_usage=total_usage,
@@ -2068,34 +2427,124 @@ class ThreadLoopRunner:
         )
 
     @staticmethod
+    def _normalize_step_tool_calls(step_output: _LlmStepOutput) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = []
+        for idx_tc, tc in enumerate(step_output.tool_calls):
+            tc_id = str(tc.get("id") or new_id(f"tc{idx_tc}"))
+            tc_name = str(tc.get("name") or "")
+            tc_args = parse_tool_arguments(tc.get("arguments"))
+            thought_sig = (
+                str(tc["thought_signature"]) if tc.get("thought_signature") else None
+            )
+            normalized.append(
+                {
+                    "tool_call_id": tc_id,
+                    "tool_name": tc_name,
+                    "args": tc_args,
+                    "thought_signature": thought_sig,
+                }
+            )
+        return normalized
+
+    @staticmethod
     def _append_assistant_step_message(
         snapshot: ContinuableSnapshot,
         step_output: _LlmStepOutput,
+        normalized_calls: Sequence[Mapping[str, Any]],
     ) -> None:
         asst_parts: list[dict[str, Any]] = []
         if step_output.thinking:
-            asst_parts.append({"part_kind": "thinking", "content": step_output.thinking})
+            thinking_part: dict[str, Any] = {
+                "part_kind": "thinking",
+                "content": step_output.thinking,
+            }
+            if step_output.thought_signature:
+                thinking_part["thought_signature"] = step_output.thought_signature
+            asst_parts.append(thinking_part)
         if step_output.text:
             asst_parts.append({"part_kind": "text", "content": step_output.text})
-        for idx_tc, tc in enumerate(step_output.tool_calls):
-            tc_id = str(tc.get("id") or new_id(f"tc{idx_tc}"))
-            tc["id"] = tc_id
-            tc_name = str(tc.get("name") or "")
-            tc_args = _parse_tool_arguments(tc.get("arguments"))
-            tc["_parsed_args"] = tc_args
+        for tc in normalized_calls:
+            raw_args = tc.get("args")
+            args_dict = dict(raw_args) if isinstance(raw_args, Mapping) else {}
             thought_sig = (
                 str(tc["thought_signature"]) if tc.get("thought_signature") else None
             )
             asst_parts.append(
                 make_tool_call_part(
-                    tool_call_id=tc_id,
-                    tool_name=tc_name,
-                    args=tc_args,
+                    tool_call_id=str(tc["tool_call_id"]),
+                    tool_name=str(tc.get("tool_name") or ""),
+                    args=args_dict,
                     thought_signature=thought_sig,
                 )
             )
         if asst_parts:
             snapshot.messages.append({"role": "assistant", "parts": asst_parts})
+
+    async def _append_non_executed_tool_trajectory(
+        self,
+        session: Any,
+        *,
+        endpoint_id: str,
+        thread_id: str,
+        fencing_token: int,
+        turn_id: str,
+        step: int | None,
+        tool_call: Mapping[str, Any],
+        status: ToolResultStatus,
+        output: Any,
+        origin_source: SwitchboardSource | None,
+        causation_message_id: str | None,
+    ) -> tuple[dict[str, Any], list[PostCommitNotification]]:
+        """Append ``tool_call`` + ``tool_result`` for a non-executed call and build return part."""
+        tc_id = str(tool_call["tool_call_id"])
+        tc_name = str(tool_call.get("tool_name") or "")
+        raw_args = tool_call.get("args")
+        tc_args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+        notes: list[PostCommitNotification] = []
+        _ev1, n1 = await append_and_build_execution_step(
+            session,
+            egress_gate=self._egress_gate,
+            endpoint_id=endpoint_id,
+            thread_id=thread_id,
+            expected_token=fencing_token,
+            turn_id=turn_id,
+            event_type="tool_call",
+            payload=build_tool_call_payload(
+                turn_id=turn_id,
+                step=step,
+                tool_call_id=tc_id,
+                tool_name=tc_name,
+                args=tc_args,
+                origin="builtin",
+            ),
+            origin_source=origin_source,
+            causation_message_id=causation_message_id,
+        )
+        notes.extend(n1)
+        _ev2, n2 = await append_and_build_execution_step(
+            session,
+            egress_gate=self._egress_gate,
+            endpoint_id=endpoint_id,
+            thread_id=thread_id,
+            expected_token=fencing_token,
+            turn_id=turn_id,
+            event_type="tool_result",
+            payload=build_tool_result_payload(
+                turn_id=turn_id,
+                step=step,
+                tool_call_id=tc_id,
+                tool_name=tc_name,
+                status=status,
+                result_payload=ToolResultTrajectoryPayload(output=output),
+            ),
+            origin_source=origin_source,
+            causation_message_id=causation_message_id,
+        )
+        notes.extend(n2)
+        return (
+            make_tool_return_part(tool_call_id=tc_id, tool_name=tc_name, content=output),
+            notes,
+        )
 
     async def _handle_loop_detected(
         self,
@@ -2107,12 +2556,13 @@ class ThreadLoopRunner:
         repeat_count: int,
         tool_calls: Sequence[Mapping[str, Any]],
         snapshot: ContinuableSnapshot,
-        origin_channel_id: str | None,
+        origin_source: SwitchboardSource | None,
         causation_message_id: str | None,
     ) -> None:
         await emit_execution_step_committed(
             database=self._database,
             egress_gate=self._egress_gate,
+            endpoint_id=f"thread:{thread.thread_id}",
             thread_id=thread.thread_id,
             fencing_token=fencing_token,
             turn_id=turn_id,
@@ -2120,15 +2570,15 @@ class ThreadLoopRunner:
             payload={
                 "step": step_num,
                 "repeat_count": repeat_count,
-                "tool_names": [str(tc.get("name") or "") for tc in tool_calls],
+                "tool_names": [str(tc.get("tool_name") or "") for tc in tool_calls],
             },
-            origin_channel_id=origin_channel_id,
+            origin_source=origin_source,
             causation_message_id=causation_message_id,
         )
         synth_returns = [
             make_tool_return_part(
-                tool_call_id=str(tc["id"]),
-                tool_name=str(tc.get("name") or ""),
+                tool_call_id=str(tc["tool_call_id"]),
+                tool_name=str(tc.get("tool_name") or ""),
                 content={
                     "error": "loop_detected",
                     "message": "Identical tool call repeated too many times.",
@@ -2149,13 +2599,14 @@ class ThreadLoopRunner:
         tunnel_ctx: TunnelContext,
         snapshot: ContinuableSnapshot,
         tool_calls: Sequence[Mapping[str, Any]],
-        origin_channel_id: str | None,
+        origin_source: SwitchboardSource | None,
         causation_message_id: str | None,
         control: _TurnControlState,
         drain_event: asyncio.Event | None,
         steps_executed: int = 0,
         usage: Mapping[str, int] | None = None,
     ) -> _ToolBatchOutcome:
+        endpoint_id = f"thread:{thread.thread_id}"
         # Save snapshot containing assistant tool-calls BEFORE dispatching side effects
         # so a crash or force-cancel during tool execution has the exact unpaired tool-call.
         async with self._database.session() as session:
@@ -2182,7 +2633,7 @@ class ThreadLoopRunner:
                 turn_id=turn_id,
                 config_hash=config_hash,
                 control=control,
-                origin_channel_id=origin_channel_id,
+                origin_source=origin_source,
                 snapshot=snapshot,
                 partial_tool_return_parts=tool_return_parts,
                 remaining_tool_calls=tool_calls[idx:],
@@ -2203,29 +2654,50 @@ class ThreadLoopRunner:
                 degraded_to_force = control.cancel_reason or "force_cancelled"
                 break
             if control.cooperative_cancel_event.is_set():
-                tool_return_parts.append(
-                    make_tool_return_part(
-                        tool_call_id=str(tc["id"]),
-                        tool_name=str(tc.get("name") or ""),
-                        content={"status": "cancelled_before_execution"},
+                async with self._database.session() as session:
+                    part, cancel_notes = await self._append_non_executed_tool_trajectory(
+                        session,
+                        endpoint_id=endpoint_id,
+                        thread_id=thread.thread_id,
+                        fencing_token=fencing_token,
+                        turn_id=turn_id,
+                        step=steps_executed or None,
+                        tool_call=tc,
+                        status="cancelled",
+                        output={"status": "cancelled_before_execution"},
+                        origin_source=origin_source,
+                        causation_message_id=causation_message_id,
                     )
-                )
+                    await session.commit()
+                await publish_notifications_best_effort(self._redis, cancel_notes)
+                tool_return_parts.append(part)
                 cancelled_cooperatively = True
                 continue
 
-            tc_id = str(tc["id"])
-            tc_name = str(tc.get("name") or "")
-            tc_args: dict[str, Any] = dict(tc.get("_parsed_args") or {})
+            tc_id = str(tc["tool_call_id"])
+            tc_name = str(tc.get("tool_name") or "")
+            raw_args = tc.get("args")
+            tc_args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
             policy = resolve_effective_tool_policy(effective_tool_policies, tc_name, tc_args)
 
             if policy == "deny":
-                tool_return_parts.append(
-                    make_tool_return_part(
-                        tool_call_id=tc_id,
-                        tool_name=tc_name,
-                        content={"error": "policy_denied", "tool_name": tc_name},
+                async with self._database.session() as session:
+                    part, deny_notes = await self._append_non_executed_tool_trajectory(
+                        session,
+                        endpoint_id=endpoint_id,
+                        thread_id=thread.thread_id,
+                        fencing_token=fencing_token,
+                        turn_id=turn_id,
+                        step=steps_executed or None,
+                        tool_call=tc,
+                        status="policy_denied",
+                        output={"error": "policy_denied", "tool_name": tc_name},
+                        origin_source=origin_source,
+                        causation_message_id=causation_message_id,
                     )
-                )
+                    await session.commit()
+                await publish_notifications_best_effort(self._redis, deny_notes)
+                tool_return_parts.append(part)
                 continue
 
             # policy == "allow": two-phase ToolEffect + interruptible execution.
@@ -2238,23 +2710,27 @@ class ThreadLoopRunner:
                     tool_name=tc_name,
                     turn_id=turn_id,
                 )
-                call_step = await self._egress_gate.emit_execution_step(
+                _ev, call_notes = await append_and_build_execution_step(
                     session,
+                    egress_gate=self._egress_gate,
+                    endpoint_id=endpoint_id,
                     thread_id=thread.thread_id,
                     expected_token=fencing_token,
                     turn_id=turn_id,
                     event_type="tool_call",
-                    payload={
-                        "tool_call_id": tc_id,
-                        "tool_name": tc_name,
-                        "args": tc_args,
-                    },
-                    origin_channel_id=origin_channel_id,
+                    payload=build_tool_call_payload(
+                        turn_id=turn_id,
+                        step=steps_executed or None,
+                        tool_call_id=tc_id,
+                        tool_name=tc_name,
+                        args=tc_args,
+                        origin="builtin",
+                    ),
+                    origin_source=origin_source,
                     causation_message_id=causation_message_id,
-                    auto_commit=False,
                 )
                 await session.commit()
-            await self._egress_gate.publish(call_step)
+            await publish_notifications_best_effort(self._redis, call_notes)
 
             exec_status, exec_result, abort_reason = await self._execute_single_tool_guarded(
                 tunnel_ctx=tunnel_ctx,
@@ -2267,6 +2743,17 @@ class ThreadLoopRunner:
                 degraded_to_force = abort_reason
                 break
 
+            prepared_result = await prepare_tool_result_output(
+                exec_result,
+                inline_max_bytes=self._trajectory_inline_max_bytes,
+                artifact_store=self._artifact_store,
+                namespace=thread.namespace,
+                resource_group_id=thread.resource_group_id,
+                tool_call_id=tc_id,
+                http_client=self._tool_executor.http_client
+                if self._artifact_store is not None
+                else None,
+            )
             async with self._database.session() as session:
                 await record_tool_effect_finished(
                     session,
@@ -2278,23 +2765,27 @@ class ThreadLoopRunner:
                     turn_id=turn_id,
                     result_summary={"ok": exec_status == "completed"},
                 )
-                res_step = await self._egress_gate.emit_execution_step(
+                _ev, res_notes = await append_and_build_execution_step(
                     session,
+                    egress_gate=self._egress_gate,
+                    endpoint_id=endpoint_id,
                     thread_id=thread.thread_id,
                     expected_token=fencing_token,
                     turn_id=turn_id,
                     event_type="tool_result",
-                    payload={
-                        "tool_call_id": tc_id,
-                        "tool_name": tc_name,
-                        "status": exec_status,
-                    },
-                    origin_channel_id=origin_channel_id,
+                    payload=build_tool_result_payload(
+                        turn_id=turn_id,
+                        step=steps_executed or None,
+                        tool_call_id=tc_id,
+                        tool_name=tc_name,
+                        status=exec_status,
+                        result_payload=prepared_result,
+                    ),
+                    origin_source=origin_source,
                     causation_message_id=causation_message_id,
-                    auto_commit=False,
                 )
                 await session.commit()
-            await self._egress_gate.publish(res_step)
+            await publish_notifications_best_effort(self._redis, res_notes)
 
             tool_return_parts.append(
                 make_tool_return_part(
@@ -2319,18 +2810,19 @@ class ThreadLoopRunner:
         config_hash: str,
         provider_config: Mapping[str, Any],
         snapshot: ContinuableSnapshot,
-        origin_channel_id: str | None,
+        origin_source: SwitchboardSource | None,
         causation_message_id: str | None,
         steps_executed: int,
         total_usage: dict[str, int],
         committed_message_id: str | None,
         final_failure_reason: str | None,
-    ) -> TurnOutcome:
+    ) -> tuple[TurnOutcome, bool]:
+        endpoint_id = f"thread:{thread.thread_id}"
         if final_failure_reason is not None:
             async with self._database.session() as session:
                 fail_notes = await self._append_terminal_event(
                     session,
-                    origin_channel_id=origin_channel_id,
+                    origin_source=origin_source,
                     thread_id=thread.thread_id,
                     expected_token=fencing_token,
                     turn_id=turn_id,
@@ -2342,7 +2834,7 @@ class ThreadLoopRunner:
             await publish_notifications_best_effort(self._redis, fail_notes)
             with contextlib.suppress(ConflictError):
                 await self._egress_gate.abort_turn(
-                    thread.thread_id, turn_id, reason=final_failure_reason
+                    endpoint_id, turn_id, reason=final_failure_reason
                 )
 
         if self._compaction.should_compact(snapshot.messages):
@@ -2357,9 +2849,10 @@ class ThreadLoopRunner:
             status="failed" if final_failure_reason else "completed",
             reason=final_failure_reason,
             committed_message_id=committed_message_id,
-            origin_channel_id=origin_channel_id,
+            origin_source_id=origin_source.source_id if origin_source is not None else None,
         )
 
+        clean_completed = final_failure_reason is None
         async with self._database.session() as session:
             await self._save_control_plane_checkpoint(
                 session,
@@ -2371,7 +2864,7 @@ class ThreadLoopRunner:
             )
             end_notes = await self._append_terminal_event(
                 session,
-                origin_channel_id=origin_channel_id,
+                origin_source=origin_source,
                 thread_id=thread.thread_id,
                 expected_token=fencing_token,
                 turn_id=turn_id,
@@ -2385,28 +2878,34 @@ class ThreadLoopRunner:
                 },
                 causation_message_id=causation_message_id,
             )
-            has_more = await self._has_pending_work(session, thread.thread_id)
-            await repositories.release_lease(
-                session,
-                thread_id=thread.thread_id,
-                expected_token=fencing_token,
-                status="idle",
-                last_config_hash=config_hash,
-                has_pending_work=has_more,
-                next_wake_at=None,
-            )
+            if not clean_completed:
+                has_more, next_wake = await self._compute_release_schedule(
+                    session, thread.thread_id
+                )
+                await repositories.release_lease(
+                    session,
+                    thread_id=thread.thread_id,
+                    expected_token=fencing_token,
+                    status="idle",
+                    last_config_hash=config_hash,
+                    has_pending_work=has_more,
+                    next_wake_at=next_wake,
+                )
             await session.commit()
         await publish_notifications_best_effort(self._redis, end_notes)
 
-        return TurnOutcome(
-            thread_id=thread.thread_id,
-            turn_id=turn_id,
-            status="failed" if final_failure_reason else "completed",
-            reason=final_failure_reason,
-            harness_type="pydantic_ai",
-            committed_message_id=committed_message_id,
-            steps_executed=steps_executed,
-            usage=total_usage,
+        return (
+            TurnOutcome(
+                thread_id=thread.thread_id,
+                turn_id=turn_id,
+                status="failed" if final_failure_reason else "completed",
+                reason=final_failure_reason,
+                harness_type="pydantic_ai",
+                committed_message_id=committed_message_id,
+                steps_executed=steps_executed,
+                usage=total_usage,
+            ),
+            clean_completed,
         )
 
     # ------------------------------------------------------------------
@@ -2421,7 +2920,8 @@ class ThreadLoopRunner:
         provider_config: Mapping[str, Any],
         credentials: Mapping[str, Any],
         payload: Mapping[str, Any],
-        stream_filter: TurnStreamFilter,
+        stream_filter: SourceStreamFilter,
+        sources_by_id: Mapping[str, SwitchboardSource],
         control: _TurnControlState,
         drain_event: asyncio.Event | None,
         timeout_seconds: float,
@@ -2429,9 +2929,13 @@ class ThreadLoopRunner:
         out = _LlmStepOutput(usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
         coalescer = DeltaCoalescer(
             egress_gate=self._egress_gate,
-            channel_id_resolver=lambda: stream_filter.target_channel_id,
-            thread_id=thread.thread_id,
-            turn_id=turn_id,
+            endpoint_id=f"thread:{thread.thread_id}",
+            source_resolver=lambda: (
+                sources_by_id.get(stream_filter.target_source_id)
+                if stream_filter.target_source_id is not None
+                else None
+            ),
+            stream_id=turn_id,
             flush_interval_seconds=self._delta_flush_interval,
             flush_max_chars=self._delta_flush_max_chars,
         )
@@ -2493,19 +2997,25 @@ class ThreadLoopRunner:
                         except StopAsyncIteration:
                             break
 
-                        if chunk.kind == "text_delta" and chunk.text:
-                            text_parts.append(chunk.text)
-                            authorized = stream_filter.feed(chunk.text)
-                            if authorized:
-                                await coalescer.append(authorized)
-                        elif chunk.kind == "thinking_delta" and chunk.text:
-                            thinking_parts.append(chunk.text)
-                            await publish_thinking_delta(
-                                self._redis,
-                                thread_id=thread.thread_id,
-                                turn_id=turn_id,
-                                text=chunk.text,
-                            )
+                        if chunk.kind == "text_delta":
+                            if chunk.text:
+                                text_parts.append(chunk.text)
+                                authorized = stream_filter.feed(chunk.text)
+                                if authorized:
+                                    await coalescer.append(authorized)
+                            if chunk.thought_signature:
+                                out.thought_signature = chunk.thought_signature
+                        elif chunk.kind == "thinking_delta":
+                            if chunk.text:
+                                thinking_parts.append(chunk.text)
+                                await publish_thinking_delta(
+                                    self._redis,
+                                    thread_id=thread.thread_id,
+                                    turn_id=turn_id,
+                                    text=chunk.text,
+                                )
+                            if chunk.thought_signature:
+                                out.thought_signature = chunk.thought_signature
                         elif chunk.kind == "tool_call_delta":
                             slot_idx = (
                                 chunk.tool_call_index
@@ -2588,6 +3098,10 @@ class ThreadLoopRunner:
             resp = invoke_task.result()
             text = str(resp.get("content") or "")
             out.text = text
+            if resp.get("thinking"):
+                out.thinking = str(resp["thinking"])
+            if resp.get("thought_signature"):
+                out.thought_signature = str(resp["thought_signature"])
             raw_tcs = resp.get("tool_calls") or []
             if isinstance(raw_tcs, Sequence):
                 for tc in raw_tcs:
@@ -2738,39 +3252,6 @@ class ThreadLoopRunner:
         for sig in signals:
             control.apply_signal(sig)
 
-    async def _compute_addressing_context(
-        self,
-        thread: Thread,
-        *,
-        origin_channel_id: str | None,
-    ) -> tuple[list[str], str | None]:
-        """Resolve writable joined active Channels and optional single-Channel default."""
-        async with self._database.session() as session:
-            authorized_channel_ids = list(
-                (
-                    await session.execute(
-                        select(col(ChannelMember.channel_id))
-                        .join(Channel, col(Channel.channel_id) == col(ChannelMember.channel_id))
-                        .where(
-                            col(ChannelMember.thread_id) == thread.thread_id,
-                            col(ChannelMember.role).in_(["member", "moderator"]),
-                            col(Channel.status) == "active",
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-        default_channel_id = (
-            origin_channel_id
-            if (
-                origin_channel_id is not None
-                and set(authorized_channel_ids) == {origin_channel_id}
-            )
-            else None
-        )
-        return authorized_channel_ids, default_channel_id
-
     async def _load_recent_events(
         self, session: Any, thread_id: str, *, limit: int = 10
     ) -> list[ThreadEvent]:
@@ -2860,20 +3341,7 @@ class ThreadLoopRunner:
             return True, "context_rebuilt", "corrupted_checkpoint"
         return False, "context_rebuilt", None
 
-    async def _has_pending_work(self, session: Any, thread_id: str) -> bool:
-        """Return ``True`` if any pending delivery or wake-bearing ``ControlSignal`` exists."""
-        dlv = (
-            await session.execute(
-                select(col(InboxDelivery.delivery_id))
-                .where(
-                    col(InboxDelivery.target_thread_id) == thread_id,
-                    col(InboxDelivery.status) == "pending",
-                )
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if dlv is not None:
-            return True
+    async def _has_wake_control_signal(self, session: Any, thread_id: str) -> bool:
         sig = (
             await session.execute(
                 select(col(ControlSignal.signal_id))
@@ -2887,6 +3355,24 @@ class ThreadLoopRunner:
         ).scalar_one_or_none()
         return sig is not None
 
+    async def _compute_release_schedule(
+        self,
+        session: Any,
+        thread_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[bool, datetime | None]:
+        """Compute ``(has_pending_work, next_wake_at)`` for lease release."""
+        schedule = await self._switchboard.compute_schedule(
+            session, f"thread:{thread_id}", now=now
+        )
+        has_sig = await self._has_wake_control_signal(session, thread_id)
+        if schedule.has_immediate_work or has_sig:
+            return True, None
+        if schedule.next_due_at is not None:
+            return True, schedule.next_due_at
+        return False, None
+
     async def _release_clean_idle(
         self,
         *,
@@ -2895,7 +3381,7 @@ class ThreadLoopRunner:
         last_config_hash: str | None,
     ) -> None:
         async with self._database.session() as session:
-            has_more = await self._has_pending_work(session, thread_id)
+            has_more, next_wake = await self._compute_release_schedule(session, thread_id)
             await repositories.release_lease(
                 session,
                 thread_id=thread_id,
@@ -2903,7 +3389,7 @@ class ThreadLoopRunner:
                 status="idle",
                 last_config_hash=last_config_hash,
                 has_pending_work=has_more,
-                next_wake_at=None,
+                next_wake_at=next_wake,
             )
             await session.commit()
 
@@ -2915,28 +3401,29 @@ class ThreadLoopRunner:
         fencing_token: int,
         turn_id: str,
         drop_reason: str,
-        origin_channel_id: str | None = None,
+        origin_source: SwitchboardSource | None = None,
         now: datetime | None = None,
     ) -> list[PostCommitNotification]:
-        dropped = await repositories.drop_pending_deliveries(
+        dropped = await self._switchboard.drop_pending_items(
             session,
-            thread_id=thread.thread_id,
+            f"thread:{thread.thread_id}",
             drop_reason=drop_reason,
-            expected_token=fencing_token,
         )
         notifications: list[PostCommitNotification] = []
-        for dlv in dropped:
+        for item in dropped:
             notifications.extend(
                 await self._append_terminal_event(
                     session,
-                    origin_channel_id=origin_channel_id,
+                    origin_source=origin_source,
                     thread_id=thread.thread_id,
                     expected_token=fencing_token,
                     turn_id=turn_id,
                     event_type="input_dropped",
                     payload={
-                        "message_id": dlv.channel_message_id,
-                        "delivery_id": dlv.delivery_id,
+                        "inbox_id": item.inbox_id,
+                        "source_id": item.source_id,
+                        "external_message_id": item.external_message_id,
+                        "message_id": item.external_message_id,
                         "reason": drop_reason,
                     },
                     now=now,
@@ -2952,30 +3439,26 @@ class ThreadLoopRunner:
         expected_token: int,
         turn_id: str,
         event_type: str,
-        origin_channel_id: str | None = None,
+        origin_source: SwitchboardSource | None = None,
         payload: Mapping[str, Any] | None = None,
         causation_message_id: str | None = None,
         now: datetime | None = None,
     ) -> tuple[PostCommitNotification, ...]:
-        """Persist a fenced terminal ThreadEvent without violating EgressGate terminal state."""
-        event = await repositories.append_thread_event(
+        """Persist a fenced terminal ThreadEvent without violating SwitchboardEgressGate state."""
+        _ev, notes = await append_and_build_execution_step(
             session,
+            egress_gate=self._egress_gate,
+            endpoint_id=f"thread:{thread_id}",
             thread_id=thread_id,
             expected_token=expected_token,
-            event_type=event_type,
-            payload_json=payload,
             turn_id=turn_id,
+            event_type=event_type,
+            payload=payload,
+            origin_source=origin_source,
             causation_message_id=causation_message_id,
             now=now,
         )
-        return tuple(
-            build_thread_event_notifications(
-                event,
-                channel_id=origin_channel_id,
-                causation_message_id=causation_message_id,
-                turn_id=turn_id,
-            )
-        )
+        return notes
 
     async def _handle_pre_turn_cancel(
         self,
@@ -2985,7 +3468,6 @@ class ThreadLoopRunner:
         turn_id: str,
         mode: str,
         reason: str | None,
-        origin_channel_id: str | None = None,
     ) -> TurnOutcome:
         effective_reason = reason or (
             "force_cancelled" if mode == "force" else "cooperative_cancelled"
@@ -3000,13 +3482,11 @@ class ThreadLoopRunner:
                         fencing_token=fencing_token,
                         turn_id=turn_id,
                         drop_reason=effective_reason,
-                        origin_channel_id=origin_channel_id,
                     )
                 )
             notifications.extend(
                 await self._append_terminal_event(
                     session,
-                    origin_channel_id=origin_channel_id,
                     thread_id=thread.thread_id,
                     expected_token=fencing_token,
                     turn_id=turn_id,
@@ -3014,17 +3494,19 @@ class ThreadLoopRunner:
                     payload={"mode": mode, "reason": effective_reason},
                 )
             )
-            has_more = (
-                False
-                if mode == "force"
-                else await self._has_pending_work(session, thread.thread_id)
-            )
+            if mode == "force":
+                has_more, next_wake = False, None
+            else:
+                has_more, next_wake = await self._compute_release_schedule(
+                    session, thread.thread_id
+                )
             await repositories.release_lease(
                 session,
                 thread_id=thread.thread_id,
                 expected_token=fencing_token,
                 status="interrupted" if mode == "force" else "idle",
                 has_pending_work=has_more,
+                next_wake_at=next_wake,
             )
             await session.commit()
         await publish_notifications_best_effort(self._redis, notifications)
@@ -3036,7 +3518,7 @@ class ThreadLoopRunner:
             status="cancelled",
             reason=effective_reason,
             committed_message_id=None,
-            origin_channel_id=origin_channel_id,
+            origin_source_id=None,
         )
         return TurnOutcome(
             thread_id=thread.thread_id,
@@ -3053,23 +3535,13 @@ class ThreadLoopRunner:
         turn_id: str,
         status_code: int | None,
         reason: str,
-        origin_channel_id: str | None = None,
+        origin_source: SwitchboardSource | None = None,
         steps_executed: int = 0,
         usage: Mapping[str, int] | None = None,
     ) -> TurnOutcome:
         notifications: list[PostCommitNotification] = []
         async with self._database.session() as session:
-            notifications.extend(
-                await self._append_terminal_event(
-                    session,
-                    origin_channel_id=origin_channel_id,
-                    thread_id=thread.thread_id,
-                    expected_token=fencing_token,
-                    turn_id=turn_id,
-                    event_type="admission_denied",
-                    payload={"status_code": status_code, "reason": reason},
-                )
-            )
+            # Canonical lock order: SwitchboardEndpoint (via drop_pending_items) -> Thread!
             notifications.extend(
                 await self._drop_pending_with_events(
                     session,
@@ -3077,7 +3549,18 @@ class ThreadLoopRunner:
                     fencing_token=fencing_token,
                     turn_id=turn_id,
                     drop_reason="admission_denied",
-                    origin_channel_id=origin_channel_id,
+                    origin_source=origin_source,
+                )
+            )
+            notifications.extend(
+                await self._append_terminal_event(
+                    session,
+                    origin_source=origin_source,
+                    thread_id=thread.thread_id,
+                    expected_token=fencing_token,
+                    turn_id=turn_id,
+                    event_type="admission_denied",
+                    payload={"status_code": status_code, "reason": reason},
                 )
             )
             await repositories.release_lease(
@@ -3086,6 +3569,7 @@ class ThreadLoopRunner:
                 expected_token=fencing_token,
                 status="idle",
                 has_pending_work=False,
+                next_wake_at=None,
             )
             await session.commit()
         await publish_notifications_best_effort(self._redis, notifications)
@@ -3095,7 +3579,9 @@ class ThreadLoopRunner:
                     event_type="admission_denied",
                     payload={
                         "thread_id": thread.thread_id,
-                        "channel_id": origin_channel_id,
+                        "source_id": (
+                            origin_source.source_id if origin_source is not None else None
+                        ),
                         "resource_group_id": thread.resource_group_id,
                         "reason": reason,
                         "status_code": status_code,
@@ -3119,13 +3605,15 @@ class ThreadLoopRunner:
         config_hash: str,
         provider_config: Mapping[str, Any],
         snapshot: ContinuableSnapshot,
-        origin_channel_id: str | None,
+        origin_source: SwitchboardSource | None,
         reason: str,
         steps_executed: int,
         usage: dict[str, int],
     ) -> TurnOutcome:
         with contextlib.suppress(ConflictError):
-            await self._egress_gate.abort_turn(thread.thread_id, turn_id, reason=reason)
+            await self._egress_gate.abort_turn(
+                f"thread:{thread.thread_id}", turn_id, reason=reason
+            )
         async with self._database.session() as session:
             await repositories.consume_control_signals(
                 session,
@@ -3143,14 +3631,14 @@ class ThreadLoopRunner:
             )
             cancel_notes = await self._append_terminal_event(
                 session,
-                origin_channel_id=origin_channel_id,
+                origin_source=origin_source,
                 thread_id=thread.thread_id,
                 expected_token=fencing_token,
                 turn_id=turn_id,
                 event_type="cancelled",
                 payload={"mode": "cooperative", "reason": reason},
             )
-            has_more = await self._has_pending_work(session, thread.thread_id)
+            has_more, next_wake = await self._compute_release_schedule(session, thread.thread_id)
             await repositories.release_lease(
                 session,
                 thread_id=thread.thread_id,
@@ -3158,6 +3646,7 @@ class ThreadLoopRunner:
                 status="idle",
                 last_config_hash=config_hash,
                 has_pending_work=has_more,
+                next_wake_at=next_wake,
             )
             await session.commit()
         await publish_notifications_best_effort(self._redis, cancel_notes)
@@ -3169,7 +3658,7 @@ class ThreadLoopRunner:
             status="cancelled",
             reason=reason,
             committed_message_id=None,
-            origin_channel_id=origin_channel_id,
+            origin_source_id=origin_source.source_id if origin_source is not None else None,
         )
         return TurnOutcome(
             thread_id=thread.thread_id,
@@ -3189,14 +3678,16 @@ class ThreadLoopRunner:
         config_hash: str,
         provider_config: Mapping[str, Any],
         snapshot: ContinuableSnapshot,
-        origin_channel_id: str | None,
+        origin_source: SwitchboardSource | None,
         reason: str,
         is_drain: bool,
         steps_executed: int,
         usage: dict[str, int],
     ) -> TurnOutcome:
         with contextlib.suppress(ConflictError):
-            await self._egress_gate.abort_turn(thread.thread_id, turn_id, reason=reason)
+            await self._egress_gate.abort_turn(
+                f"thread:{thread.thread_id}", turn_id, reason=reason
+            )
         ts = datetime.now(UTC)
         interrupted_snap = copy.deepcopy(snapshot)
         interrupted_snap.interrupted_reason = reason
@@ -3205,7 +3696,19 @@ class ThreadLoopRunner:
         notifications: list[PostCommitNotification] = []
         with contextlib.suppress(FencingError):
             async with self._database.session() as session:
+                # Canonical lock order: SwitchboardEndpoint first (drop_pending_items) -> Thread!
                 if not is_drain:
+                    notifications.extend(
+                        await self._drop_pending_with_events(
+                            session,
+                            thread=thread,
+                            fencing_token=fencing_token,
+                            turn_id=turn_id,
+                            drop_reason=reason,
+                            origin_source=origin_source,
+                            now=ts,
+                        )
+                    )
                     await repositories.consume_control_signals(
                         session,
                         thread_id=thread.thread_id,
@@ -3221,18 +3724,6 @@ class ThreadLoopRunner:
                     snapshot=interrupted_snap,
                     now=ts,
                 )
-                if not is_drain:
-                    notifications.extend(
-                        await self._drop_pending_with_events(
-                            session,
-                            thread=thread,
-                            fencing_token=fencing_token,
-                            turn_id=turn_id,
-                            drop_reason=reason,
-                            origin_channel_id=origin_channel_id,
-                            now=ts,
-                        )
-                    )
                 ev_type = "worker_draining" if is_drain else "cancelled"
                 ev_payload = (
                     {"reason": reason}
@@ -3242,7 +3733,7 @@ class ThreadLoopRunner:
                 notifications.extend(
                     await self._append_terminal_event(
                         session,
-                        origin_channel_id=origin_channel_id,
+                        origin_source=origin_source,
                         thread_id=thread.thread_id,
                         expected_token=fencing_token,
                         turn_id=turn_id,
@@ -3258,6 +3749,7 @@ class ThreadLoopRunner:
                     status="interrupted",
                     last_config_hash=config_hash,
                     has_pending_work=True if is_drain else False,
+                    next_wake_at=None,
                     now=ts,
                 )
                 await session.commit()
@@ -3273,7 +3765,7 @@ class ThreadLoopRunner:
             status=terminal_status,
             reason=reason,
             committed_message_id=None,
-            origin_channel_id=origin_channel_id,
+            origin_source_id=origin_source.source_id if origin_source is not None else None,
         )
         return TurnOutcome(
             thread_id=thread.thread_id,
@@ -3292,16 +3784,20 @@ class ThreadLoopRunner:
         turn_id: str,
         config_hash: str,
         oar_outcome: OarTurnOutcome,
-        origin_channel_id: str | None,
-    ) -> TurnOutcome:
+        origin_source: SwitchboardSource | None,
+        standalone_oar_compact: bool = False,
+    ) -> tuple[TurnOutcome, bool]:
         if oar_outcome.status == "admission_denied":
-            return await self._handle_admission_denied(
-                thread=thread,
-                fencing_token=fencing_token,
-                turn_id=turn_id,
-                status_code=None,
-                reason=oar_outcome.reason or "revoked",
-                origin_channel_id=origin_channel_id,
+            return (
+                await self._handle_admission_denied(
+                    thread=thread,
+                    fencing_token=fencing_token,
+                    turn_id=turn_id,
+                    status_code=None,
+                    reason=oar_outcome.reason or "revoked",
+                    origin_source=origin_source,
+                ),
+                False,
             )
 
         is_interrupted = oar_outcome.status == "interrupted"
@@ -3321,19 +3817,15 @@ class ThreadLoopRunner:
             status=oar_outcome.status,
             reason=oar_outcome.reason,
             committed_message_id=oar_outcome.committed_message_id,
-            origin_channel_id=origin_channel_id,
+            origin_source_id=origin_source.source_id if origin_source is not None else None,
         )
 
+        clean_completed = (
+            oar_outcome.status == "completed" and not standalone_oar_compact
+        )
         notifications: list[PostCommitNotification] = []
         with contextlib.suppress(FencingError):
             async with self._database.session() as session:
-                if oar_outcome.status == "cancelled" or is_force_cancel:
-                    await repositories.consume_control_signals(
-                        session,
-                        thread_id=thread.thread_id,
-                        expected_token=fencing_token,
-                        kinds=("cancel",),
-                    )
                 if is_force_cancel:
                     notifications.extend(
                         await self._drop_pending_with_events(
@@ -3342,8 +3834,15 @@ class ThreadLoopRunner:
                             fencing_token=fencing_token,
                             turn_id=turn_id,
                             drop_reason=oar_outcome.reason or "force_cancelled",
-                            origin_channel_id=origin_channel_id,
+                            origin_source=origin_source,
                         )
+                    )
+                if oar_outcome.status == "cancelled" or is_force_cancel:
+                    await repositories.consume_control_signals(
+                        session,
+                        thread_id=thread.thread_id,
+                        expected_token=fencing_token,
+                        kinds=("cancel",),
                     )
                 ev_type = (
                     "worker_draining"
@@ -3355,7 +3854,7 @@ class ThreadLoopRunner:
                 notifications.extend(
                     await self._append_terminal_event(
                         session,
-                        origin_channel_id=origin_channel_id,
+                        origin_source=origin_source,
                         thread_id=thread.thread_id,
                         expected_token=fencing_token,
                         turn_id=turn_id,
@@ -3369,35 +3868,38 @@ class ThreadLoopRunner:
                         },
                     )
                 )
-                has_more = (
-                    True
-                    if is_drain
-                    else (
-                        False
-                        if is_force_cancel
-                        else await self._has_pending_work(session, thread.thread_id)
+                if not clean_completed:
+                    if is_drain:
+                        has_more, next_wake = True, None
+                    elif is_force_cancel:
+                        has_more, next_wake = False, None
+                    else:
+                        has_more, next_wake = await self._compute_release_schedule(
+                            session, thread.thread_id
+                        )
+                    await repositories.release_lease(
+                        session,
+                        thread_id=thread.thread_id,
+                        expected_token=fencing_token,
+                        status=target_status,
+                        last_config_hash=config_hash,
+                        has_pending_work=has_more,
+                        next_wake_at=next_wake,
                     )
-                )
-                await repositories.release_lease(
-                    session,
-                    thread_id=thread.thread_id,
-                    expected_token=fencing_token,
-                    status=target_status,
-                    last_config_hash=config_hash,
-                    has_pending_work=has_more,
-                    next_wake_at=None,
-                )
                 await session.commit()
         await publish_notifications_best_effort(self._redis, notifications)
 
-        return TurnOutcome(
-            thread_id=thread.thread_id,
-            turn_id=turn_id,
-            status=oar_outcome.status,
-            reason=oar_outcome.reason,
-            harness_type="oar",
-            committed_message_id=oar_outcome.committed_message_id,
-            usage=dict(oar_outcome.usage),
+        return (
+            TurnOutcome(
+                thread_id=thread.thread_id,
+                turn_id=turn_id,
+                status=oar_outcome.status,
+                reason=oar_outcome.reason,
+                harness_type="oar",
+                committed_message_id=oar_outcome.committed_message_id,
+                usage=dict(oar_outcome.usage),
+            ),
+            clean_completed,
         )
 
     async def _emit_telemetry_and_callbacks(
@@ -3410,7 +3912,7 @@ class ThreadLoopRunner:
         status: str,
         reason: str | None,
         committed_message_id: str | None,
-        origin_channel_id: str | None = None,
+        origin_source_id: str | None = None,
     ) -> None:
         if self._telemetry is not None:
             with contextlib.suppress(Exception):
@@ -3435,7 +3937,7 @@ class ThreadLoopRunner:
                     event_type="turn_ended",
                     payload={
                         "thread_id": thread.thread_id,
-                        "channel_id": origin_channel_id,
+                        "source_id": origin_source_id,
                         "resource_group_id": thread.resource_group_id,
                         "turn_id": turn_id,
                         "status": status,

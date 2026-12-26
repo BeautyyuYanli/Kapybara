@@ -190,6 +190,7 @@ async def send_member_channel_message(
         stream_id=body.stream_id,
         display_name=body.display_name,
         idempotency_key=body.idempotency_key,
+        priority_hint=body.priority_hint,
         metadata=body.metadata,
     )
     await session.commit()

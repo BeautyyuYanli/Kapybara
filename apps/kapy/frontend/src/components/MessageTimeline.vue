@@ -15,7 +15,12 @@ import type {
   SubscriptionError,
 } from "../api/stream";
 import type { ChannelStatus, MessageEnvelope } from "../api/types";
-import { assignExecutionSteps } from "../utils/helpers";
+import {
+  assignExecutionSteps,
+  summarizeExecutionSteps,
+  trajectoryBadgeClass,
+  type TrajectoryBadge,
+} from "../utils/helpers";
 import ExecutionSteps from "./ExecutionSteps.vue";
 
 const props = withDefaults(
@@ -51,6 +56,7 @@ interface TimelineRow {
   bodyText: string;
   replyTarget: MessageEnvelope | null;
   steps: ExecutionStepRecord[];
+  trajectoryBadges: TrajectoryBadge[];
 }
 
 function messageBodyText(message: MessageEnvelope): string {
@@ -77,12 +83,14 @@ const stepAssignment = computed(() =>
 const timelineRows = computed<TimelineRow[]>(() =>
   props.messages.map((msg) => {
     const key = `${msg.seq}:${msg.message_id}`;
+    const steps = stepAssignment.value.byMessageKey.get(key) ?? [];
     return {
       key,
       msg,
       bodyText: messageBodyText(msg),
       replyTarget: msg.reply_to ? (messagesById.value.get(msg.reply_to) ?? null) : null,
-      steps: stepAssignment.value.byMessageKey.get(key) ?? [],
+      steps,
+      trajectoryBadges: steps.length > 0 ? summarizeExecutionSteps(steps) : [],
     };
   }),
 );
@@ -243,6 +251,15 @@ const otherStreamError = computed(() => {
             data-testid="message-woken-chip"
           >
             woken {{ formatMemberAddress(woken) }}
+          </span>
+          <span
+            v-for="(badge, bIdx) in row.trajectoryBadges"
+            :key="`traj:${bIdx}:${badge.label}`"
+            class="badge"
+            :class="trajectoryBadgeClass(badge.tone)"
+            data-testid="timeline-trajectory-badge"
+          >
+            {{ badge.label }}
           </span>
         </div>
         <div class="row mono">

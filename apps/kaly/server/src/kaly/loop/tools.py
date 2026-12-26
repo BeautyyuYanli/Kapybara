@@ -17,10 +17,10 @@ Reverse-H2) from a single canonical JSON-Schema catalog and policy map
   (``enabled_capability_families`` & ``tool_policies``) — never mutating tool
   definitions when mounts are added/removed or permissions flip.
 - Enforces fail-closed runtime validation (capabilities ∩ mount.permissions ∩
-  same-``namespace`` isolation ∩ joined ``kaly_channel_members`` ∩ tool_policies)
-  and honest ``MachineLostError`` reporting without silently recreating empty
-  Machines. Newly created/forked Machines and Snapshots are assigned
-  ``ctx.resource_group_id`` for lifecycle ownership.
+  same-``namespace`` isolation ∩ bound writable ``SwitchboardSource`` ∩
+  tool_policies) and honest ``MachineLostError`` reporting without silently
+  recreating empty Machines. Newly created/forked Machines and Snapshots are
+  assigned ``ctx.resource_group_id`` for lifecycle ownership.
 """
 
 from __future__ import annotations
@@ -37,8 +37,6 @@ from typing import Any
 import httpx
 from sqlmodel import col, select
 
-from kaly.egress.gate import EgressGate
-from kaly.egress.router import serialize_channel_message
 from kaly.gateway.deps import publish_keep_awake_cancel
 from kaly.gateway.errors import GatewayHTTPError
 from kaly.gateway.machine_dispatch import MachineCommandDispatcher
@@ -49,8 +47,6 @@ from kaly.machine.backend import (
     MachineLostError,
 )
 from kaly.machine.registry import extract_static_machine_capabilities
-from kaly.member.principal import MemberPrincipal
-from kaly.member.service import ChannelMemberService
 from kaly.spi.plumbing import ManagedAsyncClient, read_artifact_blob, write_artifact_blob
 from kaly.spi.protocols import ArtifactStore, TelemetrySink
 from kaly.storage import repositories
@@ -65,6 +61,9 @@ from kaly.storage.models import (
     ThreadMachine,
 )
 from kaly.storage.redis import RedisClient
+from kaly.switchboard.egress import SwitchboardEgressGate
+from kaly.switchboard.models import serialize_switchboard_source
+from kaly.switchboard.service import SwitchboardService
 from kaly.transport.context import ToolPolicyDecision, TunnelContext
 from kaly.transport.runtime_mcp import (
     BUILTIN_RUNTIME_TOOL_DEFINITIONS,
@@ -73,16 +72,14 @@ from kaly.transport.runtime_mcp import (
     resolve_effective_tool_policy,
 )
 
-from ._stream import report_machine_lost, touch_machine_last_used
+from ._stream import commit_and_record_reply, report_machine_lost, touch_machine_last_used
 from .checkpoint import normalize_provider_family
 
 logger = logging.getLogger(__name__)
 
 _VALID_POLICY_DECISIONS: frozenset[str] = frozenset({"allow", "deny"})
 
-STANDARD_LOOP_TOOLS: frozenset[str] = STANDARD_RUNTIME_TOOLS | frozenset(
-    {"reply_to", "discard_draft"}
-)
+STANDARD_LOOP_TOOLS: frozenset[str] = STANDARD_RUNTIME_TOOLS
 
 ARTIFACT_RUNTIME_TOOLS: frozenset[str] = frozenset({"upload_artifact", "download_artifact"})
 
@@ -399,42 +396,6 @@ def _workspace_tool_schemas(prefix: str, scope_label: str) -> dict[str, dict[str
 
 CANONICAL_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
     **BUILTIN_RUNTIME_TOOL_DEFINITIONS,
-    "discard_draft": {
-        "name": "discard_draft",
-        "description": "Discard a previously staged draft without delivering it.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"draft_id": {"type": "string"}},
-            "required": ["draft_id"],
-        },
-    },
-    "reply_to": {
-        "name": "reply_to",
-        "description": "Send a structured message to a joined writable Channel through EgressGate.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "channel_id": {
-                    "type": "string",
-                    "description": "Target joined writable Channel ID.",
-                },
-                "content": {"type": "string"},
-                "to": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        "Optional canonical recipient members (e.g. 'thread:<id>', 'user:<id>')."
-                    ),
-                },
-                "reply_to": {
-                    "type": "string",
-                    "description": "Optional message_id in the target Channel to reply to.",
-                },
-                "attachments": {"type": "array", "items": {"type": "object"}},
-            },
-            "required": ["channel_id", "content"],
-        },
-    },
     "upload_artifact": {
         "name": "upload_artifact",
         "description": "Persist a managed artifact in the active Thread's namespace/ResourceGroup.",
@@ -632,31 +593,6 @@ def build_provider_tools(
 # ---------------------------------------------------------------------------
 
 
-def _parse_recipients_arg(raw_to: Any) -> list[str]:
-    if raw_to is None:
-        return []
-    if not isinstance(raw_to, list):
-        raise ValueError("'to' must be a list of canonical 'kind:id' strings")
-    return [item.strip() for item in raw_to if isinstance(item, str) and item.strip()]
-
-
-def _parse_optional_str_arg(raw_value: Any, name: str) -> str | None:
-    if raw_value is None:
-        return None
-    if not isinstance(raw_value, str):
-        raise ValueError(f"'{name}' must be a string")
-    cleaned = raw_value.strip()
-    return cleaned or None
-
-
-def _thread_principal(ctx: TunnelContext) -> MemberPrincipal:
-    return MemberPrincipal(
-        namespace=ctx.namespace,
-        actor_kind="thread",
-        actor_id=ctx.thread_id,
-    )
-
-
 def _is_machine_lost_error(exc: Exception) -> bool:
     if isinstance(exc, MachineLostError):
         return True
@@ -669,7 +605,7 @@ ToolImpl = Callable[[TunnelContext, Mapping[str, Any]], Awaitable[Any]]
 
 
 class KalyRuntimeToolExecutor:
-    """Production RuntimeToolExecutor backed by PG, EgressGate, and Machine RPC.
+    """Production RuntimeToolExecutor backed by PG, SwitchboardEgressGate, and Machine RPC.
 
     Satisfies ``kaly.transport.runtime_mcp.RuntimeToolExecutor`` protocol:
     - Policy enforcement precondition: callers (``ThreadLoopRunner`` or
@@ -688,9 +624,9 @@ class KalyRuntimeToolExecutor:
         self,
         *,
         database: Database,
-        egress_gate: EgressGate,
+        switchboard: SwitchboardService,
+        egress_gate: SwitchboardEgressGate,
         machine_dispatcher: MachineCommandDispatcher,
-        member_service: ChannelMemberService | None = None,
         artifact_store: ArtifactStore | None = None,
         telemetry: TelemetrySink | None = None,
         redis: RedisClient | None = None,
@@ -700,14 +636,12 @@ class KalyRuntimeToolExecutor:
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._database = database
+        self._switchboard = switchboard
         self._egress_gate = egress_gate
-        self._member_service = (
-            member_service if member_service is not None else egress_gate.member_service
-        )
         self._machine_dispatcher = machine_dispatcher
         self._artifact_store = artifact_store
         self._telemetry = telemetry
-        self._redis = redis
+        self._redis = redis if redis is not None else egress_gate.redis
         self._max_keep_awake_seconds = max(1, max_keep_awake_seconds)
         self._custom_handlers: dict[str, ToolImpl] = (
             dict(custom_handlers) if custom_handlers is not None else {}
@@ -718,13 +652,10 @@ class KalyRuntimeToolExecutor:
             timeout=httpx.Timeout(60.0, connect=10.0),
         )
         self._handlers: dict[str, ToolImpl] = {
+            "reply": self._tool_reply,
             "deliver_draft": self._tool_deliver_draft,
             "discard_draft": self._tool_discard_draft,
-            "reply_to": self._tool_reply_to,
-            "list_joined_channels": self._tool_list_joined_channels,
-            "list_channel_members": self._tool_list_channel_members,
-            "read_channel_messages": self._tool_read_channel_messages,
-            "search_channel_messages": self._tool_search_channel_messages,
+            "list_sources": self._tool_list_sources,
             "list_attached_machines": self._tool_list_attached_machines,
             "machine_keep_awake": self._tool_machine_keep_awake,
             "machine_fork": self._tool_machine_fork,
@@ -780,6 +711,16 @@ class KalyRuntimeToolExecutor:
         """Return ``True`` when an ``ArtifactStore`` is configured on this executor."""
         return self._artifact_store is not None
 
+    @property
+    def artifact_store(self) -> ArtifactStore | None:
+        """Return the configured ``ArtifactStore``, or ``None``."""
+        return self._artifact_store
+
+    @property
+    def http_client(self) -> httpx.AsyncClient:
+        """Return the shared pooled ``httpx.AsyncClient`` used for artifact transfers."""
+        return self._http.get()
+
     async def aclose(self) -> None:
         """Close the internal HTTP client if owned by this executor."""
         await self._http.aclose()
@@ -787,8 +728,6 @@ class KalyRuntimeToolExecutor:
     def extra_tool_definitions(self) -> list[dict[str, Any]]:
         """Advertise tools beyond ``RuntimeMcpApp``'s built-in catalog."""
         extra_names = (
-            "reply_to",
-            "discard_draft",
             *BUILTIN_MACHINE_TOOLS,
             *OAR_REMOTE_MACHINE_TOOLS,
             *PROCESS_RUNTIME_TOOLS,
@@ -892,8 +831,9 @@ class KalyRuntimeToolExecutor:
             database=self._database,
             egress_gate=self._egress_gate,
             telemetry=self._telemetry,
+            endpoint_id=f"thread:{ctx.thread_id}",
             thread_id=ctx.thread_id,
-            origin_channel_id=None,
+            origin_source=None,
             resource_group_id=ctx.resource_group_id,
             namespace=ctx.namespace,
             fencing_token=ctx.fencing_token,
@@ -914,39 +854,89 @@ class KalyRuntimeToolExecutor:
     # Standard Tools
     # ------------------------------------------------------------------
 
+    async def _tool_reply(
+        self, ctx: TunnelContext, arguments: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        target_source_id = str(arguments.get("source_id") or "").strip()
+        content = arguments.get("content")
+        if not target_source_id or not isinstance(content, str):
+            raise ValueError("reply requires non-empty 'source_id' and string 'content'")
+        raw_attachments = arguments.get("attachments")
+        attachments: list[dict[str, Any]] = (
+            [dict(a) for a in raw_attachments if isinstance(a, Mapping)]
+            if isinstance(raw_attachments, list)
+            else []
+        )
+        endpoint_id = f"thread:{ctx.thread_id}"
+        turn_id = ctx.turn_id or new_id("turn")
+        receipt = await commit_and_record_reply(
+            database=self._database,
+            egress_gate=self._egress_gate,
+            redis=self._redis,
+            thread_id=ctx.thread_id,
+            fencing_token=ctx.fencing_token,
+            turn_id=turn_id,
+            source_id=target_source_id,
+            method="reply_tool",
+            attachments=attachments,
+            fallback_text=content,
+            commit_fn=lambda session: self._egress_gate.reply(
+                session,
+                endpoint_id=endpoint_id,
+                source_id=target_source_id,
+                stream_id=turn_id,
+                content=content,
+                attachments=attachments,
+                sink_context=ctx.build_sink_context(target_source_id),
+                expected_fencing_token=ctx.fencing_token,
+                auto_commit=False,
+            ),
+        )
+        return {
+            "delivered": True,
+            "source_id": target_source_id,
+            "sink_kind": receipt.sink_kind,
+            "external_message_id": receipt.external_message_id,
+            "receipt": dict(receipt.details),
+        }
+
     async def _tool_deliver_draft(
         self, ctx: TunnelContext, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
         draft_id = str(arguments.get("draft_id") or "").strip()
-        target_channel_id = str(arguments.get("channel_id") or "").strip()
-        if not draft_id or not target_channel_id:
-            raise ValueError("deliver_draft requires non-empty 'draft_id' and 'channel_id'")
-        to_recipients = _parse_recipients_arg(arguments.get("to"))
-        reply_to_id = _parse_optional_str_arg(arguments.get("reply_to"), "reply_to")
+        target_source_id = str(arguments.get("source_id") or "").strip()
+        if not draft_id or not target_source_id:
+            raise ValueError("deliver_draft requires non-empty 'draft_id' and 'source_id'")
+        endpoint_id = f"thread:{ctx.thread_id}"
         turn_id = ctx.turn_id or new_id("turn")
-        async with self._database.session() as session:
-            res = await self._egress_gate.deliver_draft(
+        receipt = await commit_and_record_reply(
+            database=self._database,
+            egress_gate=self._egress_gate,
+            redis=self._redis,
+            thread_id=ctx.thread_id,
+            fencing_token=ctx.fencing_token,
+            turn_id=turn_id,
+            source_id=target_source_id,
+            method="deliver_draft",
+            draft_id=draft_id,
+            commit_fn=lambda session: self._egress_gate.deliver_draft(
                 session,
-                target_channel_id=target_channel_id,
-                thread_id=ctx.thread_id,
-                turn_id=turn_id,
-                expected_token=ctx.fencing_token,
+                endpoint_id=endpoint_id,
+                source_id=target_source_id,
+                stream_id=turn_id,
                 draft_id=draft_id,
-                to=to_recipients,
-                reply_to=reply_to_id,
-                min_hop_count=ctx.min_hop_count,
-                namespace=ctx.namespace,
-                auto_commit=True,
-            )
+                sink_context=ctx.build_sink_context(target_source_id),
+                expected_fencing_token=ctx.fencing_token,
+                auto_commit=False,
+            ),
+        )
         return {
             "delivered": True,
             "draft_id": draft_id,
-            "message_id": res.message.message_id,
-            "channel_id": res.message.channel_id,
-            "seq": res.message.seq,
-            "to": list(res.message.to_members),
-            "reply_to": res.message.reply_to,
-            "woken_members": list(res.woken_members),
+            "source_id": target_source_id,
+            "sink_kind": receipt.sink_kind,
+            "external_message_id": receipt.external_message_id,
+            "receipt": dict(receipt.details),
         }
 
     async def _tool_discard_draft(
@@ -958,133 +948,15 @@ class KalyRuntimeToolExecutor:
         discarded = self._egress_gate.discard_draft(ctx.turn_id or "", draft_id)
         return {"discarded": discarded, "draft_id": draft_id}
 
-    async def _tool_reply_to(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        target_channel_id = str(arguments.get("channel_id") or "").strip()
-        content = arguments.get("content")
-        if not target_channel_id or not isinstance(content, str):
-            raise ValueError("reply_to requires non-empty 'channel_id' and string 'content'")
-        to_recipients = _parse_recipients_arg(arguments.get("to"))
-        reply_to_id = _parse_optional_str_arg(arguments.get("reply_to"), "reply_to")
-        raw_attachments = arguments.get("attachments")
-        attachments: list[Mapping[str, Any]] | None = (
-            [dict(a) for a in raw_attachments if isinstance(a, Mapping)]
-            if isinstance(raw_attachments, list)
-            else None
-        )
-        turn_id = ctx.turn_id or new_id("turn")
-        async with self._database.session() as session:
-            res = await self._egress_gate.reply_to(
-                session,
-                target_channel_id=target_channel_id,
-                thread_id=ctx.thread_id,
-                turn_id=turn_id,
-                expected_token=ctx.fencing_token,
-                content=content,
-                to=to_recipients,
-                reply_to=reply_to_id,
-                attachments=attachments,
-                min_hop_count=ctx.min_hop_count,
-                namespace=ctx.namespace,
-                auto_commit=True,
-            )
-        return {
-            "delivered": True,
-            "message_id": res.message.message_id,
-            "channel_id": res.message.channel_id,
-            "seq": res.message.seq,
-            "to": list(res.message.to_members),
-            "reply_to": res.message.reply_to,
-            "woken_members": list(res.woken_members),
-        }
-
-    async def _tool_list_joined_channels(
+    async def _tool_list_sources(
         self, ctx: TunnelContext, _arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
-        principal = _thread_principal(ctx)
+        endpoint_id = f"thread:{ctx.thread_id}"
         async with self._database.session() as session:
-            joined = await self._member_service.list_joined_channels(session, principal)
+            sources = await self._switchboard.list_sources(session, endpoint_id)
         return {
-            "thread_id": ctx.thread_id,
-            "channels": [view.to_dict() for view in joined],
-        }
-
-    async def _tool_list_channel_members(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        channel_id = str(arguments.get("channel_id") or "").strip()
-        if not channel_id:
-            raise ValueError("list_channel_members requires non-empty 'channel_id'")
-        principal = _thread_principal(ctx)
-        async with self._database.session() as session:
-            members = await self._member_service.list_channel_members(
-                session, principal, channel_id
-            )
-        return {
-            "channel_id": channel_id,
-            "members": [
-                {
-                    "actor_kind": m.actor_kind,
-                    "actor_id": m.actor_id,
-                    "role": m.role,
-                    "auto_wake": m.auto_wake,
-                }
-                for m in members
-            ],
-        }
-
-    async def _tool_read_channel_messages(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        channel_id = str(arguments.get("channel_id") or "").strip()
-        if not channel_id:
-            raise ValueError("read_channel_messages requires non-empty 'channel_id'")
-        after_seq = max(0, int(arguments.get("after_seq", 0)))
-        limit = max(1, min(200, int(arguments.get("limit", 50))))
-        woken_only = bool(arguments.get("woken_only", False))
-        unread_only = bool(arguments.get("unread_only", False))
-        principal = _thread_principal(ctx)
-        async with self._database.session() as session:
-            msgs = await self._member_service.read_messages(
-                session,
-                principal,
-                channel_id,
-                after_seq=after_seq,
-                limit=limit,
-                unread_only=unread_only,
-                woken_only=woken_only,
-            )
-        return {
-            "channel_id": channel_id,
-            "messages": [serialize_channel_message(m) for m in msgs],
-            "count": len(msgs),
-        }
-
-    async def _tool_search_channel_messages(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        query = str(arguments.get("query") or "").strip()
-        if not query:
-            raise ValueError("search_channel_messages requires a non-empty 'query'")
-        raw_cid = arguments.get("channel_id")
-        channel_id = raw_cid.strip() if isinstance(raw_cid, str) and raw_cid.strip() else None
-        limit = max(1, min(100, int(arguments.get("limit", 20))))
-        woken_only = bool(arguments.get("woken_only", False))
-        principal = _thread_principal(ctx)
-        async with self._database.session() as session:
-            matches = await self._member_service.search_messages(
-                session,
-                principal,
-                query=query,
-                channel_id=channel_id,
-                limit=limit,
-                woken_only=woken_only,
-            )
-        return {
-            "channel_id": channel_id,
-            "messages": [serialize_channel_message(m) for m in matches],
-            "count": len(matches),
+            "endpoint_id": endpoint_id,
+            "sources": [serialize_switchboard_source(s) for s in sources],
         }
 
     async def _tool_list_attached_machines(

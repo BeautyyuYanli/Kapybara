@@ -11,7 +11,13 @@
  */
 import { computed, onMounted, ref, watch } from "vue";
 import { formatApiError, kapyApi } from "../api/http";
-import type { AgentResponse, ChannelMemberRole, Thread } from "../api/types";
+import type {
+  AgentResponse,
+  ChannelAmbientDelivery,
+  ChannelMemberRole,
+  ChannelWakePriority,
+  Thread,
+} from "../api/types";
 import { normalizeHarness } from "../utils/helpers";
 import ModalDialog from "./ModalDialog.vue";
 
@@ -35,12 +41,15 @@ const actorKind = ref<AttachActorKind>("thread");
 const actorId = ref("");
 const role = ref<ChannelMemberRole>("member");
 const autoWake = ref(true);
+const wakePriority = ref<ChannelWakePriority>("normal");
+const ambientDelivery = ref<ChannelAmbientDelivery>("context_on_wake");
 
 const rgThreads = ref<Thread[]>([]);
 const loadingRgThreads = ref(false);
 const adding = ref(false);
 const errorMessage = ref<string | null>(null);
 
+const isThreadTarget = computed(() => mode.value === "create" || actorKind.value === "thread");
 const canAutoWake = computed(
   () =>
     role.value !== "observer" && (mode.value === "create" || actorKind.value !== "user"),
@@ -100,6 +109,10 @@ async function handleSubmit(): Promise<void> {
             channel_id: props.channelId,
             role: role.value,
             auto_wake: canAutoWake.value ? autoWake.value : false,
+            ...(wakePriority.value !== "normal" ? { wake_priority: wakePriority.value } : {}),
+            ...(ambientDelivery.value !== "context_on_wake"
+              ? { ambient_delivery: ambientDelivery.value }
+              : {}),
           },
         ],
       });
@@ -126,6 +139,12 @@ async function handleSubmit(): Promise<void> {
       role: role.value,
       ...(actorKind.value !== "user"
         ? { auto_wake: canAutoWake.value ? autoWake.value : false }
+        : {}),
+      ...(actorKind.value === "thread"
+        ? {
+            wake_priority: wakePriority.value,
+            ambient_delivery: ambientDelivery.value,
+          }
         : {}),
     });
     emit("added");
@@ -280,6 +299,35 @@ async function handleSubmit(): Promise<void> {
           />
           auto_wake
         </label>
+      </div>
+    </div>
+
+    <div v-if="isThreadTarget" class="form-grid">
+      <div class="field">
+        <label for="add-member-wake-priority">wake_priority</label>
+        <select
+          id="add-member-wake-priority"
+          v-model="wakePriority"
+          class="select mono"
+          data-testid="add-member-wake-priority-select"
+        >
+          <option value="normal">normal</option>
+          <option value="high">high (mid-run steer)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="add-member-ambient-delivery">ambient_delivery</label>
+        <select
+          id="add-member-ambient-delivery"
+          v-model="ambientDelivery"
+          class="select mono"
+          data-testid="add-member-ambient-delivery-select"
+        >
+          <option value="context_on_wake">context_on_wake</option>
+          <option value="low">low (background queue)</option>
+          <option value="none">none</option>
+        </select>
       </div>
     </div>
 

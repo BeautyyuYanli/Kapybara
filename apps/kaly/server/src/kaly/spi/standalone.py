@@ -702,6 +702,7 @@ class DirectModelGateway(StreamingModelGateway):
             )
         return {
             "content": message.get("content") or "",
+            "thinking": message.get("reasoning_content") or None,
             "tool_calls": tool_calls,
             "usage": _parse_usage(raw.get("usage")),
             "finish_reason": first.get("finish_reason"),
@@ -796,10 +797,17 @@ class DirectModelGateway(StreamingModelGateway):
         resp.raise_for_status()
         raw = resp.json()
         text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        thought_signature: str | None = None
         tool_calls: list[dict[str, Any]] = []
         for block in raw.get("content") or []:
             btype = block.get("type")
-            if btype == "text" and block.get("text"):
+            if btype == "thinking":
+                if block.get("thinking"):
+                    thinking_parts.append(str(block["thinking"]))
+                if block.get("signature"):
+                    thought_signature = str(block["signature"])
+            elif btype == "text" and block.get("text"):
                 text_parts.append(str(block["text"]))
             elif btype == "tool_use":
                 tool_calls.append(
@@ -811,6 +819,8 @@ class DirectModelGateway(StreamingModelGateway):
                 )
         return {
             "content": "".join(text_parts),
+            "thinking": "".join(thinking_parts) or None,
+            "thought_signature": thought_signature,
             "tool_calls": tool_calls,
             "usage": _parse_usage(raw.get("usage")),
             "finish_reason": raw.get("stop_reason"),
@@ -859,6 +869,13 @@ class DirectModelGateway(StreamingModelGateway):
                     elif dtype == "thinking_delta" and delta.get("thinking"):
                         yield ModelStreamChunk(
                             kind="thinking_delta", text=str(delta["thinking"]), raw=data
+                        )
+                    elif dtype == "signature_delta" and delta.get("signature"):
+                        yield ModelStreamChunk(
+                            kind="thinking_delta",
+                            text=None,
+                            thought_signature=str(delta["signature"]),
+                            raw=data,
                         )
                     elif dtype == "input_json_delta" and delta.get("partial_json") is not None:
                         yield ModelStreamChunk(
@@ -926,13 +943,17 @@ class DirectModelGateway(StreamingModelGateway):
         first = candidates[0] if candidates else {}
         parts = (first.get("content") or {}).get("parts") or []
         text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        thought_signature: str | None = None
         tool_calls: list[dict[str, Any]] = []
         for idx, part in enumerate(parts):
             if part.get("thought"):
+                if part.get("text"):
+                    thinking_parts.append(str(part["text"]))
+                if part.get("thoughtSignature"):
+                    thought_signature = str(part["thoughtSignature"])
                 continue
-            if "text" in part and part["text"]:
-                text_parts.append(str(part["text"]))
-            elif "functionCall" in part:
+            if "functionCall" in part:
                 fc = part["functionCall"] or {}
                 call_entry: dict[str, Any] = {
                     "id": fc.get("id") or f"call_{idx}",
@@ -942,8 +963,15 @@ class DirectModelGateway(StreamingModelGateway):
                 if part.get("thoughtSignature"):
                     call_entry["thought_signature"] = str(part["thoughtSignature"])
                 tool_calls.append(call_entry)
+            else:
+                if "text" in part and part["text"]:
+                    text_parts.append(str(part["text"]))
+                if part.get("thoughtSignature"):
+                    thought_signature = str(part["thoughtSignature"])
         return {
             "content": "".join(text_parts),
+            "thinking": "".join(thinking_parts) or None,
+            "thought_signature": thought_signature,
             "tool_calls": tool_calls,
             "usage": _parse_usage(raw.get("usageMetadata")),
             "finish_reason": first.get("finishReason"),
@@ -973,23 +1001,22 @@ class DirectModelGateway(StreamingModelGateway):
                         finish_reason = str(candidate["finishReason"])
                     parts = (candidate.get("content") or {}).get("parts") or []
                     for part in parts:
-                        if part.get("thought") and part.get("text"):
+                        part_sig = (
+                            str(part["thoughtSignature"])
+                            if part.get("thoughtSignature")
+                            else None
+                        )
+                        if part.get("thought") and (part.get("text") or part_sig):
                             yield ModelStreamChunk(
-                                kind="thinking_delta", text=str(part["text"]), raw=data
-                            )
-                        elif part.get("text"):
-                            yield ModelStreamChunk(
-                                kind="text_delta", text=str(part["text"]), raw=data
+                                kind="thinking_delta",
+                                text=str(part["text"]) if part.get("text") else None,
+                                thought_signature=part_sig,
+                                raw=data,
                             )
                         elif "functionCall" in part:
                             fc = part["functionCall"] or {}
                             slot_idx = tool_call_counter
                             tool_call_counter += 1
-                            thought_sig = (
-                                str(part["thoughtSignature"])
-                                if part.get("thoughtSignature")
-                                else None
-                            )
                             yield ModelStreamChunk(
                                 kind="tool_call_delta",
                                 tool_call_id=fc.get("id") or f"call_{slot_idx}",
@@ -998,7 +1025,14 @@ class DirectModelGateway(StreamingModelGateway):
                                     fc.get("args") or {}, sort_keys=True, separators=(",", ":")
                                 ),
                                 tool_call_index=slot_idx,
-                                thought_signature=thought_sig,
+                                thought_signature=part_sig,
+                                raw=data,
+                            )
+                        elif part.get("text") or part_sig:
+                            yield ModelStreamChunk(
+                                kind="text_delta",
+                                text=str(part["text"]) if part.get("text") else None,
+                                thought_signature=part_sig,
                                 raw=data,
                             )
                 if data.get("usageMetadata"):

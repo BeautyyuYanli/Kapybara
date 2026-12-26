@@ -1365,9 +1365,10 @@ async def test_worker_mode_zero_listening_tcp_ports_health_file_rpc_and_turn(
         )
 
         # Exercise REAL Thread turn claimed & executed by run_worker's WorkerPool!
-        from kaly.egress.router import ActorRef, DeliverInput, MessageContent, MessageRouter
+        from kaly.channel_switchboard import build_switchboard_channel_stack
+        from kaly.egress.router import ActorRef, DeliverInput, MessageContent
 
-        router = MessageRouter(redis_client)
+        router = build_switchboard_channel_stack(redis=redis_client).router
         async with pg_database.session() as session:
             rg = await repositories.create_resource_group(session, namespace="ns_wk_turn")
             ch = await repositories.create_channel(

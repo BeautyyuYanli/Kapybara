@@ -8,7 +8,7 @@ from .context import (
     TunnelContext,
     get_tunnel_context,
 )
-from .ext_mcp import ExternalMcpProxyApp
+from .ext_mcp import ExternalMcpObserver, ExternalMcpProxyApp
 from .llm_proxy import LlmProxyApp
 from .reverse_h2 import ReverseH2TunnelClient, TunnelDialConfig
 from .router import DoubleDecodeTraversalMiddleware, TransportRouter
@@ -18,12 +18,14 @@ from .runtime_mcp import (
     DefaultRuntimeToolExecutor,
     RuntimeMcpApp,
     RuntimeToolExecutor,
+    TrajectoryAwareRuntimeToolExecutor,
 )
 
 __all__ = [
     "ArtifactsProxyApp",
     "DefaultRuntimeToolExecutor",
     "DoubleDecodeTraversalMiddleware",
+    "ExternalMcpObserver",
     "ExternalMcpProxyApp",
     "ExternalMcpServerConfig",
     "LlmProxyApp",
@@ -34,6 +36,7 @@ __all__ = [
     "STANDARD_RUNTIME_TOOLS",
     "TUNNEL_SCOPE_KEY",
     "ToolPolicyDecision",
+    "TrajectoryAwareRuntimeToolExecutor",
     "TransportRouter",
     "TunnelContext",
     "TunnelDialConfig",

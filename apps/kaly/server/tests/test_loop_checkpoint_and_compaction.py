@@ -8,7 +8,7 @@ Covers Proposal §3.1 & Required Test Coverage #2:
 - 4-step ``rebuild_context_from_thread`` (Thread Transcript Projection over
   ``kaly_thread_events``) surviving Channel leave / archive / tombstone,
   ``max_verbatim_messages`` Tier 2 compaction, and persisted PG state assertions.
-- ``TieredCompaction`` (Tier 1 excluding ``reply_to``/``deliver_draft``, Tier 2 normalizing
+- ``TieredCompaction`` (Tier 1 excluding ``reply``/``deliver_draft``, Tier 2 normalizing
   egress tool pairs ONLY on trigger, and extractive fallback).
 - Single normalized ``build_effective_tool_policies`` (``allow | deny``), multi-provider
   schema translation, and ``_build_provider_payload`` for Anthropic and Gemini wire formats.
@@ -25,21 +25,20 @@ import pytest
 from kaly.loop.checkpoint import (
     ContinuableSnapshot,
     TieredCompaction,
+    claim_and_record_next_batch,
     clear_tool_results,
-    ingest_inbox_deliveries,
     is_provider_valid,
-    list_pending_inbox_deliveries,
     make_text_message,
     make_tool_call_part,
     make_tool_return_part,
     normalize_egress_tool_pairs,
-    project_transcript_event,
+    project_trajectory_event,
     rebuild_context_from_thread,
     record_tool_effect_finished,
     record_tool_effect_started,
     repair_interrupted_history,
 )
-from kaly.loop.runner import ThreadLoopRunner, _build_provider_payload
+from kaly.loop.runner import _build_provider_payload
 from kaly.loop.tools import (
     build_effective_tool_policies,
     build_provider_tools,
@@ -48,6 +47,8 @@ from kaly.loop.tools import (
 from kaly.storage import repositories
 from kaly.storage.db import Database
 from kaly.storage.models import ChannelMember, ThreadEvent, ThreadMachine
+
+from .conftest import make_switchboard_stack
 
 # ---------------------------------------------------------------------------
 # Unit Tests (No External Services Required)
@@ -95,7 +96,15 @@ def test_build_provider_payload_anthropic_and_gemini_wire_formats() -> None:
         {
             "role": "assistant",
             "parts": [
-                {"part_kind": "thinking", "content": "Need to run tool"},
+                {
+                    "part_kind": "thinking",
+                    "content": "Need to run tool",
+                    "thought_signature": "sig_anth_1",
+                },
+                {
+                    "part_kind": "thinking",
+                    "content": "Unsigned thought must be omitted on Anthropic wire",
+                },
                 {"part_kind": "text", "content": "Running tool now."},
                 make_tool_call_part(
                     tool_call_id="tc_1", tool_name="reply_to", args={"to": "channel:ch_1"}
@@ -134,6 +143,11 @@ def test_build_provider_payload_anthropic_and_gemini_wire_formats() -> None:
     assert anth["messages"][1]["role"] == "assistant"
     block_types = [b["type"] for b in anth["messages"][1]["content"]]
     assert block_types == ["thinking", "text", "tool_use"]
+    assert anth["messages"][1]["content"][0] == {
+        "type": "thinking",
+        "thinking": "Need to run tool",
+        "signature": "sig_anth_1",
+    }
     assert anth["messages"][2]["content"][0]["type"] == "tool_result"
     assert anth["messages"][2]["content"][0]["tool_use_id"] == "tc_1"
     assert anth["tools"][0]["name"] == "reply_to"
@@ -183,46 +197,108 @@ def test_build_provider_payload_anthropic_and_gemini_wire_formats() -> None:
     assert gem_signed["contents"][1]["parts"][0]["thoughtSignature"] == "sig_abc123"
 
 
-def test_project_transcript_event_formats_input_and_output() -> None:
-    ev_in = ThreadEvent(
+def test_project_trajectory_event_rendered_items_and_legacy_fallback() -> None:
+    # (a) rendered_text passthrough (no dead items field)
+    ev_rendered = ThreadEvent(
         event_id="ev_1",
         thread_id="th_1",
         seq=1,
-        event_type="transcript_input",
+        event_type="input_ingested",
         payload_json={
-            "channel_id": "ch_1",
-            "channel_message_id": "msg_1",
-            "channel_seq": 42,
-            "from": {"kind": "user", "id": "alice", "display_name": "Alice"},
-            "to": ["thread:th_1"],
-            "reply_to": "msg_0",
-            "text": "Please inspect logs",
-            "attachments": [],
+            "source_id": "channel:ch_1",
+            "rendered_text": (
+                "[source: channel:ch_1 | seq: 1 | at: 2026-12-25T00:00:00+00:00"
+                " | from: user:alice | priority: normal | message_id: msg_1"
+                " | reply_to: msg_0 | to: thread:th_1]\nPlease inspect logs"
+            ),
         },
     )
-    projected_in = project_transcript_event(ev_in)
-    assert projected_in is not None
-    assert projected_in["role"] == "user"
-    assert projected_in["parts"][0]["content"] == (
-        "[from: user:alice | channel: ch_1 | seq: 42 | message_id: msg_1"
-        " | reply_to: msg_0 | to: thread:th_1]\nPlease inspect logs"
+    projected_rendered = project_trajectory_event(ev_rendered)
+    assert projected_rendered is not None
+    assert projected_rendered["role"] == "user"
+    assert projected_rendered["parts"][0]["content"] == ev_rendered.payload_json["rendered_text"]
+
+    # (b) items-only reconstruction (no rendered_text) via shared format_switchboard_item_block,
+    #     preserving deferred_out_of_order, reply_to, to, budget_remaining, and attachments.
+    ev_items_only = ThreadEvent(
+        event_id="ev_1b",
+        thread_id="th_1",
+        seq=2,
+        event_type="input_ingested",
+        payload_json={
+            "source_id": "channel:ch_1",
+            "items": [
+                {
+                    "inbox_id": "inb_1",
+                    "inbox_seq": 3,
+                    "arrived_at": "2026-12-25T00:01:00+00:00",
+                    "deferred_out_of_order": True,
+                    "prior_max_inbox_seq": 5,
+                    "priority": "low",
+                    "external_message_id": "msg_deferred",
+                    "sender": "bot:ci",
+                    "text": "Deferred CI summary",
+                    "attachments": [{"artifact_uri": "artifact://ci-log"}],
+                    "metadata": {
+                        "reply_to": "msg_root",
+                        "to": ["thread:th_1"],
+                        "budget_remaining": 2,
+                    },
+                }
+            ],
+        },
     )
+    projected_items = project_trajectory_event(ev_items_only)
+    assert projected_items is not None
+    assert projected_items["role"] == "user"
+    reconstructed = projected_items["parts"][0]["content"]
+    assert "source: channel:ch_1" in reconstructed
+    assert "seq: 3" in reconstructed
+    assert "DEFERRED: occurred before already-processed seq <= 5" in reconstructed
+    assert "from: bot:ci" in reconstructed
+    assert "priority: low" in reconstructed
+    assert "message_id: msg_deferred" in reconstructed
+    assert "reply_to: msg_root" in reconstructed
+    assert "to: thread:th_1" in reconstructed
+    assert "[budget: 2 auto-wakes left]" in reconstructed
+    assert "Deferred CI summary" in reconstructed
+    assert 'artifact://ci-log' in reconstructed
+
+    # (c) Migrated 0004 transcript_input fallback (channel_id / from / text).
+    ev_legacy = ThreadEvent(
+        event_id="ev_1c",
+        thread_id="th_1",
+        seq=3,
+        event_type="input_ingested",
+        payload_json={
+            "channel_id": "ch_legacy",
+            "channel_seq": 9,
+            "from": {"kind": "user", "id": "bob"},
+            "text": "Legacy migrated input",
+            "attachments": [{"artifact_uri": "artifact://old"}],
+        },
+    )
+    projected_legacy = project_trajectory_event(ev_legacy)
+    assert projected_legacy is not None
+    legacy_text = projected_legacy["parts"][0]["content"]
+    assert "[source: channel:ch_legacy | seq: 9 | from: user:bob]" in legacy_text
+    assert "Legacy migrated input" in legacy_text
+    assert "artifact://old" in legacy_text
 
     ev_out = ThreadEvent(
         event_id="ev_2",
         thread_id="th_1",
-        seq=2,
-        event_type="transcript_output",
+        seq=4,
+        event_type="reply_committed",
         payload_json={
-            "channel_id": "ch_1",
-            "channel_message_id": "msg_2",
-            "channel_seq": 43,
-            "to": ["user:alice"],
+            "source_id": "channel:ch_1",
+            "sink_kind": "channel",
+            "external_message_id": "msg_2",
             "text": "Logs look clean.",
             "attachments": [],
         },
     )
-    projected_out = project_transcript_event(ev_out)
+    projected_out = project_trajectory_event(ev_out)
     assert projected_out is not None
     assert projected_out["role"] == "assistant"
     assert projected_out["parts"][0]["content"] == "@to: channel:ch_1\nLogs look clean."
@@ -230,11 +306,11 @@ def test_project_transcript_event_formats_input_and_output() -> None:
     ev_other = ThreadEvent(
         event_id="ev_3",
         thread_id="th_1",
-        seq=3,
+        seq=5,
         event_type="tool_call",
         payload_json={"tool_name": "machine_exec"},
     )
-    assert project_transcript_event(ev_other) is None
+    assert project_trajectory_event(ev_other) is None
 
 
 @pytest.mark.asyncio
@@ -354,8 +430,8 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
             "parts": [
                 make_tool_call_part(
                     tool_call_id="tc_2",
-                    tool_name="reply_to",
-                    args={"channel_id": "ch_1", "content": "Important status update"},
+                    tool_name="reply",
+                    args={"source_id": "channel:ch_1", "content": "Important status update"},
                 ),
             ],
         },
@@ -364,7 +440,7 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
             "parts": [
                 make_tool_return_part(
                     tool_call_id="tc_2",
-                    tool_name="reply_to",
+                    tool_name="reply",
                     content={"status": "delivered", "message_id": "msg_1", "detail": "Y" * 2500},
                 ),
             ],
@@ -380,7 +456,7 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
                 make_tool_call_part(
                     tool_call_id="tc_3",
                     tool_name="deliver_draft",
-                    args={"draft_id": "dr_1", "channel_id": "ch_1"},
+                    args={"draft_id": "dr_1", "source_id": "channel:ch_1"},
                 ),
             ],
         },
@@ -408,11 +484,11 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
         for msg in cleared
         for part in msg.get("parts", [])
     )
-    reply_to_returns = [
+    reply_returns = [
         part
         for msg in cleared
         for part in msg.get("parts", [])
-        if part.get("part_kind") == "tool-return" and part.get("tool_name") == "reply_to"
+        if part.get("part_kind") == "tool-return" and part.get("tool_name") == "reply"
     ]
     deliver_draft_returns = [
         part
@@ -420,7 +496,7 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
         for part in msg.get("parts", [])
         if part.get("part_kind") == "tool-return" and part.get("tool_name") == "deliver_draft"
     ]
-    assert reply_to_returns[0]["content"]["detail"] == "Y" * 2500
+    assert reply_returns[0]["content"]["detail"] == "Y" * 2500
     assert deliver_draft_returns[0]["content"]["content"] == "Z" * 2500
 
     comp_tier1_only = TieredCompaction(
@@ -433,7 +509,7 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
     assert res1.tier2_applied is False
     assert res1.cleared_tool_results == 1
     assert any(
-        part.get("part_kind") == "tool-call" and part.get("tool_name") == "reply_to"
+        part.get("part_kind") == "tool-call" and part.get("tool_name") == "reply"
         for msg in res1.messages
         for part in msg.get("parts", [])
     )
@@ -441,7 +517,7 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
     normalized = normalize_egress_tool_pairs(history)
     assert not any(
         part.get("part_kind") == "tool-call"
-        and part.get("tool_name") in ("reply_to", "deliver_draft")
+        and part.get("tool_name") in ("reply", "deliver_draft")
         for msg in normalized
         for part in msg.get("parts", [])
     )
@@ -478,7 +554,7 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
     )
     assert not any(
         part.get("part_kind") == "tool-call"
-        and part.get("tool_name") in ("reply_to", "deliver_draft")
+        and part.get("tool_name") in ("reply", "deliver_draft")
         for msg in seen_summary_inputs[0]
         for part in msg.get("parts", [])
     )
@@ -501,7 +577,15 @@ async def test_tiered_compaction_tier1_excludes_egress_tools_and_tier2_normalize
 def test_tool_policy_resolution_and_provider_schemas() -> None:
     # Per-session tool catalog is frozen independent of live mount count (Overlay §6.2).
     pol_default = build_effective_tool_policies(None, harness_type="pydantic_ai")
-    assert pol_default["reply_to"] == "allow"
+    assert pol_default["reply"] == "allow"
+    assert pol_default["list_sources"] == "allow"
+    assert pol_default["deliver_draft"] == "allow"
+    assert pol_default["discard_draft"] == "allow"
+    assert "reply_to" not in pol_default
+    assert "list_joined_channels" not in pol_default
+    assert "list_channel_members" not in pol_default
+    assert "read_channel_messages" not in pol_default
+    assert "search_channel_messages" not in pol_default
     assert pol_default["machine_exec"] == "allow"
     assert pol_default["machine_files_list"] == "allow"
     assert pol_default["remote_machine_exec"] == "deny"
@@ -518,7 +602,7 @@ def test_tool_policy_resolution_and_provider_schemas() -> None:
                 "machine_fork": "allow",
                 "machine_snapshot": "allow",
                 "machine_exec": True,
-                "list_channel_members": False,
+                "discard_draft": False,
             },
         },
         harness_type="pydantic_ai",
@@ -531,8 +615,8 @@ def test_tool_policy_resolution_and_provider_schemas() -> None:
     assert pol_custom["machine_snapshot"] == "allow"
     assert pol_custom["machine_process_spawn"] == "allow"
     assert pol_custom["machine_terminal_screen"] == "allow"
-    assert pol_custom["list_channel_members"] == "deny"
-    assert pol_custom["list_joined_channels"] == "allow"
+    assert pol_custom["discard_draft"] == "deny"
+    assert pol_custom["list_sources"] == "allow"
     assert pol_custom["upload_artifact"] == "allow"
 
     pol_oar = build_effective_tool_policies(None, harness_type="oar")
@@ -541,13 +625,19 @@ def test_tool_policy_resolution_and_provider_schemas() -> None:
 
     defs = get_active_tool_definitions(pol_custom)
     assert any(d["name"] == "machine_exec" for d in defs)
-    assert any(d["name"] == "list_joined_channels" for d in defs)
+    assert any(d["name"] == "reply" for d in defs)
+    assert any(d["name"] == "list_sources" for d in defs)
     assert any(d["name"] == "create_machine" for d in defs)
     assert any(d["name"] == "machine_fork" for d in defs)
     assert any(d["name"] == "machine_snapshot" for d in defs)
     assert any(d["name"] == "machine_process_spawn" for d in defs)
     assert not any(d["name"] == "remote_machine_exec" for d in defs)
+    assert not any(d["name"] == "discard_draft" for d in defs)
+    assert not any(d["name"] == "reply_to" for d in defs)
+    assert not any(d["name"] == "list_joined_channels" for d in defs)
     assert not any(d["name"] == "list_channel_members" for d in defs)
+    assert not any(d["name"] == "read_channel_messages" for d in defs)
+    assert not any(d["name"] == "search_channel_messages" for d in defs)
     assert not any(d["name"] == "request_user_approval" for d in defs)
     assert not any(d["name"] == "send_to_channel" for d in defs)
     assert not any(d["name"] == "update_channel_members" for d in defs)
@@ -592,21 +682,20 @@ async def test_pg_two_phase_tool_effect_and_thread_transcript_rebuild_survives_a
         assert len(claimed) == 1
         token = claimed[0].fencing_token
 
-        # Record multi-channel transcript_input / transcript_output + observation events.
+        # Record multi-source input_ingested / reply_committed + observation events.
         await repositories.append_thread_event(
             session,
             thread_id=t_main.thread_id,
             expected_token=token,
-            event_type="transcript_input",
+            event_type="input_ingested",
             causation_message_id="msg_a1",
             payload_json={
-                "channel_id": ch_a.channel_id,
-                "channel_message_id": "msg_a1",
-                "channel_seq": 1,
-                "from": {"kind": "user", "id": "alice", "display_name": "Alice"},
-                "to": [f"thread:{t_main.thread_id}"],
-                "text": "Investigate issue from channel A",
-                "attachments": [],
+                "source_id": f"channel:{ch_a.channel_id}",
+                "rendered_text": (
+                    f"[source: channel:{ch_a.channel_id} | from: user:alice]\n"
+                    "Investigate issue from channel A"
+                ),
+                "items": [],
             },
         )
         await repositories.append_thread_event(
@@ -620,13 +709,12 @@ async def test_pg_two_phase_tool_effect_and_thread_transcript_rebuild_survives_a
             session,
             thread_id=t_main.thread_id,
             expected_token=token,
-            event_type="transcript_output",
+            event_type="reply_committed",
             causation_message_id="msg_a2",
             payload_json={
-                "channel_id": ch_a.channel_id,
-                "channel_message_id": "msg_a2",
-                "channel_seq": 2,
-                "to": ["user:alice"],
+                "source_id": f"channel:{ch_a.channel_id}",
+                "sink_kind": "channel",
+                "external_message_id": "msg_a2",
                 "text": "Replied on channel A",
                 "attachments": [],
             },
@@ -635,16 +723,15 @@ async def test_pg_two_phase_tool_effect_and_thread_transcript_rebuild_survives_a
             session,
             thread_id=t_main.thread_id,
             expected_token=token,
-            event_type="transcript_input",
+            event_type="input_ingested",
             causation_message_id="msg_b1",
             payload_json={
-                "channel_id": ch_b.channel_id,
-                "channel_message_id": "msg_b1",
-                "channel_seq": 1,
-                "from": {"kind": "external_actor", "id": "ci_bot", "display_name": None},
-                "to": [],
-                "text": "Build green on channel B",
-                "attachments": [],
+                "source_id": f"channel:{ch_b.channel_id}",
+                "rendered_text": (
+                    f"[source: channel:{ch_b.channel_id} | from: external_actor:ci_bot]\n"
+                    "Build green on channel B"
+                ),
+                "items": [],
             },
         )
 
@@ -698,8 +785,7 @@ async def test_pg_two_phase_tool_effect_and_thread_transcript_rebuild_survives_a
         )
         await session.commit()
 
-        assert rebuild_res.transcript_event_count == 3
-        assert rebuild_res.last_transcript_event_seq == last_tx_ev.seq
+        assert rebuild_res.folded_event_count == 3
         assert rebuild_res.repaired_effect_ids == ("tc_unfinished",)
         joined = json.dumps(rebuild_res.snapshot.messages)
         assert "[system:compacted_summary]" in joined
@@ -709,25 +795,37 @@ async def test_pg_two_phase_tool_effect_and_thread_transcript_rebuild_survives_a
         assert "tc_unfinished" in joined
 
         # Reload persisted PostgreSQL state to verify checkpoint, event, & tool effects.
+        evs = await repositories.list_thread_events(session, t_main.thread_id, after_seq=0)
+        # Watermark advances past rebuild-emitted tool_result(interrupted) and context_injected.
+        expected_folded_seq = max(
+            last_tx_ev.seq,
+            *(
+                e.seq
+                for e in evs
+                if e.event_type in ("tool_result", "context_injected")
+            ),
+        )
+        assert expected_folded_seq > last_tx_ev.seq
+        assert rebuild_res.last_folded_event_seq == expected_folded_seq
+
         persisted_ckpt = await repositories.get_latest_checkpoint(session, t_main.thread_id)
         assert persisted_ckpt is not None
         assert persisted_ckpt.state == "complete"
         assert persisted_ckpt.config_hash == "cfg_v1"
-        assert persisted_ckpt.last_transcript_event_seq == last_tx_ev.seq
+        assert persisted_ckpt.last_folded_event_seq == expected_folded_seq
 
-        evs = await repositories.list_thread_events(session, t_main.thread_id, after_seq=0)
         assert any(
             e.event_type == "context_rebuilt"
             and e.payload_json.get("reason") == "checkpoint_corrupted"
-            and e.payload_json.get("last_transcript_event_seq") == last_tx_ev.seq
+            and e.payload_json.get("last_folded_event_seq") == expected_folded_seq
             for e in evs
         )
 
-        # Verify event_types filter uses ix_kaly_tev_thread_transcript_seq cleanly.
+        # Verify event_types filter returns only folded trajectory events.
         tx_only = await repositories.list_thread_events(
             session,
             t_main.thread_id,
-            event_types=("transcript_input", "transcript_output"),
+            event_types=("input_ingested", "reply_committed"),
         )
         assert len(tx_only) == 3
 
@@ -738,20 +836,33 @@ async def test_pg_two_phase_tool_effect_and_thread_transcript_rebuild_survives_a
 
 
 @pytest.mark.asyncio
-async def test_pg_ingest_inbox_deliveries_multi_channel_detached_skip_and_barrier(
+async def test_pg_switchboard_batch_ingest_multi_channel_detached_skip_and_context_on_wake(
     pg_database: Database,
 ) -> None:
-    """Verify multi-channel ingest isolation, detached skip, preview filter, and barrier dedup."""
+    """Verify multi-source isolation, detached drop, context_on_wake catch-up, and dedup."""
+    sb = make_switchboard_stack(None)
     async with pg_database.session() as session:
         rg = await repositories.create_resource_group(session, namespace="ns_ingest_multi")
         ch_woken = await repositories.create_channel(
-            session, resource_group_id=rg.resource_group_id
+            session,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_1", role="member"),
+            ],
         )
         ch_sibling = await repositories.create_channel(
-            session, resource_group_id=rg.resource_group_id
+            session,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_sib", role="member"),
+            ],
         )
         ch_detached = await repositories.create_channel(
-            session, resource_group_id=rg.resource_group_id
+            session,
+            resource_group_id=rg.resource_group_id,
+            initial_members=[
+                repositories.MemberSpec(actor_kind="user", actor_id="u_det", role="member"),
+            ],
         )
         th = await repositories.create_thread(
             session,
@@ -781,18 +892,17 @@ async def test_pg_ingest_inbox_deliveries_multi_channel_detached_skip_and_barrie
             body_text="sibling unread 2",
         )
 
-        # Detached channel had a pending delivery before the thread left it.
-        m_det = await repositories.append_channel_message(
+        # Detached channel had a pending Switchboard item before the thread left it.
+        from kaly.egress.router import ActorRef, DeliverInput, MessageContent
+
+        await sb.router.deliver(
             session,
-            channel_id=ch_detached.channel_id,
-            from_kind="user",
-            from_id="u_det",
-            body_text="stale detached message",
-        )
-        await repositories.enqueue_inbox_delivery(
-            session,
-            target_thread_id=th.thread_id,
-            channel_message_id=m_det.message.message_id,
+            DeliverInput(
+                channel_id=ch_detached.channel_id,
+                from_actor=ActorRef("user", "u_det"),
+                to=[f"thread:{th.thread_id}"],
+                content=MessageContent(text="stale detached message"),
+            ),
         )
         await repositories.remove_channel_member(
             session,
@@ -801,24 +911,26 @@ async def test_pg_ingest_inbox_deliveries_multi_channel_detached_skip_and_barrie
             actor_id=th.thread_id,
         )
 
-        # Woken channel: m1..m4 (multi-batch catch-up with batch_size=2), then m5..m6 on Turn 2.
-        woken_msgs = []
-        for idx in range(1, 5):
-            res = await repositories.append_channel_message(
+        # Woken channel: m1..m3 ambient unread messages, then m4 wakes th -> context_on_wake
+        # enqueues unread prefix m1..m3 (low) + m4 (normal) and advances ChannelMember watermark!
+        for idx in range(1, 4):
+            await repositories.append_channel_message(
                 session,
                 channel_id=ch_woken.channel_id,
                 from_kind="user",
                 from_id="u_1",
                 body_text=f"woken_msg_{idx}",
             )
-            woken_msgs.append(res.message)
-        m1, m2, m3, m4 = woken_msgs
-
-        await repositories.enqueue_inbox_delivery(
+        m4_res = await sb.router.deliver(
             session,
-            target_thread_id=th.thread_id,
-            channel_message_id=m4.message_id,
+            DeliverInput(
+                channel_id=ch_woken.channel_id,
+                from_actor=ActorRef("user", "u_1"),
+                to=[f"thread:{th.thread_id}"],
+                content=MessageContent(text="woken_msg_4"),
+            ),
         )
+        m4 = m4_res.message
         await session.commit()
 
     async with pg_database.session() as session:
@@ -829,29 +941,23 @@ async def test_pg_ingest_inbox_deliveries_multi_channel_detached_skip_and_barrie
         th_claimed = claimed[0]
         token = th_claimed.fencing_token
 
-        # _resolve_preview_origin_channel_id filters detached ch_detached via ChannelMember JOIN.
-        preview = await list_pending_inbox_deliveries(session, th_claimed.thread_id)
-        preview_origin = await ThreadLoopRunner._resolve_preview_origin_channel_id(
-            session, th_claimed.thread_id, preview
-        )
-        assert preview_origin == ch_woken.channel_id
-
-        # Turn 1 ingest (batch_size=2): skips ch_detached, ignores ch_sibling, catches up m1..m4
-        # cleanly across paginated batches, and advances watermark monotonically to m4.seq!
-        res1 = await ingest_inbox_deliveries(
+        # Turn 1 claim: detached items were dropped on leave, sibling untouched, and Law 2
+        # causal prefix promotes ambient m1..m3 ahead of wake m4 in strict chronological order!
+        ing1 = await claim_and_record_next_batch(
             session,
-            thread=th_claimed,
+            switchboard=sb.switchboard,
+            thread_id=th_claimed.thread_id,
             expected_token=token,
             turn_id="turn_ing_1",
-            batch_size=2,
         )
-        assert res1.touched_channel_ids == (ch_woken.channel_id,)
-        assert res1.causation_message_id == m4.message_id
-        assert [m.message_id for m in res1.ingested_messages] == [
-            m1.message_id,
-            m2.message_id,
-            m3.message_id,
-            m4.message_id,
+        assert ing1 is not None
+        assert ing1.batch.source_id == f"channel:{ch_woken.channel_id}"
+        assert ing1.batch.last_external_message_id == m4.message_id
+        assert [it.body_text for it in ing1.batch.items] == [
+            "woken_msg_1",
+            "woken_msg_2",
+            "woken_msg_3",
+            "woken_msg_4",
         ]
 
         mem_woken_1 = await session.get(
@@ -863,41 +969,39 @@ async def test_pg_ingest_inbox_deliveries_multi_channel_detached_skip_and_barrie
         assert mem_woken_1 is not None and mem_woken_1.last_consumed_seq == m4.seq
         assert mem_sib_1 is not None and mem_sib_1.last_consumed_seq == 0
 
-        # Enqueue m5..m6 for Turn 2 and verify deduplication & watermark advancement to m6.seq.
-        m5 = (
-            await repositories.append_channel_message(
-                session,
-                channel_id=ch_woken.channel_id,
-                from_kind="user",
-                from_id="u_1",
-                body_text="woken_msg_5",
-            )
-        ).message
-        m6 = (
-            await repositories.append_channel_message(
-                session,
-                channel_id=ch_woken.channel_id,
-                from_kind="user",
-                from_id="u_1",
-                body_text="woken_msg_6",
-            )
-        ).message
-        await repositories.enqueue_inbox_delivery(
+        # Enqueue m5 (ambient) + m6 (wake) for Turn 2 and verify dedup & watermark advancement.
+        await repositories.append_channel_message(
             session,
-            target_thread_id=th.thread_id,
-            channel_message_id=m6.message_id,
+            channel_id=ch_woken.channel_id,
+            from_kind="user",
+            from_id="u_1",
+            body_text="woken_msg_5",
         )
-
-        res2 = await ingest_inbox_deliveries(
+        m6_res = await sb.router.deliver(
             session,
-            thread=th_claimed,
+            DeliverInput(
+                channel_id=ch_woken.channel_id,
+                from_actor=ActorRef("user", "u_1"),
+                to=[f"thread:{th.thread_id}"],
+                content=MessageContent(text="woken_msg_6"),
+            ),
+        )
+        m6 = m6_res.message
+
+        ing2 = await claim_and_record_next_batch(
+            session,
+            switchboard=sb.switchboard,
+            thread_id=th_claimed.thread_id,
             expected_token=token,
             turn_id="turn_ing_2",
-            batch_size=2,
         )
-        assert res2.touched_channel_ids == (ch_woken.channel_id,)
-        assert res2.causation_message_id == m6.message_id
-        assert [m.message_id for m in res2.ingested_messages] == [m5.message_id, m6.message_id]
+        assert ing2 is not None
+        assert ing2.batch.source_id == f"channel:{ch_woken.channel_id}"
+        assert ing2.batch.last_external_message_id == m6.message_id
+        assert [it.body_text for it in ing2.batch.items] == [
+            "woken_msg_5",
+            "woken_msg_6",
+        ]
 
         mem_woken_2 = await session.get(
             ChannelMember, (ch_woken.channel_id, "thread", th_claimed.thread_id)

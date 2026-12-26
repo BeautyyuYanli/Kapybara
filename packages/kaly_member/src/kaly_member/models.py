@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 MemberDeltaKind = Literal["text_delta", "reset", "abort"]
 MemberCallbackMode = Literal["wake", "all"]
 MemberCallbackTrigger = Literal["wake", "message"]
+PriorityHint = Literal["low", "normal", "high"]
 
 
 class KalyMemberError(Exception):
@@ -179,6 +180,7 @@ __all__ = [
     "MemberDeltaKind",
     "MessageContent",
     "MessageEnvelope",
+    "PriorityHint",
     "SendMessageResponse",
     "WebhookDispatchResult",
     "WebhookEventEnvelope",
