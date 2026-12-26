@@ -1,11 +1,11 @@
 """Built-in reference StandaloneAdapter and concrete SPI implementations (Design 08 §2).
 
 Selected by default via ``KALY_INTEGRATION=standalone`` so Kaly runs
-out of the box without any external host platform. External host integrations
-(such as ``packages/kapy_integration``) may also import and reuse individual
-components (e.g. ``DirectModelGateway``, ``S3ArtifactStore``,
-``LocalFsArtifactStore``, ``OtelTelemetrySink``) without coupling to standalone
-manifest loading.
+out of the box either standalone or paired with any host platform via
+``KALY_ADMISSION_URL`` and ``KALY_CALLBACK_URL`` (D9). Optional custom SPI
+overrides may also import and reuse individual components (e.g.
+``DirectModelGateway``, ``S3ArtifactStore``, ``LocalFsArtifactStore``,
+``OtelTelemetrySink``) without coupling to standalone manifest loading.
 
 Security invariants (LD-6):
 - ``FileAdmissionProvider`` rejects literal plaintext secrets (including nested
@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import anyio
-import httpx
+import httpx2
 import yaml
 from opentelemetry import trace as otel_trace
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
@@ -63,6 +63,7 @@ from .plumbing import (
     KalyMetrics,
     ManagedAsyncClient,
     is_sensitive_key,
+    parse_retry_after,
 )
 from .protocols import (
     ActorCallbackSink,
@@ -70,6 +71,7 @@ from .protocols import (
     AdmissionProvider,
     AdmissionRequest,
     AdmissionResult,
+    AdmissionTransientError,
     ArtifactStore,
     IntegrationAdapter,
     ModelStreamChunk,
@@ -86,26 +88,26 @@ logger = logging.getLogger(__name__)
 
 
 class StandaloneAdapterSettings(BaseSettings):
-    """Settings specific to Kaly's built-in ``StandaloneAdapter``.
+    """Settings specific to Kaly's built-in config-driven adapter bundle (D9).
 
-    Mirrors ``KapyIntegrationSettings`` so core ``KalySettings`` stays
-    completely adapter-agnostic. OTel reads standard ``OTEL_EXPORTER_OTLP_ENDPOINT``
-    and ``OTEL_SERVICE_NAME`` environment variables directly.
-
-    Note: when ``artifact_backend == "local"`` and ``artifact_signing_secret`` is
-    omitted, ``LocalFsArtifactStore`` generates an ephemeral per-process random
-    signing secret; configure ``KALY_ARTIFACT_SIGNING_SECRET`` explicitly
-    when signed blob URLs must survive restarts or be verified across processes.
+    Supports zero-package host integration via ``KALY_ADMISSION_URL`` and
+    ``KALY_CALLBACK_URL``, falling back to ``FileAdmissionProvider`` when no
+    admission URL is configured.
     """
 
     model_config = SettingsConfigDict(env_prefix="KALY_", extra="ignore")
 
-    # Admission
+    # Admission (HttpAdmissionProvider when admission_url is set, else FileAdmissionProvider)
+    admission_url: str | None = None
+    admission_token: SecretStr | None = None
+    admission_timeout_seconds: float = Field(default=10.0, gt=0)
     manifest_path: str | None = None
+    profile_manifest_path: str | None = None
 
     # ArtifactStore
-    artifact_backend: Literal["local", "s3"] = "local"
+    artifact_backend: Literal["local", "local_fs", "s3"] = "local_fs"
     data_dir: str = ".kaly-data"
+    artifact_data_dir: str | None = None
     artifact_base_url: str = "http://127.0.0.1:8000"
     artifact_signing_secret: SecretStr | None = None
     artifact_url_ttl_seconds: int = Field(default=600, ge=1, le=86400)
@@ -118,7 +120,9 @@ class StandaloneAdapterSettings(BaseSettings):
     s3_secret_access_key: SecretStr | None = None
     s3_prefix: str = "artifacts"
 
-    # Webhook
+    # Webhook (callback_url/callback_secret preferred; webhook_url/webhook_secret accepted)
+    callback_url: str | None = None
+    callback_secret: SecretStr | None = None
     webhook_url: str | None = None
     webhook_secret: SecretStr | None = None
 
@@ -444,6 +448,146 @@ _DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 _DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 
 
+class HttpAdmissionProvider(AdmissionProvider):
+    """Config-driven HTTP ``AdmissionProvider`` calling a host wake-admission endpoint (D9).
+
+    Maps HTTP ``401/403/404`` strictly to ``AdmissionDeniedError`` (permanent
+    denial) and HTTP ``429/5xx`` or transport/timeout errors to
+    ``AdmissionTransientError`` (retryable backoff).
+    """
+
+    def __init__(
+        self,
+        *,
+        admission_url: str,
+        admission_token: str | None = None,
+        timeout_seconds: float = 10.0,
+        client: httpx2.AsyncClient | None = None,
+    ) -> None:
+        clean_url = admission_url.strip()
+        if not clean_url:
+            raise ValueError("admission_url must be a non-empty URL")
+        self._url = clean_url
+        self._token = (
+            admission_token.strip()
+            if admission_token and admission_token.strip()
+            else None
+        )
+        self._timeout = timeout_seconds
+        self._managed_client = ManagedAsyncClient(
+            client=client, timeout=httpx2.Timeout(timeout_seconds)
+        )
+
+    async def admit(self, request: AdmissionRequest) -> AdmissionResult:
+        """Invoke the host wake-admission HTTP endpoint and return ``AdmissionResult``."""
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self._token is not None:
+            headers["Authorization"] = f"Bearer {self._token}"
+            headers["X-Kaly-Admission-Token"] = self._token
+
+        body: dict[str, Any] = {
+            "namespace": request.namespace,
+            "resource_group_id": request.resource_group_id,
+            "thread_id": request.thread_id,
+            "profile_id": request.profile_id,
+            "last_config_hash": request.last_config_hash,
+            "purpose": request.purpose,
+        }
+        if request.inline_runtime_config is not None:
+            body["inline_runtime_config"] = dict(request.inline_runtime_config)
+
+        http_client = self._managed_client.get()
+        try:
+            resp = await http_client.post(
+                self._url,
+                json=body,
+                headers=headers,
+                timeout=self._timeout,
+            )
+        except httpx2.TimeoutException as exc:
+            raise AdmissionTransientError(
+                504,
+                f"Admission request timed out: {exc}",
+            ) from exc
+        except httpx2.HTTPError as exc:
+            raise AdmissionTransientError(
+                503,
+                f"Admission transport error: {exc}",
+            ) from exc
+
+        if resp.status_code in (401, 403, 404):
+            reason = f"admission_http_{resp.status_code}"
+            details: dict[str, Any] = {}
+            try:
+                err_data = resp.json()
+                if isinstance(err_data, dict):
+                    reason = str(
+                        err_data.get("reason")
+                        or err_data.get("detail")
+                        or err_data.get("code")
+                        or reason
+                    )
+                    details = dict(err_data)
+            except Exception:
+                pass
+            raise AdmissionDeniedError(resp.status_code, reason, details=details)
+
+        if resp.status_code == 429 or resp.status_code >= 500:
+            retry_after = parse_retry_after(resp.headers.get("Retry-After"))
+            raise AdmissionTransientError(
+                resp.status_code,
+                f"Admission upstream status {resp.status_code}",
+                retry_after_seconds=retry_after,
+            )
+
+        if resp.status_code < 200 or resp.status_code >= 300:
+            raise AdmissionDeniedError(
+                resp.status_code,
+                f"Unexpected admission status {resp.status_code}",
+            )
+
+        try:
+            data = resp.json()
+        except Exception as exc:
+            raise AdmissionTransientError(
+                502,
+                f"Invalid JSON in admission response: {exc}",
+            ) from exc
+        if not isinstance(data, dict):
+            raise AdmissionTransientError(502, "Admission response must be a JSON object")
+
+        runtime_config = data.get("runtime_config")
+        if not isinstance(runtime_config, dict):
+            raise AdmissionTransientError(502, "Admission response missing runtime_config object")
+
+        raw_hash = data.get("config_hash")
+        config_hash = (
+            raw_hash.strip()
+            if isinstance(raw_hash, str) and raw_hash.strip()
+            else _canonical_config_hash(runtime_config)
+        )
+        raw_creds = data.get("ephemeral_credentials")
+        credentials = dict(raw_creds) if isinstance(raw_creds, dict) else {}
+        expires_raw = data.get("expires_at_epoch")
+        expires_at = float(expires_raw) if isinstance(expires_raw, (int, float)) else None
+        snapshot_ref = (
+            data["snapshot_ref"]
+            if isinstance(data.get("snapshot_ref"), str) and data["snapshot_ref"].strip()
+            else None
+        )
+        return AdmissionResult(
+            config_hash=config_hash,
+            runtime_config=runtime_config,
+            ephemeral_credentials=credentials,
+            expires_at_epoch=expires_at,
+            snapshot_ref=snapshot_ref,
+        )
+
+    async def aclose(self) -> None:
+        """Close the managed HTTP connection pool."""
+        await self._managed_client.aclose()
+
+
 def _extract_api_key(credentials: Mapping[str, Any]) -> str:
     direct = credentials.get("api_key") or credentials.get("token")
     if isinstance(direct, str) and direct:
@@ -542,18 +686,18 @@ class DirectModelGateway(StreamingModelGateway):
       preserves the provider's native representation (raw JSON string on OpenAI
       vs parsed ``dict`` on Anthropic and Gemini).
     - Call ``await close()`` on shutdown when constructed without an external
-      ``httpx.AsyncClient`` to release pooled connections.
+      ``httpx2.AsyncClient`` to release pooled connections.
     """
 
     def __init__(
         self,
         *,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
         timeout_seconds: float = 120.0,
     ) -> None:
         self._http = ManagedAsyncClient(
             client=client,
-            timeout=httpx.Timeout(timeout_seconds, connect=10.0),
+            timeout=httpx2.Timeout(timeout_seconds, connect=10.0),
         )
 
     async def close(self) -> None:
@@ -1466,7 +1610,7 @@ def _matches_rg_segment(key: str, rg_index: int, scope_id: str) -> bool:
 
 
 def _format_sigv4_host(parsed: urllib.parse.ParseResult) -> str:
-    """Format Host header omitting default HTTP/HTTPS ports to match ``httpx`` wire headers."""
+    """Format Host header omitting default HTTP/HTTPS ports to match ``httpx2`` wire headers."""
     hostname = parsed.hostname or ""
     if ":" in hostname:
         hostname = f"[{hostname}]"
@@ -1482,10 +1626,10 @@ class S3ArtifactStore(ArtifactStore):
 
     Avoids ``boto3``/``botocore`` by generating standard ``AWS4-HMAC-SHA256``
     pre-signed ``PUT``/``GET`` URLs and issuing SigV4-signed ``ListObjectsV2``
-    and ``DeleteObject`` requests over ``httpx.AsyncClient``.
+    and ``DeleteObject`` requests over ``httpx2.AsyncClient``.
 
     Call ``await close()`` during shutdown when constructed without an external
-    ``httpx.AsyncClient`` to close the underlying HTTP connection pool.
+    ``httpx2.AsyncClient`` to close the underlying HTTP connection pool.
     """
 
     def __init__(
@@ -1499,7 +1643,7 @@ class S3ArtifactStore(ArtifactStore):
         prefix: str = "artifacts",
         url_ttl_seconds: int = 600,
         max_cache_size: int = 4096,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
     ) -> None:
         if not bucket:
             raise ValueError("S3ArtifactStore requires a non-empty bucket name")
@@ -1514,7 +1658,7 @@ class S3ArtifactStore(ArtifactStore):
         self._max_cache_size = max(1, max_cache_size)
         self._http = ManagedAsyncClient(
             client=client,
-            timeout=httpx.Timeout(30.0, connect=5.0),
+            timeout=httpx2.Timeout(30.0, connect=5.0),
         )
         # Bounded LRU lookup cache mapping (namespace, artifact_id) -> S3 object key.
         self._key_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
@@ -2005,17 +2149,31 @@ class OtelTelemetrySink(TelemetrySink):
 
 def build_adapter(
     settings: StandaloneAdapterSettings | None = None,
-    *,
-    host_asgi_app: Any | None = None,
 ) -> IntegrationAdapter:
-    """Build Kaly's concrete standalone integration bundle.
+    """Build Kaly's config-driven built-in integration bundle (D9).
 
-    Invoked with zero arguments by ``load_integration("standalone")`` to read
-    ``StandaloneAdapterSettings`` from ``KALY_*`` environment variables.
+    Selects ``HttpAdmissionProvider`` when ``KALY_ADMISSION_URL`` is set,
+    otherwise ``FileAdmissionProvider``.
     """
     resolved = settings if settings is not None else StandaloneAdapterSettings()
 
-    admission = FileAdmissionProvider(manifest_path=resolved.manifest_path)
+    admission: AdmissionProvider
+    if resolved.admission_url:
+        token = (
+            resolved.admission_token.get_secret_value()
+            if resolved.admission_token is not None
+            else None
+        )
+        admission = HttpAdmissionProvider(
+            admission_url=resolved.admission_url,
+            admission_token=token,
+            timeout_seconds=resolved.admission_timeout_seconds,
+        )
+    else:
+        admission = FileAdmissionProvider(
+            manifest_path=resolved.profile_manifest_path or resolved.manifest_path
+        )
+
     model_gateway = DirectModelGateway()
 
     artifact_store: ArtifactStore
@@ -2055,20 +2213,18 @@ def build_adapter(
             else None
         )
         artifact_store = LocalFsArtifactStore(
-            data_dir=resolved.data_dir,
+            data_dir=resolved.artifact_data_dir or resolved.data_dir,
             base_url=resolved.artifact_base_url,
             signing_secret=signing_secret,
             url_ttl_seconds=resolved.artifact_url_ttl_seconds,
         )
 
-    webhook_secret = (
-        resolved.webhook_secret.get_secret_value()
-        if resolved.webhook_secret is not None
-        else None
-    )
+    cb_url = resolved.callback_url or resolved.webhook_url
+    cb_secret_obj = resolved.callback_secret or resolved.webhook_secret
+    cb_secret = cb_secret_obj.get_secret_value() if cb_secret_obj is not None else None
     actor_callbacks = WebhookActorCallbackSink(
-        webhook_url=resolved.webhook_url,
-        webhook_secret=webhook_secret,
+        webhook_url=cb_url,
+        webhook_secret=cb_secret,
     )
     telemetry = OtelTelemetrySink()
 
@@ -2079,13 +2235,13 @@ def build_adapter(
         artifact_store=artifact_store,
         actor_callbacks=actor_callbacks,
         telemetry=telemetry,
-        host_asgi_app=host_asgi_app,
     )
 
 
 __all__ = [
     "DirectModelGateway",
     "FileAdmissionProvider",
+    "HttpAdmissionProvider",
     "LocalFsArtifactStore",
     "OtelTelemetrySink",
     "S3ArtifactStore",

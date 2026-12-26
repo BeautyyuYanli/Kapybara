@@ -1,4 +1,4 @@
-"""Unit tests for StandaloneAdapter SPI implementations, loader, and kapy_integration compat."""
+"""Unit tests for StandaloneAdapter, HttpAdmissionProvider, SPI implementations, and loader."""
 
 from __future__ import annotations
 
@@ -6,13 +6,12 @@ import asyncio
 import hashlib
 import json
 import os
-import sys
 import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -263,10 +262,10 @@ profiles:
 
 
 async def test_direct_model_gateway_invoke_stream_and_error_paths() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         url = str(request.url)
         if url.endswith("/fail/chat/completions"):
-            return httpx.Response(500, json={"error": "boom"}, request=request)
+            return httpx2.Response(500, json={"error": "boom"}, request=request)
 
         body = json.loads(request.content.decode("utf-8"))
         is_stream = bool(body.get("stream")) or "alt=sse" in url
@@ -274,7 +273,7 @@ async def test_direct_model_gateway_invoke_stream_and_error_paths() -> None:
         if url.endswith("/chat/completions"):
             assert request.headers["authorization"] == "Bearer oa-ephemeral"
             if not is_stream:
-                return httpx.Response(
+                return httpx2.Response(
                     200,
                     json={
                         "choices": [
@@ -331,12 +330,12 @@ async def test_direct_model_gateway_invoke_stream_and_error_paths() -> None:
                 )
                 + "data: [DONE]\n\n"
             )
-            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+            return httpx2.Response(200, text=sse, headers={"content-type": "text/event-stream"})
 
         if url.endswith("/v1/messages"):
             assert request.headers["x-api-key"] == "ant-ephemeral"
             if not is_stream:
-                return httpx.Response(
+                return httpx2.Response(
                     200,
                     json={
                         "content": [
@@ -395,13 +394,13 @@ async def test_direct_model_gateway_invoke_stream_and_error_paths() -> None:
                 ("message_stop", {"type": "message_stop"}),
             )
             sse = "".join(f"event: {name}\ndata: {json.dumps(ev)}\n\n" for name, ev in ant_events)
-            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+            return httpx2.Response(200, text=sse, headers={"content-type": "text/event-stream"})
 
         if ":generateContent" in url or ":streamGenerateContent" in url:
             assert request.headers["x-goog-api-key"] == "gem-ephemeral"
             assert "gem-ephemeral" not in url
             if not is_stream:
-                return httpx.Response(
+                return httpx2.Response(
                     200,
                     json={
                         "candidates": [
@@ -467,11 +466,11 @@ async def test_direct_model_gateway_invoke_stream_and_error_paths() -> None:
                 },
             }
             sse = f"data: {json.dumps(gem_event_1)}\n\ndata: {json.dumps(gem_event_2)}\n\n"
-            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+            return httpx2.Response(200, text=sse, headers={"content-type": "text/event-stream"})
 
         raise AssertionError(f"Unexpected URL: {url}")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         gw = DirectModelGateway(client=client)
 
         # OpenAI-compatible with nested credentials={"provider": {"api_key": ...}}
@@ -598,7 +597,7 @@ async def test_direct_model_gateway_invoke_stream_and_error_paths() -> None:
                 credentials={"api_key": "k"},
                 payload={},
             )
-        with pytest.raises(httpx.HTTPStatusError):
+        with pytest.raises(httpx2.HTTPStatusError):
             await gw.invoke(
                 provider_config={"type": "openai", "base_url": "https://vllm.local/fail"},
                 credentials={"api_key": "oa-ephemeral"},
@@ -797,7 +796,7 @@ async def test_s3_artifact_store_independent_sigv4_vectors_multi_prefix_purge_an
         == "fd3a1e7b82ef496ff9370cc4103210d716d95e38e7e18a32deba0aacdc0b4317"
     )
 
-    # 3. Standard-port :443 endpoint omits :443 in signed host to match httpx wire Host header
+    # 3. Standard-port :443 endpoint omits :443 in signed host to match httpx2 wire Host header
     std443_store = S3ArtifactStore(
         bucket="kaly-test",
         region="us-east-1",
@@ -812,7 +811,7 @@ async def test_s3_artifact_store_independent_sigv4_vectors_multi_prefix_purge_an
         query_params={"list-type": "2", "prefix": "artifacts/ns_a/"},
         now=fixed_now,
     )
-    wire_req = httpx.Request("GET", std_url, headers=std_headers)
+    wire_req = httpx2.Request("GET", std_url, headers=std_headers)
     assert wire_req.headers["host"] == "s3.example.com"
     assert (
         "Signature=d68119e69426893a73201c48df830b18a26e31a9254dd1830ad5cbb97acb11fd"
@@ -822,7 +821,7 @@ async def test_s3_artifact_store_independent_sigv4_vectors_multi_prefix_purge_an
     # 4. Custom port :9000 + multi-segment prefix ("org/artifacts") purge, lookup & bounded cache
     deleted_paths: list[str] = []
 
-    def s3_handler(request: httpx.Request) -> httpx.Response:
+    def s3_handler(request: httpx2.Request) -> httpx2.Response:
         assert request.headers["authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKIAUNIT/")
         assert "x-amz-date" in request.headers
         assert "x-amz-content-sha256" in request.headers
@@ -832,7 +831,7 @@ async def test_s3_artifact_store_independent_sigv4_vectors_multi_prefix_purge_an
             prefix = params.get("prefix", "")
             token = params.get("continuation-token")
             if prefix == "org/artifacts/ns_empty/":
-                return httpx.Response(
+                return httpx2.Response(
                     200,
                     text=(
                         '<?xml version="1.0" encoding="UTF-8"?>'
@@ -841,7 +840,7 @@ async def test_s3_artifact_store_independent_sigv4_vectors_multi_prefix_purge_an
                     ),
                 )
             if prefix == "org/artifacts/ns_a/":
-                return httpx.Response(
+                return httpx2.Response(
                     200,
                     text=(
                         '<?xml version="1.0" encoding="UTF-8"?>'
@@ -854,7 +853,7 @@ async def test_s3_artifact_store_independent_sigv4_vectors_multi_prefix_purge_an
                     ),
                 )
             if prefix == "org/artifacts/ns_purge/":
-                return httpx.Response(
+                return httpx2.Response(
                     200,
                     text=(
                         '<?xml version="1.0" encoding="UTF-8"?>'
@@ -865,7 +864,7 @@ async def test_s3_artifact_store_independent_sigv4_vectors_multi_prefix_purge_an
                     ),
                 )
             if token is None:
-                return httpx.Response(
+                return httpx2.Response(
                     200,
                     text=(
                         '<?xml version="1.0" encoding="UTF-8"?>'
@@ -877,7 +876,7 @@ async def test_s3_artifact_store_independent_sigv4_vectors_multi_prefix_purge_an
                         "</ListBucketResult>"
                     ),
                 )
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 text=(
                     '<?xml version="1.0" encoding="UTF-8"?>'
@@ -890,11 +889,11 @@ async def test_s3_artifact_store_independent_sigv4_vectors_multi_prefix_purge_an
 
         if request.method == "DELETE":
             deleted_paths.append(request.url.path)
-            return httpx.Response(204)
+            return httpx2.Response(204)
 
         raise AssertionError(f"Unexpected S3 request: {request.method} {request.url}")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(s3_handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(s3_handler)) as client:
         # Custom port :9000 exact presign vector
         minio_single = S3ArtifactStore(
             bucket="kaly-test",
@@ -1018,7 +1017,7 @@ async def test_s3_delete_blob_and_delete_artifact_blob_plumbing() -> None:
     list_prefixes: list[str] = []
     deleted_keys: list[str] = []
 
-    def _handler(request: httpx.Request) -> httpx.Response:
+    def _handler(request: httpx2.Request) -> httpx2.Response:
         if request.method == "GET" and request.url.params.get("list-type") == "2":
             pref = request.url.params.get("prefix", "")
             list_prefixes.append(pref)
@@ -1027,7 +1026,7 @@ async def test_s3_delete_blob_and_delete_artifact_blob_plumbing() -> None:
                 for k in sorted(s3_objects)
                 if k.startswith(pref)
             )
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 text=f"<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>",
             )
@@ -1035,10 +1034,10 @@ async def test_s3_delete_blob_and_delete_artifact_blob_plumbing() -> None:
             key = request.url.path.removeprefix("/kaly-del/")
             deleted_keys.append(key)
             s3_objects.discard(key)
-            return httpx.Response(204)
-        return httpx.Response(404)
+            return httpx2.Response(204)
+        return httpx2.Response(404)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(_handler)) as client:
         store = S3ArtifactStore(
             bucket="kaly-del",
             region="us-east-1",
@@ -1155,13 +1154,13 @@ async def test_webhook_sink_delivery_and_otel_telemetry_sink_observability(
     await noop_sink.close()
 
     # 2. Configured WebhookActorCallbackSink delivers signed payload via CallbackDispatcher
-    received_reqs: list[httpx.Request] = []
+    received_reqs: list[httpx2.Request] = []
 
-    def wh_handler(request: httpx.Request) -> httpx.Response:
+    def wh_handler(request: httpx2.Request) -> httpx2.Response:
         received_reqs.append(request)
-        return httpx.Response(200, request=request)
+        return httpx2.Response(200, request=request)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(wh_handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(wh_handler)) as client:
         dispatcher = CallbackDispatcher(
             webhook_url="https://hooks.example.test/actor",
             secret="whsec_sink",
@@ -1265,36 +1264,73 @@ async def test_webhook_sink_delivery_and_otel_telemetry_sink_observability(
     telemetry.shutdown()
 
 
-def test_kapy_integration_structural_and_runtime_compatibility() -> None:
-    """Ensure packages/kapy_integration imports and constructs IntegrationAdapter cleanly."""
-    kapy_src = str(Path(__file__).resolve().parents[4] / "packages" / "kapy_integration" / "src")
-    added = False
-    if kapy_src not in sys.path:
-        sys.path.insert(0, kapy_src)
-        added = True
+@pytest.mark.asyncio
+async def test_http_admission_provider_admit_denied_and_transient() -> None:
+    """Verify config-driven HttpAdmissionProvider (D9) handles 200, 403, and 503."""
+    from kaly.spi.protocols import AdmissionDeniedError, AdmissionRequest, AdmissionTransientError
+    from kaly.spi.standalone import HttpAdmissionProvider
+
+    seen_headers: list[dict[str, str]] = []
+
+    def _handler(request: httpx2.Request) -> httpx2.Response:
+        seen_headers.append(dict(request.headers))
+        body = json.loads(request.content)
+        pid = body.get("profile_id")
+        if pid == "denied":
+            return httpx2.Response(403, json={"reason": "revoked_profile"})
+        if pid == "down":
+            return httpx2.Response(503, headers={"Retry-After": "4"}, json={"reason": "busy"})
+        return httpx2.Response(
+            200,
+            json={
+                "config_hash": "cfg_v1",
+                "runtime_config": {"model": "gpt-4o-mini"},
+                "ephemeral_credentials": {"api_key": "ephemeral-secret"},
+                "expires_at_epoch": 9999999999.0,
+            },
+        )
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(_handler))
+    provider = HttpAdmissionProvider(
+        admission_url="http://host.local/internal/kaly/wake-admission",
+        admission_token="adm-tok-1",
+        client=client,
+    )
     try:
-        kapy_adapter = load_integration("kapy_integration.adapter:build_adapter")
-        assert isinstance(kapy_adapter, IntegrationAdapter)
-        assert kapy_adapter.name == "kapy"
-        assert kapy_adapter.host_asgi_app is None
-        assert isinstance(kapy_adapter.admission, AdmissionProvider)
-        assert isinstance(kapy_adapter.model_gateway, ModelGateway)
-        assert isinstance(kapy_adapter.artifact_store, ArtifactStore)
-        assert isinstance(kapy_adapter.actor_callbacks, ActorCallbackSink)
-        assert isinstance(kapy_adapter.telemetry, TelemetrySink)
+        res = await provider.admit(
+            AdmissionRequest(resource_group_id="rg_1", thread_id="th_1", profile_id="ok")
+        )
+        assert res.config_hash == "cfg_v1"
+        assert res.runtime_config["model"] == "gpt-4o-mini"
+        assert res.ephemeral_credentials["api_key"] == "ephemeral-secret"
+        assert seen_headers[0]["x-kaly-admission-token"] == "adm-tok-1"
+        assert seen_headers[0]["authorization"] == "Bearer adm-tok-1"
+
+        with pytest.raises(AdmissionDeniedError) as denied_err:
+            await provider.admit(
+                AdmissionRequest(resource_group_id="rg_1", thread_id="th_1", profile_id="denied")
+            )
+        assert denied_err.value.status_code == 403
+        assert denied_err.value.reason == "revoked_profile"
+
+        with pytest.raises(AdmissionTransientError) as trans_err:
+            await provider.admit(
+                AdmissionRequest(resource_group_id="rg_1", thread_id="th_1", profile_id="down")
+            )
+        assert trans_err.value.status_code == 503
+        assert trans_err.value.retry_after_seconds == 4.0
     finally:
-        if added and kapy_src in sys.path:
-            sys.path.remove(kapy_src)
+        await client.aclose()
 
 
 @pytest.mark.asyncio
 async def test_direct_model_gateway_preserves_thinking_signatures_and_empty_text_parts() -> None:
     """Verify thinking/signature extraction across OpenAI, Anthropic, and Gemini."""
 
-    def _handler(request: httpx.Request) -> httpx.Response:
+    def _handler(request: httpx2.Request) -> httpx2.Response:
         url = str(request.url)
         if url.endswith("/chat/completions"):
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "choices": [
@@ -1323,8 +1359,8 @@ async def test_direct_model_gateway_preserves_thinking_signatures_and_empty_text
                     'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
                     '"usage":{"output_tokens":9}}\n\n'
                 )
-                return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
-            return httpx.Response(
+                return httpx2.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+            return httpx2.Response(
                 200,
                 json={
                     "content": [
@@ -1349,9 +1385,9 @@ async def test_direct_model_gateway_preserves_thinking_signatures_and_empty_text
                 '"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":6,'
                 '"totalTokenCount":11}}\n\n'
             )
-            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+            return httpx2.Response(200, text=sse, headers={"content-type": "text/event-stream"})
         if "generateContent" in url:
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     "candidates": [
@@ -1373,9 +1409,9 @@ async def test_direct_model_gateway_preserves_thinking_signatures_and_empty_text
                     },
                 },
             )
-        return httpx.Response(404)
+        return httpx2.Response(404)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(_handler)) as client:
         gw = DirectModelGateway(client=client)
 
         oai_inv = await gw.invoke(

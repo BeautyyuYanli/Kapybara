@@ -1,10 +1,9 @@
 /**
- * Vue Router configuration for Kapy's SPA views:
- * - `/` -> redirects to `/channels`
- * - `/channels/:channelId?` -> `ChannelsView`
- * - `/channels/:channelId/machines` -> `MachinesPanel`
+ * Vue Router configuration for Kapy's productized SPA views (Design 02 §2):
+ * - `/` -> redirects to `/rooms`
+ * - `/rooms/:roomId?` -> `RoomsView`
+ * - `/rooms/:roomId/machines` -> `MachinesPanel`
  * - `/settings` -> `SettingsView`
- * - `/:pathMatch(.*)*` -> catch-all fallback redirect to `/channels`
  */
 
 import {
@@ -14,23 +13,23 @@ import {
   type RouterHistory,
   type RouteRecordRaw,
 } from "vue-router";
-import ChannelsView from "./views/ChannelsView.vue";
 import MachinesPanel from "./views/MachinesPanel.vue";
+import RoomsView from "./views/RoomsView.vue";
 import SettingsView from "./views/SettingsView.vue";
 
 export const routes: RouteRecordRaw[] = [
   {
     path: "/",
-    redirect: "/channels",
+    redirect: "/rooms",
   },
   {
-    path: "/channels/:channelId?",
-    name: "channels",
-    component: ChannelsView,
+    path: "/rooms/:roomId?",
+    name: "rooms",
+    component: RoomsView,
   },
   {
-    path: "/channels/:channelId/machines",
-    name: "channel-machines",
+    path: "/rooms/:roomId/machines",
+    name: "room-machines",
     component: MachinesPanel,
   },
   {
@@ -40,11 +39,10 @@ export const routes: RouteRecordRaw[] = [
   },
   {
     path: "/:pathMatch(.*)*",
-    redirect: "/channels",
+    redirect: "/rooms",
   },
 ];
 
-/** Create a router instance; tests may pass `createMemoryHistory()`. */
 export function createKapyRouter(history?: RouterHistory): Router {
   return createRouter({
     history: history ?? createWebHistory(),

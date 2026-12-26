@@ -1,9 +1,10 @@
 """Outbound SPI Protocols, errors, streaming chunks, and adapter bundle for Kaly.
 
-External integration packages (such as ``packages/kapy_integration``) implement
-these structural ``Protocol`` interfaces and register a zero-arg factory under
-the ``kaly.integrations`` entry point group so Kaly selects an
-integration purely via startup configuration (``KALY_INTEGRATION``).
+Optional Python integration packages implement these structural ``Protocol``
+interfaces and register a zero-arg factory under the ``kaly.integrations``
+entry point group so Kaly selects an override via ``KALY_INTEGRATION``.
+By default Kaly uses config-driven built-in adapters (``KALY_ADMISSION_URL``
+and ``KALY_CALLBACK_URL``) with zero custom package required (D9).
 
 All additions preserve backwards compatibility with existing structural
 implementers and callers constructing ``AdmissionRequest`` or

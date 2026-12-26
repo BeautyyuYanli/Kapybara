@@ -45,30 +45,20 @@ from pathlib import Path
 from typing import Any, Literal
 
 import anyio
-import httpx
+import httpx2
 
 from kaly.spi.plumbing import ManagedAsyncClient, read_artifact_blob, write_artifact_blob
 from kaly.spi.protocols import ArtifactStore
 
-from ._opensol_daemon import (
-    ManagedDaemon,
-    ManagedSshForward,
-    create_local_layout_sync,
-    endpoint_dial_fingerprint,
-    ensure_local_daemon,
-    ensure_ssh_forward,
-    format_endpoint_template,
-    remove_local_dirs_sync,
-    sanitize_content_disposition_filename,
-    terminate_process_group,
-)
 from ._opensol_ops import (
     DEFAULT_MAX_ARCHIVE_BYTES,
     collect_async_stream,
+    create_local_layout_sync,
     extra_exclude_prefixes,
     iter_bytes_chunks,
     match_error_class,
     normalize_command,
+    remove_local_dirs_sync,
     resolve_workspace_root,
     run_process_operation,
     run_transfer_download_file,
@@ -77,15 +67,11 @@ from ._opensol_ops import (
 )
 from .backend import (
     CAPABILITY_OVERRIDE_UNSET,
-    ControlEndpoint,
-    DaemonDialConfig,
-    DaemonDialMode,
     ExecResult,
     ForkFidelity,
     ForkResult,
     LogicalSnapshotResult,
     MachineBackendProfile,
-    MachineBusyError,
     MachineCapabilities,
     MachineConfigError,
     MachineCreateSpec,
@@ -100,7 +86,6 @@ from .backend import (
     RequestedForkFidelity,
     project_machine_capabilities,
 )
-from .daemon_client import DaemonCapabilities, MachineDaemonClient
 from .snapshots import (
     PortableSnapshotBackend,
     copy_directory_sanitized_sync,
@@ -270,7 +255,7 @@ class OpenSolMachineRuntime:
     - Pooled ``opensol.AsyncBackend`` handles keyed by
       ``(profile_id, credential_fingerprint)`` with explicit eviction on
       credential rotation or ``POST /v3/revocations``.
-    - Locally managed Tier-2 daemon subprocesses for ``daemon_dial.mode == "local_uds"``.
+    - ``local`` managed workspace directory layouts under ``local_root``.
     - Optional ``PortableSnapshotBackend`` & ``ArtifactStore`` for filesystem-only
       snapshots and OpenSOL O4 ``Connection.transfer`` <-> ``ArtifactStore`` bridging.
     """
@@ -284,11 +269,8 @@ class OpenSolMachineRuntime:
         artifact_store: ArtifactStore | None = None,
         readiness_poll_interval: float = 0.25,
         default_lease_keepalive_interval: float = 60.0,
-        http_client: httpx.AsyncClient | None = None,
+        http_client: httpx2.AsyncClient | None = None,
         default_local_root: str | None = None,
-        default_oar_sessions_root: str | None = None,
-        default_daemon_binary: str = "kaly-machine",
-        default_daemon_args: tuple[str, ...] = (),
         on_lease_heartbeat: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._opensol_resolved: bool = opensol_module is not None
@@ -297,15 +279,12 @@ class OpenSolMachineRuntime:
         self._artifact_store = artifact_store
         self._readiness_poll_interval = max(0.01, readiness_poll_interval)
         self._default_lease_keepalive_interval = max(1.0, default_lease_keepalive_interval)
-        self._custom_http_client: httpx.AsyncClient | None = http_client
+        self._custom_http_client: httpx2.AsyncClient | None = http_client
         self._http = ManagedAsyncClient(
             client=http_client,
-            timeout=httpx.Timeout(120.0, connect=10.0),
+            timeout=httpx2.Timeout(120.0, connect=10.0),
         )
         self._default_local_root = default_local_root
-        self._default_oar_sessions_root = default_oar_sessions_root
-        self._default_daemon_binary = default_daemon_binary.strip() or "kaly-machine"
-        self._default_daemon_args = tuple(default_daemon_args)
         self._on_lease_heartbeat = on_lease_heartbeat
 
         self._profiles_by_id: dict[str, MachineBackendProfile] = {}
@@ -317,7 +296,6 @@ class OpenSolMachineRuntime:
         self._boot_default_backends: set[str] = set()
         self._shared_profile_ids: set[str] = set()
         self._shared_default_backends: set[str] = set()
-        self._daemon_caps_by_machine: dict[str, tuple[DaemonCapabilities, str, str]] = {}
         self._process_pty_gen: int = 0
         self._process_pty_by_key: dict[tuple[str, str], tuple[bool, int]] = {}
         self._process_pty_mut_gen_by_key: dict[tuple[str, str], int] = {}
@@ -333,9 +311,6 @@ class OpenSolMachineRuntime:
         # Pooled AsyncBackend handles keyed by (profile_id, credential_fingerprint).
         self._backend_pool: dict[tuple[str, str], _PooledBackendEntry] = {}
         self._active_leases_by_machine: dict[str, int] = {}
-        self._daemon_lock = asyncio.Lock()
-        self._daemon_procs: dict[str, ManagedDaemon] = {}
-        self._ssh_forward_procs: dict[str, ManagedSshForward] = {}
 
     # ------------------------------------------------------------------
     # OpenSOL Discovery & Capability Introspection (O3)
@@ -398,7 +373,7 @@ class OpenSolMachineRuntime:
         if boot_registered:
             self._boot_profile_ids.add(profile.profile_id)
             # Update the boot snapshot BEFORE evicting old_fp so stale per-machine bindings
-            # carrying old credentials or old daemon_dial are no longer treated as boot matches.
+            # carrying old credentials are no longer treated as boot matches.
             self._boot_profile_fingerprints[profile.profile_id] = new_boot_fp
         elif profile.profile_id in self._boot_profile_ids:
             # Non-boot replacement demotes a previously boot-registered profile_id so it is
@@ -419,11 +394,6 @@ class OpenSolMachineRuntime:
         existing_changed = (
             existing is not None and _boot_profile_fingerprint(existing) != new_boot_fp
         )
-        default_changed = default_for_backend and (
-            prev_default is None
-            or prev_default.profile_id != profile.profile_id
-            or _boot_profile_fingerprint(prev_default) != new_boot_fp
-        )
         if existing is not None:
             old_fp = _credential_fingerprint(existing)
             if old_fp != new_fp:
@@ -434,23 +404,13 @@ class OpenSolMachineRuntime:
             if existing_changed:
                 old_boot_fp = _boot_profile_fingerprint(existing)
                 for mid, bound_prof in list(self._profiles_by_machine.items()):
-                    if bound_prof.profile_id == existing.profile_id and (
-                        _boot_profile_fingerprint(bound_prof) == old_boot_fp
-                        or (
-                            existing.daemon_dial != profile.daemon_dial
-                            and bound_prof.daemon_dial == existing.daemon_dial
-                            and _credential_fingerprint(bound_prof) == old_fp
-                        )
+                    if (
+                        bound_prof.profile_id == existing.profile_id
+                        and _boot_profile_fingerprint(bound_prof) == old_boot_fp
+                        and _credential_fingerprint(bound_prof) == old_fp
+                        and old_fp == new_fp
                     ):
-                        self._daemon_caps_by_machine.pop(mid, None)
-                        if _credential_fingerprint(bound_prof) == old_fp and old_fp == new_fp:
-                            self._profiles_by_machine[mid] = profile
-        if existing_changed or default_changed:
-            # Invalidate cached daemon caps for unbound machines resolved through shared/default
-            # profiles whenever the shared profile or backend default changes.
-            for mid in list(self._daemon_caps_by_machine):
-                if mid not in self._profiles_by_machine:
-                    self._daemon_caps_by_machine.pop(mid, None)
+                        self._profiles_by_machine[mid] = profile
 
     def _bump_process_pty_mut_gen(self, key: tuple[str, str]) -> int:
         self._process_pty_gen += 1
@@ -595,10 +555,6 @@ class OpenSolMachineRuntime:
                 namespace if namespace is not None else prev_ns,
                 resource_group_id if resource_group_id is not None else prev_rg,
             )
-        if existing is None or _boot_profile_fingerprint(existing) != _boot_profile_fingerprint(
-            profile
-        ):
-            self._daemon_caps_by_machine.pop(machine_id, None)
         if existing is not None and (
             existing.profile_id,
             _credential_fingerprint(existing),
@@ -634,7 +590,6 @@ class OpenSolMachineRuntime:
         if not has_scope_filter:
             count = len(self._backend_pool)
             self._backend_pool.clear()
-            self._daemon_caps_by_machine.clear()
             if not preserve_gc_profiles:
                 for mid in [
                     k
@@ -714,30 +669,12 @@ class OpenSolMachineRuntime:
             if self._backend_pool.pop(key, None) is not None:
                 evicted += 1
 
-        # Invalidate cached remote daemon capabilities for all affected machines, explicitly
-        # named machine_ids, and unbound machines resolved through shared/default profiles
-        # (all unbound machines on direct profile/fingerprint eviction, or matching-tenant
-        # unbound machines on namespace/RG eviction).
-        for mid in affected_mids | mid_set:
-            self._daemon_caps_by_machine.pop(mid, None)
-        for mid in list(self._daemon_caps_by_machine):
-            if mid not in self._profiles_by_machine:
-                if not has_tenant_scope:
-                    self._daemon_caps_by_machine.pop(mid, None)
-                else:
-                    m_ns, m_rg = self._machine_scope.get(mid, (None, None))
-                    if (m_rg is not None and m_rg in rg_set) or (
-                        namespace is not None and m_ns == namespace
-                    ):
-                        self._daemon_caps_by_machine.pop(mid, None)
-
         if not preserve_gc_profiles:
             for mid in affected_mids:
                 prof = self._profiles_by_machine.get(mid)
                 if prof is not None and not self._is_boot_profile_match(prof):
                     self._profiles_by_machine.pop(mid, None)
                     self._machine_scope.pop(mid, None)
-                    self._daemon_caps_by_machine.pop(mid, None)
             # Scoped tenant revocations preserve explicitly registered shared/default profiles;
             # direct profile_id/fingerprint evictions drop non-boot shared/default profiles unless
             # the exact (profile_id, fingerprint) credential pair is still bound to a machine.
@@ -889,23 +826,11 @@ class OpenSolMachineRuntime:
                 return prof
         if backend_type in self._default_profile_by_backend:
             return self._default_profile_by_backend[backend_type]
-        if backend_type == "local" and (
-            self._default_local_root
-            or self._default_oar_sessions_root
-            or self._default_daemon_binary != "kaly-machine"
-            or bool(self._default_daemon_args)
-        ):
+        if backend_type == "local" and self._default_local_root:
             return MachineBackendProfile(
                 profile_id=profile_id or "local-default",
                 backend="local",
                 ownership_mode=ownership_mode or "managed",
-                daemon_dial=DaemonDialConfig(
-                    mode="local_uds",
-                    port=None,
-                    daemon_binary=self._default_daemon_binary,
-                    daemon_args=self._default_daemon_args,
-                    oar_sessions_root=self._default_oar_sessions_root,
-                ),
                 local_root=self._default_local_root,
             )
         return MachineBackendProfile(
@@ -1117,11 +1042,6 @@ class OpenSolMachineRuntime:
             backend_type, profile=resolved
         )
         eff_ownership = ownership_mode or resolved.ownership_mode
-        resolved_fp = _boot_profile_fingerprint(resolved)
-        cached_dc = self._daemon_caps_by_machine.get(machine_id) if machine_id else None
-        daemon_caps_obj = (
-            cached_dc[0] if cached_dc is not None and cached_dc[2] == resolved_fp else None
-        )
         is_local_managed = self._is_local_managed_host(full_caps, resolved, eff_ownership)
         return project_machine_capabilities(
             full_caps,
@@ -1129,7 +1049,6 @@ class OpenSolMachineRuntime:
             ownership_mode=eff_ownership,
             connection_caps_override=conn_override,
             process_manager_caps_override=pm_override,
-            daemon_caps=daemon_caps_obj.to_dict() if daemon_caps_obj is not None else None,
             local_workspace_managed=is_local_managed,
         )
 
@@ -1151,14 +1070,14 @@ class OpenSolMachineRuntime:
         Pure capability/config predicate (zero vendor name checks):
         - ``ownership_mode == "managed"``
         - ``backend.sandboxes is None`` (no Layer-1 sandbox manager)
-        - Local host signal: ``profile.local_root`` set, OR ``daemon_dial.mode == "local_uds"``,
+        - Local host signal: ``profile.local_root`` set,
           OR OpenSOL ``connection.cancellation == "request_target_termination"`` (direct OS child).
         """
         if ownership_mode != "managed":
             return False
         if OpenSolMachineRuntime._has_sandbox_manager(full_caps):
             return False
-        if profile.local_root or profile.daemon_dial.mode == "local_uds":
+        if profile.local_root:
             return True
         conn_caps = full_caps.get("connection")
         if isinstance(conn_caps, Mapping):
@@ -1677,15 +1596,10 @@ class OpenSolMachineRuntime:
                 ownership_mode=handle.ownership_mode,
             )
 
-        if (
-            handle.ownership_mode == "attached"
-            and not has_sandboxes
-            and connection is None
-            and resolved.daemon_dial.mode == "none"
-        ):
+        if handle.ownership_mode == "attached" and not has_sandboxes and connection is None:
             raise MachineUnavailableError(
-                f"Attached machine '{handle.machine_id}' ({handle.backend_type}) has neither "
-                "a usable Connection nor a configured daemon dial mode",
+                f"Attached machine '{handle.machine_id}' ({handle.backend_type}) "
+                "has no usable Connection",
                 details={"machine_id": handle.machine_id, "backend_type": handle.backend_type},
             )
 
@@ -1700,18 +1614,12 @@ class OpenSolMachineRuntime:
                 ownership_mode=handle.ownership_mode,
             )
 
-        resolved_fp = _boot_profile_fingerprint(resolved)
-        cached_dc = self._daemon_caps_by_machine.get(handle.machine_id)
-        daemon_caps_obj = (
-            cached_dc[0] if cached_dc is not None and cached_dc[2] == resolved_fp else None
-        )
         caps = project_machine_capabilities(
             entry.full_capabilities,
             profile=resolved,
             ownership_mode=handle.ownership_mode,
             connection_caps_override=entry.connection_caps,
             process_manager_caps_override=entry.pm_caps,
-            daemon_caps=daemon_caps_obj.to_dict() if daemon_caps_obj is not None else None,
             local_workspace_managed=local_managed,
         )
 
@@ -1976,7 +1884,6 @@ class OpenSolMachineRuntime:
                 resolved.opensol_config.get("destination")
                 or resolved.opensol_config.get("endpoint")
                 or resolved.opensol_config.get("base_url")
-                or resolved.daemon_dial.endpoint_template
             )
             sandbox_id = (
                 str(spec.sandbox_spec["sandbox_id"])
@@ -2076,7 +1983,6 @@ class OpenSolMachineRuntime:
             layout = await anyio.to_thread.run_sync(
                 create_local_layout_sync,
                 resolved.local_root or self._default_local_root,
-                resolved.daemon_dial.oar_sessions_root or self._default_oar_sessions_root,
                 spec.namespace,
                 spec.machine_id,
             )
@@ -2479,7 +2385,6 @@ class OpenSolMachineRuntime:
     def _clear_machine_runtime_state(self, machine_id: str) -> None:
         self._profiles_by_machine.pop(machine_id, None)
         self._machine_scope.pop(machine_id, None)
-        self._daemon_caps_by_machine.pop(machine_id, None)
         for key in [k for k in self._process_pty_by_key if k[0] == machine_id]:
             self._process_pty_by_key.pop(key, None)
         for key in [k for k in self._process_pty_mut_gen_by_key if k[0] == machine_id]:
@@ -2488,7 +2393,6 @@ class OpenSolMachineRuntime:
     async def detach(self, handle: MachineHandle) -> None:
         """Detach an ``attached`` Machine without destroying the external physical host."""
         bound = self._profiles_by_machine.get(handle.machine_id)
-        await self._stop_managed_daemon(handle.machine_id)
         self._clear_machine_runtime_state(handle.machine_id)
         if bound is not None:
             self._evict_orphaned_pool_entry(bound)
@@ -2500,7 +2404,6 @@ class OpenSolMachineRuntime:
             return
 
         bound = self._profiles_by_machine.get(handle.machine_id)
-        await self._stop_managed_daemon(handle.machine_id)
         if handle.local_layout:
             await anyio.to_thread.run_sync(remove_local_dirs_sync, handle.local_layout)
             self._clear_machine_runtime_state(handle.machine_id)
@@ -2588,272 +2491,6 @@ class OpenSolMachineRuntime:
             ) from exc
 
     # ------------------------------------------------------------------
-    # Tier-2 Guest Daemon Dialing (Capability-Driven, Zero Landlock)
-    # ------------------------------------------------------------------
-
-    async def get_control_endpoint(
-        self,
-        handle: MachineHandle,
-        *,
-        dial_mode: DaemonDialMode | None = None,
-        profile: MachineBackendProfile | None = None,
-    ) -> ControlEndpoint:
-        """Resolve (or lazily bootstrap) the Tier-2 Go daemon Forward Control Plane endpoint."""
-        resolved = self._resolve_profile(
-            handle.backend_type,
-            machine_id=handle.machine_id,
-            profile_id=handle.profile_id,
-            explicit=profile,
-            ownership_mode=handle.ownership_mode,
-        )
-        dial = resolved.daemon_dial
-        mode: DaemonDialMode = dial_mode if dial_mode is not None else dial.mode
-        resolved_fp = _boot_profile_fingerprint(resolved)
-
-        # Ad-hoc profile=/dial_mode= overrides must never pollute the machine's cached daemon caps
-        # (internal callers passing profile=resolved matching base_resolved cache normally).
-        is_override = False
-        if profile is not None or dial_mode is not None:
-            try:
-                base_resolved = self._resolve_profile(
-                    handle.backend_type,
-                    machine_id=handle.machine_id,
-                    profile_id=handle.profile_id,
-                    explicit=None,
-                    ownership_mode=handle.ownership_mode,
-                )
-            except MachineConfigError:
-                base_resolved = None
-            if base_resolved is not None and (
-                resolved_fp != _boot_profile_fingerprint(base_resolved)
-                or mode != base_resolved.daemon_dial.mode
-            ):
-                is_override = True
-        persist_cache = not is_override
-
-        if mode == "none":
-            raise MachineConfigError(
-                f"Machine '{handle.machine_id}' has daemon_dial.mode='none'",
-                details={"machine_id": handle.machine_id, "dial_mode": "none"},
-            )
-
-        if mode == "local_uds":
-            ep = await self._ensure_local_daemon(
-                handle, resolved, profile_fp=resolved_fp, persist_cache=persist_cache
-            )
-            if persist_cache:
-                self._machine_scope.setdefault(
-                    handle.machine_id, (handle.namespace, handle.resource_group_id)
-                )
-            return ep
-
-        token = dial.control_token
-        if not token:
-            raise MachineConfigError(
-                f"Remote daemon dial mode '{mode}' requires daemon_dial.control_token",
-                details={"machine_id": handle.machine_id, "dial_mode": mode},
-            )
-
-        if mode == "opensol_expose":
-            async with await self.acquire(
-                handle, enable_keepalive=False, profile=resolved
-            ) as lease:
-                if lease.sandbox is None or not lease.capabilities.supports_port_exposure:
-                    raise MachineUnsupportedError(
-                        f"Backend '{handle.backend_type}' does not support OpenSOL O2 expose_port",
-                        details={
-                            "machine_id": handle.machine_id,
-                            "backend_type": handle.backend_type,
-                        },
-                    )
-                opensol_mod = self._require_opensol()
-                try:
-                    exposed = await lease.sandbox.expose_port(dial.effective_remote_port)
-                except Exception as exc:
-                    raise self._map_opensol_error(
-                        exc,
-                        opensol_mod,
-                        operation="expose_port",
-                        backend_type=handle.backend_type,
-                        machine_id=handle.machine_id,
-                        ownership_mode=handle.ownership_mode,
-                    ) from exc
-            merged_headers = dict(dial.extra_headers)
-            raw_exp_headers = getattr(exposed, "headers", None)
-            if isinstance(raw_exp_headers, Mapping):
-                merged_headers.update({str(k): str(v) for k, v in raw_exp_headers.items()})
-            exposed_url = str(getattr(exposed, "url", "") or "").strip().rstrip("/")
-            if not exposed_url:
-                raise MachineUnavailableError(
-                    f"OpenSOL expose_port returned an empty URL for machine '{handle.machine_id}'",
-                    details={"machine_id": handle.machine_id, "dial_mode": "opensol_expose"},
-                )
-            endpoint = ControlEndpoint(
-                control_url=exposed_url,
-                control_token=token,
-                dial_mode="opensol_expose",
-                extra_headers=merged_headers,
-                tls_ca=getattr(exposed, "tls_ca", None) or dial.tls_ca,
-            )
-            await self._probe_remote_daemon_capabilities(
-                handle.machine_id, endpoint, profile_fp=resolved_fp, persist_cache=persist_cache
-            )
-            if persist_cache:
-                self._machine_scope.setdefault(
-                    handle.machine_id, (handle.namespace, handle.resource_group_id)
-                )
-            return endpoint
-
-        if mode == "direct_http":
-            if handle.ownership_mode == "managed":
-                async with await self.acquire(
-                    handle, enable_keepalive=False, profile=resolved
-                ):
-                    pass
-            url = self._format_endpoint_template(dial, handle)
-            endpoint = ControlEndpoint(
-                control_url=url,
-                control_token=token,
-                dial_mode="direct_http",
-                extra_headers=dict(dial.extra_headers),
-                tls_ca=dial.tls_ca,
-            )
-            await self._probe_remote_daemon_capabilities(
-                handle.machine_id, endpoint, profile_fp=resolved_fp, persist_cache=persist_cache
-            )
-            if persist_cache:
-                self._machine_scope.setdefault(
-                    handle.machine_id, (handle.namespace, handle.resource_group_id)
-                )
-            return endpoint
-
-        if mode == "ssh_forward":
-            if dial.endpoint_template:
-                url = self._format_endpoint_template(dial, handle)
-                endpoint = ControlEndpoint(
-                    control_url=url,
-                    control_token=token,
-                    dial_mode="ssh_forward",
-                    extra_headers=dict(dial.extra_headers),
-                    tls_ca=dial.tls_ca,
-                )
-                await self._probe_remote_daemon_capabilities(
-                    handle.machine_id, endpoint, profile_fp=resolved_fp, persist_cache=persist_cache
-                )
-                if persist_cache:
-                    self._machine_scope.setdefault(
-                        handle.machine_id, (handle.namespace, handle.resource_group_id)
-                    )
-                return endpoint
-            ep = await self._ensure_ssh_forward(
-                handle,
-                resolved,
-                token=token,
-                profile_fp=resolved_fp,
-                persist_cache=persist_cache,
-            )
-            if persist_cache:
-                self._machine_scope.setdefault(
-                    handle.machine_id, (handle.namespace, handle.resource_group_id)
-                )
-            return ep
-
-        raise MachineConfigError(f"Unsupported daemon_dial.mode: {mode!r}")
-
-    async def _probe_remote_daemon_capabilities(
-        self,
-        machine_id: str,
-        endpoint: ControlEndpoint,
-        *,
-        profile_fp: str,
-        persist_cache: bool = True,
-    ) -> DaemonCapabilities:
-        """Introspect remote guest ``GET /v1/capabilities`` (Bearer-authenticated) and cache."""
-        ep_fp = endpoint_dial_fingerprint(endpoint)
-        if persist_cache:
-            cached = self._daemon_caps_by_machine.get(machine_id)
-            if cached is not None and cached[1] == ep_fp and cached[2] == profile_fp:
-                return cached[0]
-        try:
-            async with MachineDaemonClient(
-                endpoint,
-                client=self._custom_http_client,
-                timeout_seconds=5.0,
-            ) as client:
-                caps = await client.get_capabilities()
-        except Exception as exc:
-            err_code = (
-                exc.code if isinstance(exc, MachineUnavailableError) else "machine_unavailable"
-            )
-            raise MachineUnavailableError(
-                f"Remote Machine daemon on {endpoint.control_url} failed /v1/capabilities "
-                f"handshake: {exc}",
-                code=err_code,
-                details={"machine_id": machine_id, "dial_mode": endpoint.dial_mode},
-            ) from exc
-        if persist_cache:
-            self._daemon_caps_by_machine[machine_id] = (caps, ep_fp, profile_fp)
-        return caps
-
-    async def _ensure_ssh_forward(
-        self,
-        handle: MachineHandle,
-        profile: MachineBackendProfile,
-        *,
-        token: str,
-        profile_fp: str,
-        persist_cache: bool = True,
-    ) -> ControlEndpoint:
-        """Start or reuse a hardened machine-scoped ``ssh -N -L`` local forwarder."""
-        return await ensure_ssh_forward(
-            handle=handle,
-            profile=profile,
-            token=token,
-            daemon_lock=self._daemon_lock,
-            ssh_forward_procs=self._ssh_forward_procs,
-            daemon_caps_by_machine=self._daemon_caps_by_machine,
-            http_client=self._custom_http_client,
-            profile_fp=profile_fp,
-            persist_cache=persist_cache,
-        )
-
-    @staticmethod
-    def _format_endpoint_template(dial: DaemonDialConfig, handle: MachineHandle) -> str:
-        return format_endpoint_template(dial, handle)
-
-    async def _ensure_local_daemon(
-        self,
-        handle: MachineHandle,
-        profile: MachineBackendProfile,
-        *,
-        profile_fp: str,
-        persist_cache: bool = True,
-    ) -> ControlEndpoint:
-        layout = await self._ensure_local_workspace_exists(handle)
-        return await ensure_local_daemon(
-            handle=handle,
-            profile=profile,
-            layout=layout,
-            default_daemon_binary=self._default_daemon_binary,
-            default_daemon_args=self._default_daemon_args,
-            default_oar_sessions_root=self._default_oar_sessions_root,
-            daemon_lock=self._daemon_lock,
-            daemon_procs=self._daemon_procs,
-            daemon_caps_by_machine=self._daemon_caps_by_machine,
-            profile_fp=profile_fp,
-            persist_cache=persist_cache,
-        )
-
-    async def _stop_managed_daemon(self, machine_id: str) -> None:
-        async with self._daemon_lock:
-            managed = self._daemon_procs.pop(machine_id, None)
-            ssh_fwd = self._ssh_forward_procs.pop(machine_id, None)
-        if managed is not None:
-            await terminate_process_group(managed.proc)
-        if ssh_fwd is not None:
-            await terminate_process_group(ssh_fwd.proc, stderr_task=ssh_fwd.stderr_task)
-
-    # ------------------------------------------------------------------
     # Unified Derivation: Live Fork & Pure Logical Snapshot (Overlay §4)
     # ------------------------------------------------------------------
 
@@ -2905,41 +2542,6 @@ class OpenSolMachineRuntime:
                 },
             )
         raise MachineConfigError(f"Invalid requested fidelity: {requested!r}")
-
-    async def _assert_daemon_idle_for_full_state_derivation(
-        self,
-        handle: MachineHandle,
-        profile: MachineBackendProfile,
-    ) -> None:
-        """Fail closed with ``409 machine_busy`` if active tunnels or OAR sessions exist."""
-        if profile.daemon_dial.mode == "none":
-            return
-        endpoint = await self.get_control_endpoint(handle, profile=profile)
-        async with MachineDaemonClient(endpoint, client=self._custom_http_client) as client:
-            state = await client.get_state()
-        if state.is_busy:
-            raise MachineBusyError(
-                f"Machine '{handle.machine_id}' has active tunnels ({state.active_tunnels}) or "
-                f"OAR sessions ({state.active_oar_sessions}); cannot execute memory_and_fs "
-                "derivation while busy",
-                details={
-                    "machine_id": handle.machine_id,
-                    "active_tunnels": state.active_tunnels,
-                    "active_oar_sessions": state.active_oar_sessions,
-                },
-            )
-
-    async def _reset_child_ephemeral_state(
-        self,
-        child_handle: MachineHandle,
-        profile: MachineBackendProfile,
-    ) -> None:
-        """Call ``POST /v1/reset-ephemeral`` on a derived child daemon."""
-        if profile.daemon_dial.mode == "none":
-            return
-        endpoint = await self.get_control_endpoint(child_handle, profile=profile)
-        async with MachineDaemonClient(endpoint, client=self._custom_http_client) as client:
-            await client.reset_ephemeral(purge_oar_session_dirs=True)
 
     async def fork_machine(
         self,
@@ -3016,9 +2618,6 @@ class OpenSolMachineRuntime:
         if actual_fidelity == "memory_and_fs" or (
             fork_caps is not None and not fork_caps.get("preserves_memory", False)
         ):
-            if actual_fidelity == "memory_and_fs":
-                await self._assert_daemon_idle_for_full_state_derivation(source_handle, resolved)
-
             async with await self.acquire(
                 source_handle, enable_keepalive=False, profile=resolved
             ) as lease:
@@ -3073,17 +2672,6 @@ class OpenSolMachineRuntime:
                 namespace=target_namespace,
                 resource_group_id=target_resource_group_id,
             )
-            # Enforce post-fork ephemeral hygiene on both memory_and_fs and native fs forks.
-            if resolved.daemon_dial.mode != "none":
-                try:
-                    await self._reset_child_ephemeral_state(child_handle, resolved)
-                except BaseException:
-                    try:
-                        await self.destroy(child_handle)
-                    finally:
-                        self._clear_machine_runtime_state(target_machine_id)
-                        self._evict_orphaned_pool_entry(resolved)
-                    raise
             return ForkResult(
                 handle=child_handle,
                 actual_fidelity=actual_fidelity,
@@ -3437,9 +3025,6 @@ class OpenSolMachineRuntime:
                     )
                     raise mapped from exc
 
-        if snapshot_fidelity == "memory_and_fs":
-            await self._reset_child_ephemeral_state(handle, profile)
-
     # ------------------------------------------------------------------
     # Layered File Transfer: OpenSOL O4 Connection.transfer (Overlay §2.1)
     # ------------------------------------------------------------------
@@ -3510,46 +3095,21 @@ class OpenSolMachineRuntime:
         return OpenSolBackendView(self, backend_type)
 
     async def aclose(self) -> None:
-        """Stop all locally managed daemons & SSH forwarders, clear pools, and close HTTP."""
-        async with self._daemon_lock:
-            daemons = list(self._daemon_procs.values())
-            self._daemon_procs.clear()
-            forwards = list(self._ssh_forward_procs.values())
-            self._ssh_forward_procs.clear()
-        cancelled: asyncio.CancelledError | None = None
-        try:
-            for managed in daemons:
-                try:
-                    await terminate_process_group(managed.proc)
-                except asyncio.CancelledError as exc:
-                    cancelled = exc
-            for fwd in forwards:
-                try:
-                    await terminate_process_group(fwd.proc, stderr_task=fwd.stderr_task)
-                except asyncio.CancelledError as exc:
-                    cancelled = exc
-        finally:
-            self._backend_pool.clear()
-            self._profiles_by_machine.clear()
-            self._machine_scope.clear()
-            self._profiles_by_id.clear()
-            self._default_profile_by_backend.clear()
-            self._boot_profile_ids.clear()
-            self._boot_profile_fingerprints.clear()
-            self._boot_default_backends.clear()
-            self._shared_profile_ids.clear()
-            self._shared_default_backends.clear()
-            self._daemon_caps_by_machine.clear()
-            self._process_pty_by_key.clear()
-            self._process_pty_mut_gen_by_key.clear()
-            self._active_leases_by_machine.clear()
-            try:
-                await self._http.aclose()
-            except asyncio.CancelledError as exc:
-                if cancelled is None:
-                    cancelled = exc
-        if cancelled is not None:
-            raise cancelled
+        """Clear pooled backends/bindings and close the shared HTTP client."""
+        self._backend_pool.clear()
+        self._profiles_by_machine.clear()
+        self._machine_scope.clear()
+        self._profiles_by_id.clear()
+        self._default_profile_by_backend.clear()
+        self._boot_profile_ids.clear()
+        self._boot_profile_fingerprints.clear()
+        self._boot_default_backends.clear()
+        self._shared_profile_ids.clear()
+        self._shared_default_backends.clear()
+        self._process_pty_by_key.clear()
+        self._process_pty_mut_gen_by_key.clear()
+        self._active_leases_by_machine.clear()
+        await self._http.aclose()
 
 
 class OpenSolBackendView:
@@ -3640,14 +3200,6 @@ class OpenSolBackendView:
 
     async def stop_idle_status(self, handle: MachineHandle) -> StopIdleStatus:
         return await self._runtime.stop_idle_status(handle)
-
-    async def get_control_endpoint(
-        self,
-        handle: MachineHandle,
-        *,
-        dial_mode: DaemonDialMode | None = None,
-    ) -> ControlEndpoint:
-        return await self._runtime.get_control_endpoint(handle, dial_mode=dial_mode)
 
     async def fork_machine(
         self,
@@ -3749,5 +3301,4 @@ __all__ = [
     "OpenSolBackendView",
     "OpenSolMachineRuntime",
     "StopIdleStatus",
-    "sanitize_content_disposition_filename",
 ]

@@ -2,17 +2,13 @@
 members = [
     "apps/kaly/server",
     "apps/kapy/backend",
-    "packages/kaly_member",
-    "packages/kapy_integration",
-    "packages/mcp_gateway",
+    "packages/kaly_client",
 ]
 
 [tool.uv.sources]
 kaly-server = { workspace = true }
 kapy-backend = { workspace = true }
-kaly-member = { workspace = true }
-kapy-integration = { workspace = true }
-kapy-mcp-gateway = { workspace = true }
+kaly-client = { workspace = true }
 
 [tool.ruff]
 target-version = "py312"
@@ -22,7 +18,7 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["kaly", "kaly_member", "kapy", "kapy_integration", "mcp_gateway"]
+known-first-party = ["kaly", "kaly_client", "kapy"]
 
 [tool.pyrefly]
 project-includes = [
@@ -30,15 +26,12 @@ project-includes = [
     "apps/kaly/server/tests",
     "apps/kapy/backend/src",
     "apps/kapy/backend/tests",
-    "packages/kaly_member/src",
-    "packages/kaly_member/tests",
-    "packages/kapy_integration/src",
-    "packages/kapy_integration/tests",
+    "packages/kaly_client/src",
+    "packages/kaly_client/tests",
 ]
 search-path = [
     "apps/kaly/server/src",
     "apps/kapy/backend/src",
-    "packages/kaly_member/src",
-    "packages/kapy_integration/src",
+    "packages/kaly_client/src",
 ]
 python-version = "3.14"

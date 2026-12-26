@@ -1,16 +1,13 @@
-"""HTTP API v3 routes for FTS search, member tokens, revocations, tombstones, blobs, and ops.
+"""HTTP API v3 governance, OpenSOL backend discovery, artifact blobs, and ops routes.
 
-Protected endpoints (require Bearer auth when configured):
-- ``POST /v3/member-tokens`` (mint stateless ``kmt_v1.*`` member tokens)
-- ``POST /v3/messages/search`` (fail-closed scoped FTS)
+Protected endpoints (Design 05 §1.4):
 - ``POST /v3/revocations``
-- ``POST /v3/tombstones`` (Stage 3 deletion fence + RG retirement + artifact purge + WS revoke)
+- ``POST /v3/tombstones``
+- ``GET /v3/backends``
 
 Unauthenticated endpoints:
-- ``PUT /v3/artifacts/blob/{token}`` & ``GET /v3/artifacts/blob/{token}`` (HMAC-signed token auth)
-- ``GET /healthz``
-- ``GET /readyz`` (PG + Redis health probe -> ``503`` when degraded)
-- ``GET /metrics`` (Prometheus exposition via ``render_prometheus_metrics``)
+- ``PUT|GET /v3/artifacts/blob/{token}`` (HMAC-signed pre-signed local blob endpoint)
+- ``GET /healthz`` / ``GET /readyz`` / ``GET /metrics``
 """
 
 from __future__ import annotations
@@ -26,37 +23,22 @@ from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from sqlmodel import col, select
 
-from kaly.egress.router import serialize_channel_message
-from kaly.member.tokens import mint_member_token
+from kaly.machine.registry import list_opensol_backends_static
 from kaly.spi.plumbing import render_prometheus_metrics
 from kaly.spi.standalone import LocalFsArtifactStore
 from kaly.storage import repositories
-from kaly.storage.models import (
-    Channel,
-    ChannelMember,
-    Machine,
-    ResourceGroup,
-    Thread,
-    ThreadMachine,
-)
-from kaly.storage.redis import thread_control_key
+from kaly.storage.models import Machine, ResourceGroup, Thread, ThreadMachine
+from kaly.storage.redis import publish_notifications_best_effort
 
 from .auth import require_gateway_auth
 from .deps import (
     DbSessionDep,
     GatewayDepsDep,
     best_effort_retire_machines,
-    publish_cancel_nudges,
-    publish_subscription_control,
-    safe_publish_json,
+    publish_stream_control,
 )
 from .errors import GatewayHTTPError
-from .schemas import (
-    CreateRevocationsRequest,
-    CreateTombstoneRequest,
-    MintMemberTokenRequest,
-    SearchMessagesRequest,
-)
+from .schemas import CreateRevocationsRequest, CreateTombstoneRequest
 
 logger = logging.getLogger(__name__)
 
@@ -76,57 +58,12 @@ def _sanitize_disposition_filename(filename: str) -> str:
     return cleaned or "blob"
 
 
-# ---------------------------------------------------------------------------
-# Protected Search & Governance Routes (/v3/*)
-# ---------------------------------------------------------------------------
-
-
-@protected_router.post("/member-tokens", status_code=201)
-async def create_member_token(
-    body: MintMemberTokenRequest,
-    session: DbSessionDep,
-    deps: GatewayDepsDep,
-) -> dict[str, Any]:
-    """Mint a stateless HMAC-SHA256 ``kmt_v1.*`` token for an external Channel member."""
-    await repositories.assert_not_tombstoned(session, namespace=body.namespace)
-    token, expires_at = mint_member_token(
-        signing_key=deps.member_signing_key,
-        namespace=body.namespace,
-        actor_kind=body.actor_kind,
-        actor_id=body.actor_id,
-        display_name=body.display_name,
-        ttl_seconds=body.ttl_seconds,
-        max_ttl_seconds=deps.member_token_max_ttl_seconds,
-    )
-    return {
-        "token": token,
-        "namespace": body.namespace.strip(),
-        "actor_kind": body.actor_kind.strip(),
-        "actor_id": body.actor_id.strip(),
-        "display_name": body.display_name.strip() if body.display_name else None,
-        "expires_at": expires_at.isoformat(),
-    }
-
-
-@protected_router.post("/messages/search")
-async def search_messages(
-    body: SearchMessagesRequest,
-    session: DbSessionDep,
-) -> dict[str, Any]:
-    """Execute fail-closed scoped PostgreSQL full-text search across Channel messages."""
-    messages = await repositories.search_channel_messages(
-        session,
-        query=body.query,
-        resource_group_ids=body.resource_group_ids,
-        channel_ids=body.channel_ids,
-        target_member=body.target_member,
-        limit=body.limit,
-        offset=body.offset,
-    )
-    return {
-        "messages": [serialize_channel_message(m) for m in messages],
-        "count": len(messages),
-    }
+@protected_router.get("/backends")
+async def list_backends(deps: GatewayDepsDep) -> dict[str, Any]:
+    """List statically discovered OpenSOL & registered Machine backends."""
+    if deps.machine_service is not None:
+        return {"backends": deps.machine_service.list_backends()}
+    return {"backends": list_opensol_backends_static()}
 
 
 @protected_router.post("/revocations")
@@ -135,52 +72,20 @@ async def create_revocations(
     session: DbSessionDep,
     deps: GatewayDepsDep,
 ) -> dict[str, Any]:
-    """Persist ``revocation_check`` signals, nudge Workers, and revoke affected WS streams."""
+    """Persist ``revocation_check`` signals, evict pooled handles, and terminate SSE streams."""
     rg_ids = list(dict.fromkeys(body.resource_group_ids))
-    channel_ids: set[str] = set(body.channel_ids)
     thread_ids: set[str] = set(body.thread_ids)
 
     if rg_ids:
-        rg_channels = (
-            (
-                await session.execute(
-                    select(col(Channel.channel_id)).where(
-                        col(Channel.resource_group_id).in_(rg_ids)
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        channel_ids.update(rg_channels)
         rg_threads = (
-            (
-                await session.execute(
-                    select(col(Thread.thread_id)).where(col(Thread.resource_group_id).in_(rg_ids))
-                )
+            await session.execute(
+                select(col(Thread.thread_id)).where(col(Thread.resource_group_id).in_(rg_ids))
             )
-            .scalars()
-            .all()
-        )
+        ).scalars().all()
         thread_ids.update(rg_threads)
 
-    if channel_ids:
-        ch_threads = (
-            (
-                await session.execute(
-                    select(col(ChannelMember.thread_id)).where(
-                        col(ChannelMember.channel_id).in_(list(channel_ids)),
-                        col(ChannelMember.thread_id).is_not(None),
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        thread_ids.update(tid for tid in ch_threads if tid is not None)
-
-    # Insert durable revocation_check control signals for every existing affected Thread.
     existing_tids: list[str] = []
+    notifications = []
     if thread_ids:
         existing_tids = sorted(
             (
@@ -194,87 +99,74 @@ async def create_revocations(
             .all()
         )
         for tid in existing_tids:
-            await repositories.create_control_signal(
+            _, sig_notes = await repositories.record_control_signal(
                 session,
                 thread_id=tid,
                 kind="revocation_check",
-                payload_json={"reason": body.reason},
+                payload={"reason": body.reason},
+                wake_if_idle=False,
             )
+            notifications.extend(sig_notes)
 
-    # Resolve affected machines in revoked RGs or mounted on revoked Threads.
     affected_machine_ids: set[str] = set()
     if rg_ids:
         rg_machines = (
-            (
-                await session.execute(
-                    select(col(Machine.machine_id)).where(
-                        col(Machine.resource_group_id).in_(rg_ids)
-                    )
-                )
+            await session.execute(
+                select(col(Machine.machine_id)).where(col(Machine.resource_group_id).in_(rg_ids))
             )
-            .scalars()
-            .all()
-        )
+        ).scalars().all()
         affected_machine_ids.update(rg_machines)
     if existing_tids:
-        mounted_machines = (
-            (
-                await session.execute(
-                    select(col(ThreadMachine.machine_id)).where(
-                        col(ThreadMachine.thread_id).in_(existing_tids)
-                    )
+        mounted = (
+            await session.execute(
+                select(col(ThreadMachine.machine_id)).where(
+                    col(ThreadMachine.thread_id).in_(existing_tids)
                 )
             )
-            .scalars()
-            .all()
-        )
-        affected_machine_ids.update(mounted_machines)
+        ).scalars().all()
+        affected_machine_ids.update(mounted)
 
     await session.commit()
 
     sorted_rgs = sorted(rg_ids)
-    sorted_channels = sorted(channel_ids)
-    sorted_all_tids = sorted(thread_ids)
-    sorted_machine_ids = sorted(affected_machine_ids)
+    sorted_tids = sorted(thread_ids)
+    sorted_mids = sorted(affected_machine_ids)
 
-    for tid in existing_tids:
-        await safe_publish_json(
-            deps.redis,
-            thread_control_key(tid),
-            {"type": "revocation_check", "thread_id": tid, "reason": body.reason},
-        )
-    await publish_subscription_control(
+    await publish_notifications_best_effort(deps.redis, notifications)
+    await publish_stream_control(
         deps.redis,
         action="revoked",
         reason=body.reason,
         resource_group_ids=sorted_rgs,
-        channel_ids=sorted_channels,
-        thread_ids=sorted_all_tids,
+        thread_ids=sorted_tids,
     )
     revocation_payload: dict[str, Any] = {
         "type": "revocation",
         "resource_group_ids": sorted_rgs,
-        "machine_ids": sorted_machine_ids,
-        "channel_ids": sorted_channels,
-        "thread_ids": sorted_all_tids,
+        "machine_ids": sorted_mids,
+        "thread_ids": sorted_tids,
         "reason": body.reason,
     }
     try:
         await deps.redis.publish_machine_revocation(revocation_payload)
     except Exception:
         logger.warning("Failed to publish machine revocation notice", exc_info=True)
+    if deps.machine_service is not None:
+        try:
+            await deps.machine_service.apply_revocation(revocation_payload)
+        except Exception:
+            logger.warning("Local machine_service revocation raised", exc_info=True)
     if deps.on_revocation is not None:
         try:
             cb_res = deps.on_revocation(revocation_payload)
             if inspect.isawaitable(cb_res):
                 await cb_res
         except Exception:
-            logger.warning("In-process on_revocation callback raised", exc_info=True)
+            logger.warning("on_revocation callback raised", exc_info=True)
 
     return {
         "revoked_resource_group_ids": sorted_rgs,
-        "revoked_channel_ids": sorted_channels,
-        "revoked_thread_ids": sorted_all_tids,
+        "revoked_thread_ids": sorted_tids,
         "signalled_thread_ids": existing_tids,
         "reason": body.reason,
     }
@@ -286,109 +178,58 @@ async def create_tombstones(
     session: DbSessionDep,
     deps: GatewayDepsDep,
 ) -> dict[str, Any]:
-    """Idempotently record a Stage 3 tombstone fence and synchronously retire in-scope RGs.
-
-    Order of side effects (Design 01 §4.1 / LD-12):
-    1. Write ``Tombstone`` via ``repositories.create_tombstone``.
-    2. Retire all in-scope ``ResourceGroup``s via ``repositories.retire_resource_group``
-       so owned Channels/Threads seal immediately and owned Machines stay in
-       ``status="retired"`` with ``machine_ref`` intact for Worker GC physical
-       destruction (never deleting DB rows synchronously before physical destroy).
-    3. Commit PostgreSQL FIRST.
-    4. Purge artifacts via ``deps.artifact_store.purge_scope(...)`` when wired.
-    5. Nudge cancelled Workers and emit per-subscription ``revoked`` WS control frames.
-    """
-    tombstone = await repositories.create_tombstone(
+    """Record a Stage-3 deletion fence, synchronously retire in-scope RGs, and revoke streams."""
+    tombstone, created, tomb_notes = await repositories.create_tombstone(
         session,
         scope_type=body.scope_type,
         scope_id=body.scope_id,
         reason=body.reason,
     )
 
-    # Use scalar ID selects so ResourceGroup ORM rows are not cached before
-    # repositories.retire_resource_group locks them FOR UPDATE.
     if body.scope_type == "resource_group":
-        rg_exists = (
-            await session.execute(
-                select(col(ResourceGroup.resource_group_id)).where(
-                    col(ResourceGroup.resource_group_id) == body.scope_id
-                )
-            )
-        ).scalar_one_or_none()
-        scope_rg_ids = [rg_exists] if rg_exists is not None else []
+        rg_row = await repositories.get_resource_group(session, body.scope_id)
+        rg_ids = [body.scope_id] if rg_row is not None else []
     else:
-        scope_rg_ids = list(
+        rg_ids = list(
             (
                 await session.execute(
-                    select(col(ResourceGroup.resource_group_id))
-                    .where(col(ResourceGroup.namespace) == body.scope_id)
-                    .order_by(col(ResourceGroup.resource_group_id).asc())
-                )
-            )
-            .scalars()
-            .all()
-        )
-
-    retired_rg_ids: list[str] = []
-    retired_machine_ids: list[str] = []
-    detached_machine_ids: list[str] = []
-    cancelled_thread_ids: list[str] = []
-
-    for rg_id in scope_rg_ids:
-        retire_res = await repositories.retire_resource_group(session, rg_id)
-        retired_rg_ids.append(rg_id)
-        retired_machine_ids.extend(retire_res.retired_machine_ids)
-        detached_machine_ids.extend(retire_res.detached_machine_ids)
-        cancelled_thread_ids.extend(retire_res.cancelled_thread_ids)
-
-    detached_machines: list[Machine] = []
-    if detached_machine_ids:
-        detached_machines = list(
-            (
-                await session.execute(
-                    select(Machine).where(col(Machine.machine_id).in_(detached_machine_ids))
-                )
-            )
-            .scalars()
-            .all()
-        )
-
-    # Collect ALL Channels and Threads in scope (including previously archived
-    # read-only ones) so active WS observers receive `revoked` promptly.
-    all_channel_ids: list[str] = []
-    all_thread_ids: list[str] = []
-    if scope_rg_ids:
-        all_channel_ids = list(
-            (
-                await session.execute(
-                    select(col(Channel.channel_id)).where(
-                        col(Channel.resource_group_id).in_(scope_rg_ids)
+                    select(col(ResourceGroup.resource_group_id)).where(
+                        col(ResourceGroup.namespace) == body.scope_id
                     )
                 )
             )
             .scalars()
             .all()
         )
+
+    all_thread_ids: list[str] = []
+    affected_machines: list[Machine] = []
+    if rg_ids:
         all_thread_ids = list(
             (
                 await session.execute(
-                    select(col(Thread.thread_id)).where(
-                        col(Thread.resource_group_id).in_(scope_rg_ids)
-                    )
+                    select(col(Thread.thread_id)).where(col(Thread.resource_group_id).in_(rg_ids))
                 )
             )
             .scalars()
             .all()
         )
-
+        affected_machines = list(
+            (
+                await session.execute(
+                    select(Machine).where(col(Machine.resource_group_id).in_(rg_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
     await session.commit()
 
     artifacts_purged = False
     if deps.artifact_store is not None:
         try:
             await deps.artifact_store.purge_scope(
-                scope_type=body.scope_type,
-                scope_id=body.scope_id,
+                scope_type=body.scope_type, scope_id=body.scope_id
             )
             artifacts_purged = True
         except Exception:
@@ -400,27 +241,27 @@ async def create_tombstones(
             )
 
     revoke_reason = body.reason or "tombstoned"
-    await publish_cancel_nudges(deps.redis, cancelled_thread_ids, mode="force", reason="tombstoned")
-    notify_rg_ids = list(scope_rg_ids)
-    if body.scope_type == "resource_group" and body.scope_id not in scope_rg_ids:
-        notify_rg_ids.append(body.scope_id)
-    await publish_subscription_control(
+    await publish_notifications_best_effort(deps.redis, tomb_notes)
+    notify_rgs = list(rg_ids)
+    if body.scope_type == "resource_group" and body.scope_id not in notify_rgs:
+        notify_rgs.append(body.scope_id)
+    await publish_stream_control(
         deps.redis,
         action="revoked",
         reason=revoke_reason,
-        resource_group_ids=notify_rg_ids,
-        channel_ids=all_channel_ids,
+        resource_group_ids=notify_rgs,
         thread_ids=all_thread_ids,
     )
+    detached_machines = [m for m in affected_machines if m.ownership_mode == "attached"]
     if detached_machines:
-        await best_effort_retire_machines(deps.machine_dispatcher, detached_machines)
-    tombstone_machine_ids = sorted(set(retired_machine_ids) | set(detached_machine_ids))
+        await best_effort_retire_machines(deps.machine_service, detached_machines)
+
     tombstone_payload: dict[str, Any] = {
         "type": "tombstone",
         "scope_type": body.scope_type,
         "scope_id": body.scope_id,
-        "resource_group_ids": notify_rg_ids,
-        "machine_ids": tombstone_machine_ids,
+        "resource_group_ids": notify_rgs,
+        "machine_ids": [m.machine_id for m in affected_machines],
         "preserve_gc_profiles": True,
         "reason": revoke_reason,
     }
@@ -430,24 +271,26 @@ async def create_tombstones(
         await deps.redis.publish_machine_revocation(tombstone_payload)
     except Exception:
         logger.warning("Failed to publish machine revocation notice on tombstone", exc_info=True)
+    if deps.machine_service is not None:
+        try:
+            await deps.machine_service.apply_revocation(tombstone_payload)
+        except Exception:
+            logger.warning("Local machine_service tombstone eviction raised", exc_info=True)
     if deps.on_revocation is not None:
         try:
             cb_res = deps.on_revocation(tombstone_payload)
             if inspect.isawaitable(cb_res):
                 await cb_res
         except Exception:
-            logger.warning("In-process on_revocation callback raised on tombstone", exc_info=True)
+            logger.warning("on_revocation callback raised on tombstone", exc_info=True)
 
     return {
         "scope_type": tombstone.scope_type,
         "scope_id": tombstone.scope_id,
         "reason": tombstone.reason,
+        "created": created,
         "created_at": tombstone.created_at.isoformat(),
-        "purged_at": tombstone.purged_at.isoformat() if tombstone.purged_at is not None else None,
-        "retired_resource_group_ids": retired_rg_ids,
-        "retired_machine_ids": retired_machine_ids,
-        "detached_machine_ids": detached_machine_ids,
-        "cancelled_thread_ids": cancelled_thread_ids,
+        "retired_resource_group_ids": rg_ids,
         "artifacts_purged": artifacts_purged,
     }
 
@@ -492,7 +335,6 @@ async def upload_artifact_blob(
                 413,
                 "payload_too_large",
                 f"Artifact exceeds max_artifact_bytes ({deps.max_artifact_bytes} bytes)",
-                details={"size": declared, "max_artifact_bytes": deps.max_artifact_bytes},
             )
 
     data = await request.body()
@@ -501,7 +343,6 @@ async def upload_artifact_blob(
             413,
             "payload_too_large",
             f"Artifact exceeds max_artifact_bytes ({deps.max_artifact_bytes} bytes)",
-            details={"size": len(data), "max_artifact_bytes": deps.max_artifact_bytes},
         )
 
     filename = str(claims.get("fn") or "blob")
@@ -556,9 +397,7 @@ async def download_artifact_blob(
 
     mime = str(meta.get("mime") or claims.get("mime") or "application/octet-stream")
     safe_name = _sanitize_disposition_filename(str(meta.get("filename") or claims.get("fn") or ""))
-    headers: dict[str, str] = {
-        "Content-Disposition": f'inline; filename="{safe_name}"',
-    }
+    headers: dict[str, str] = {"Content-Disposition": f'inline; filename="{safe_name}"'}
     sha256 = meta.get("sha256")
     if isinstance(sha256, str) and sha256:
         headers["ETag"] = f'"{sha256}"'
@@ -603,10 +442,7 @@ async def readyz(deps: GatewayDepsDep) -> JSONResponse:
         status_code=200 if healthy else 503,
         content={
             "status": "ready" if healthy else "not_ready",
-            "checks": {
-                "database": db_detail,
-                "redis": redis_detail,
-            },
+            "checks": {"database": db_detail, "redis": redis_detail},
         },
     )
 

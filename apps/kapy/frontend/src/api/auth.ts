@@ -6,10 +6,9 @@
  *   (with an in-memory fallback when storage access is unavailable or throws).
  * - Never stores or touches `KAPY_KALY_API_TOKEN`, `KAPY_INTERNAL_TOKEN`,
  *   or LLM provider API keys.
- * - `authRevision` is watched directly by `App.vue` (to reconnect the singleton
- *   WebSocket stream client) and by `ChannelsView.vue`, `MachinesPanel.vue`, and
- *   `SettingsView.vue` (to re-fetch active view state after token updates), without
- *   requiring a custom event-listener registry.
+ * - `authRevision` is watched by `RoomsView.vue`, `MachinesPanel.vue`, and
+ *   `SettingsView.vue` to reconnect live SSE streams and re-fetch active view
+ *   state after token updates, without requiring a custom event-listener registry.
  */
 
 import { ref } from "vue";
@@ -50,7 +49,7 @@ export const webToken = ref<string>(readStoredToken());
  */
 export const authRevision = ref<number>(0);
 
-/** Controls visibility of `AuthModal.vue` when HTTP 401 or WS 4001/4003 occurs. */
+/** Controls visibility of `AuthModal.vue` when HTTP 401 or SSE 401/403 occurs. */
 export const authRequired = ref<boolean>(false);
 
 /** Human-readable explanation displayed inside `AuthModal.vue`. */

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Production multi-stage image for kapy-frontend.
-# Builds the Vue 3 + TypeScript SPA with Vite and serves static bundles + API/WS reverse
+# Builds the Vue 3 + TypeScript SPA with Vite and serves static bundles + API/SSE reverse
 # proxy via hardened unprivileged Nginx on port 8080 (zero Node/Vite in runtime).
 
 # ---------------------------------------------------------------------------

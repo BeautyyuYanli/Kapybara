@@ -1,9 +1,6 @@
 <script setup lang="ts">
 /**
- * Unlock modal for optional `KAPY_WEB_TOKEN` authentication.
- *
- * Triggered automatically on HTTP `401` or WS `4001`/`4003` via `src/api/auth.ts`,
- * and also openable on demand from the top workbench bar.
+ * Unlock modal for optional `KAPY_WEB_TOKEN` authentication (HTTP & SSE).
  */
 import { ref, watch } from "vue";
 import {
@@ -50,8 +47,7 @@ function handleClear(): void {
     </div>
     <p class="muted" style="margin: 0">
       Enter your optional <code>KAPY_WEB_TOKEN</code>. Stored in browser
-      <code>sessionStorage</code> only for requests to <code>/api/*</code> and
-      <code>WS /api/stream</code>.
+      <code>sessionStorage</code> for <code>/api/*</code> HTTP and SSE requests.
     </p>
     <div class="field">
       <label for="kapy-web-token-input">Kapy Web Token</label>

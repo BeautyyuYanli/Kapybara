@@ -1,13 +1,5 @@
-"""Independent PostgreSQL (SQLModel) and Redis storage layer for Kaly.
+"""Kaly PostgreSQL/Redis authoritative storage package."""
 
-All 18 ``kaly_*`` runtime tables belong exclusively to this package and
-migrate via ``apps/kaly/server/migrations/``. Plaintext credentials must
-never be stored here.
-"""
-
-from __future__ import annotations
-
-from . import models, repositories
 from .db import Database, dispose_db, init_db, normalize_database_url
 from .errors import (
     BadRequestError,
@@ -20,16 +12,11 @@ from .errors import (
 )
 from .ids import new_artifact_uri, new_id, uuid7
 from .models import (
-    Channel,
-    ChannelMember,
-    ChannelMessage,
     ControlSignal,
     Machine,
     MachineSnapshot,
-    MemberCallback,
-    MemberCallbackDelivery,
+    OutboundDelivery,
     ResourceGroup,
-    SwitchboardEndpoint,
     SwitchboardInboxItem,
     SwitchboardSource,
     Thread,
@@ -38,28 +25,27 @@ from .models import (
     ThreadMachine,
     Tombstone,
     ToolEffect,
+    serialize_switchboard_inbox_item,
+    serialize_switchboard_source,
     serialize_thread_event,
     target_metadata,
 )
 from .redis import (
-    MEMBER_CALLBACK_WAKE_CHANNEL,
+    MACHINE_REVOCATIONS_CHANNEL,
+    OUTBOUND_CALLBACK_WAKE_CHANNEL,
     WAKE_CHANNEL,
     PostCommitNotification,
     RedisClient,
-    channel_stream_key,
-    member_control_key,
     publish_notifications_best_effort,
     thread_control_key,
     thread_events_key,
 )
 
 __all__ = [
-    "MEMBER_CALLBACK_WAKE_CHANNEL",
+    "MACHINE_REVOCATIONS_CHANNEL",
+    "OUTBOUND_CALLBACK_WAKE_CHANNEL",
     "WAKE_CHANNEL",
     "BadRequestError",
-    "Channel",
-    "ChannelMember",
-    "ChannelMessage",
     "ConflictError",
     "ControlSignal",
     "Database",
@@ -67,14 +53,12 @@ __all__ = [
     "ForbiddenError",
     "Machine",
     "MachineSnapshot",
-    "MemberCallback",
-    "MemberCallbackDelivery",
     "NotFoundError",
+    "OutboundDelivery",
     "PostCommitNotification",
     "RedisClient",
     "ResourceGroup",
     "StorageError",
-    "SwitchboardEndpoint",
     "SwitchboardInboxItem",
     "SwitchboardSource",
     "Thread",
@@ -84,16 +68,14 @@ __all__ = [
     "Tombstone",
     "TombstonedError",
     "ToolEffect",
-    "channel_stream_key",
     "dispose_db",
     "init_db",
-    "member_control_key",
-    "models",
     "new_artifact_uri",
     "new_id",
     "normalize_database_url",
     "publish_notifications_best_effort",
-    "repositories",
+    "serialize_switchboard_inbox_item",
+    "serialize_switchboard_source",
     "serialize_thread_event",
     "target_metadata",
     "thread_control_key",

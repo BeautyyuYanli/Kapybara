@@ -1,7 +1,7 @@
 [project]
 name = "kapy-backend"
 version = "0.1.0"
-description = "Kapy FastAPI backend connecting to Kaly (API v3) strictly as an external HTTP/WS service"
+description = "Kapy FastAPI host backend connecting to Kaly (API v3) via external HTTP/SSE and webhooks"
 requires-python = ">=3.12"
 dependencies = [
     "aiosqlite>=0.20",
@@ -9,14 +9,13 @@ dependencies = [
     "cryptography>=44.0",
     "fastapi>=0.135",
     "greenlet>=3.1",
-    "httpx>=0.28.1",
-    "kaly-member",
+    "httpx2>=2.18",
+    "kaly-client",
     "psycopg[binary,pool]>=3.2",
     "pydantic>=2.11",
     "pydantic-settings>=2.9",
     "sqlmodel>=0.0.24",
     "uvicorn[standard]>=0.35",
-    "websockets>=15,<17",
 ]
 
 [project.scripts]
@@ -44,7 +43,7 @@ asyncio_default_fixture_loop_scope = "function"
 
 [tool.pyrefly]
 project-includes = ["src", "tests"]
-search-path = ["src", "tests", "../../../packages/kaly_member/src"]
+search-path = ["src", "tests"]
 python-version = "3.14"
 
 [tool.ruff]
@@ -55,4 +54,4 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["kapy", "kaly_member"]
+known-first-party = ["kapy"]

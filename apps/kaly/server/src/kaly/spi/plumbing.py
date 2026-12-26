@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import anyio
-import httpx
+import httpx2
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
@@ -59,12 +59,12 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Shared Lazy httpx.AsyncClient Lifecycle Helper
+# Shared Lazy httpx2.AsyncClient Lifecycle Helper
 # ---------------------------------------------------------------------------
 
 
 class ManagedAsyncClient:
-    """Manages an injected external ``httpx.AsyncClient`` or a lazily owned one.
+    """Manages an injected external ``httpx2.AsyncClient`` or a lazily owned one.
 
     Callers that receive an optional ``client`` for testing/DI delegate to this
     helper so owned clients are created on first use and closed cleanly without
@@ -74,21 +74,21 @@ class ManagedAsyncClient:
     def __init__(
         self,
         *,
-        client: httpx.AsyncClient | None = None,
-        timeout: httpx.Timeout,
+        client: httpx2.AsyncClient | None = None,
+        timeout: httpx2.Timeout,
         verify: Any = True,
     ) -> None:
         self._external_client = client
         self._timeout = timeout
         self._verify = verify
-        self._owned_client: httpx.AsyncClient | None = None
+        self._owned_client: httpx2.AsyncClient | None = None
 
-    def get(self) -> httpx.AsyncClient:
+    def get(self) -> httpx2.AsyncClient:
         """Return the external client if supplied, otherwise lazily create an owned one."""
         if self._external_client is not None:
             return self._external_client
         if self._owned_client is None:
-            self._owned_client = httpx.AsyncClient(timeout=self._timeout, verify=self._verify)
+            self._owned_client = httpx2.AsyncClient(timeout=self._timeout, verify=self._verify)
         return self._owned_client
 
     async def aclose(self) -> None:
@@ -123,7 +123,7 @@ async def write_artifact_blob(
     data: bytes,
     filename: str,
     mime: str,
-    http_client: httpx.AsyncClient | None = None,
+    http_client: httpx2.AsyncClient | None = None,
 ) -> str:
     """Persist ``data`` to ``artifact_store`` (local direct I/O or presigned URL upload)."""
     local_writer = _get_local_blob_io(artifact_store, "write_blob")
@@ -157,7 +157,7 @@ async def write_artifact_blob(
             http_client
             if http_client is not None
             else await stack.enter_async_context(
-                httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0))
+                httpx2.AsyncClient(timeout=httpx2.Timeout(30.0, connect=10.0))
             )
         )
         resp = await client.request(
@@ -175,7 +175,7 @@ async def read_artifact_blob(
     *,
     namespace: str,
     artifact_uri: str,
-    http_client: httpx.AsyncClient,
+    http_client: httpx2.AsyncClient,
 ) -> tuple[bytes, dict[str, Any]]:
     """Read ``artifact_uri`` from ``artifact_store`` scoped strictly to ``namespace``."""
     local_reader = _get_local_blob_io(artifact_store, "read_blob")
@@ -316,7 +316,7 @@ class AdmissionGuard:
                 retry_after_seconds=exc.retry_after_seconds,
                 backoff_seconds=delay,
             )
-        except httpx.HTTPStatusError as exc:
+        except httpx2.HTTPStatusError as exc:
             status_code = exc.response.status_code
             if status_code in _PERMANENT_DENIAL_CODES:
                 self._ephemeral_credentials.pop(request.thread_id, None)
@@ -339,7 +339,7 @@ class AdmissionGuard:
                 retry_after_seconds=retry_after,
                 backoff_seconds=delay,
             )
-        except (httpx.TimeoutException, httpx.TransportError, TimeoutError, OSError) as exc:
+        except (httpx2.TimeoutException, httpx2.TransportError, TimeoutError, OSError) as exc:
             delay = compute_backoff_seconds(
                 attempt,
                 base_seconds=self._base_backoff_seconds,
@@ -636,7 +636,7 @@ class CallbackDispatcher:
         connect_timeout: float = 5.0,
         read_timeout: float = 15.0,
         max_queue_size: int = 1000,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._webhook_url = webhook_url
@@ -644,7 +644,7 @@ class CallbackDispatcher:
         self._max_attempts = max(1, max_attempts)
         self._base_backoff_seconds = base_backoff_seconds
         self._max_backoff_seconds = max_backoff_seconds
-        self._timeout = httpx.Timeout(
+        self._timeout = httpx2.Timeout(
             connect=connect_timeout,
             read=read_timeout,
             write=read_timeout,
@@ -752,7 +752,7 @@ class CallbackDispatcher:
                         status,
                     )
                     return False
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
+            except (httpx2.TimeoutException, httpx2.TransportError) as exc:
                 retryable = True
                 logger.warning(
                     "Webhook delivery %s attempt %d/%d hit transport error: %s",
@@ -946,9 +946,9 @@ class KalyMetrics:
             "Number of active Thread leases currently held by kaly-worker.",
             registry=self.registry,
         )
-        self.ws_active_subscriptions = Gauge(
-            "kaly_ws_active_subscriptions",
-            "Number of active multiplexed WS /v3/stream subscriptions.",
+        self.sse_active_streams = Gauge(
+            "kaly_sse_active_streams",
+            "Number of active SSE GET /v3/threads/{id}/stream connections.",
             registry=self.registry,
         )
         self.machine_idle_stops_total = Counter(
@@ -972,9 +972,9 @@ class KalyMetrics:
         """Set ``kaly_worker_active_leases``."""
         self.worker_active_leases.set(count)
 
-    def set_ws_active_subscriptions(self, count: int) -> None:
-        """Set ``kaly_ws_active_subscriptions``."""
-        self.ws_active_subscriptions.set(count)
+    def set_sse_active_streams(self, count: int) -> None:
+        """Set ``kaly_sse_active_streams``."""
+        self.sse_active_streams.set(count)
 
     def inc_machine_idle_stop(
         self,
@@ -1020,8 +1020,8 @@ class KalyMetrics:
             self.set_pending_work_queue_depth(int(clean["pending_work_queue_depth"]))
         if "worker_active_leases" in clean:
             self.set_worker_active_leases(int(clean["worker_active_leases"]))
-        if "ws_active_subscriptions" in clean:
-            self.set_ws_active_subscriptions(int(clean["ws_active_subscriptions"]))
+        if "sse_active_streams" in clean:
+            self.set_sse_active_streams(int(clean["sse_active_streams"]))
         event = clean.get("event")
         backend_type = str(clean.get("backend_type") or "unknown")
         owner_rg = str(

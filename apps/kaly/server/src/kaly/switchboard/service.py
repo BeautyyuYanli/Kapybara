@@ -1,4 +1,4 @@
-"""High-level ``SwitchboardService`` facade composing endpoint/source registry and scheduler."""
+"""Thin facade wrapping Thread-integrated Switchboard operations + Redis publication."""
 
 from __future__ import annotations
 
@@ -8,119 +8,49 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from kaly.storage.models import (
-    SwitchboardEndpoint,
-    SwitchboardInboxItem,
-    SwitchboardSinkKind,
-    SwitchboardSource,
-)
-from kaly.storage.redis import (
-    PostCommitNotification,
-    RedisClient,
-    publish_notifications_best_effort,
-)
-from kaly.storage.repositories import UNSET, _UnsetType
+from kaly.storage.models import SwitchboardSource
+from kaly.storage.redis import RedisClient, publish_notifications_best_effort
 
 from . import scheduler
 from .models import (
+    ReplyCommitMethod,
     SwitchboardClaimedBatch,
+    SwitchboardClaimPhase,
     SwitchboardEnqueueInput,
     SwitchboardEnqueueResult,
     SwitchboardPollResult,
-    SwitchboardScheduleState,
-    SwitchboardWakeHook,
+    SwitchboardReplyResult,
     SwitchboardWithdrawResult,
 )
 
 
 class SwitchboardService:
-    """Stateless ``Switchboard v1`` service facade wired with an optional wake hook."""
+    """High-level coordinator over ``kaly.switchboard.scheduler`` and Redis nudges."""
 
-    def __init__(
-        self,
-        *,
-        redis: RedisClient | None = None,
-        wake_hook: SwitchboardWakeHook | None = None,
-    ) -> None:
+    def __init__(self, *, redis: RedisClient | None = None) -> None:
         self._redis = redis
-        self._wake_hook = wake_hook
 
-    @property
-    def redis(self) -> RedisClient | None:
-        """Optional ``RedisClient`` used for post-commit Pub/Sub notifications."""
-        return self._redis
-
-    @property
-    def wake_hook(self) -> SwitchboardWakeHook | None:
-        """Consumer-side scheduling hook invoked on enqueue, withdraw, unbind, and poll."""
-        return self._wake_hook
-
-    async def publish_notifications(
-        self,
-        notifications: Sequence[PostCommitNotification],
-    ) -> int:
-        """Publish queued post-commit Redis notifications best-effort."""
-        return await publish_notifications_best_effort(self._redis, notifications)
-
-    async def get_endpoint(
-        self, session: AsyncSession, endpoint_id: str
-    ) -> SwitchboardEndpoint | None:
-        """Fetch a ``SwitchboardEndpoint`` by ID, or ``None``."""
-        return await scheduler.get_endpoint(session, endpoint_id)
-
-    async def update_endpoint(
-        self,
-        session: AsyncSession,
-        endpoint_id: str,
-        *,
-        low_max_defer_seconds: int | None | _UnsetType = UNSET,
-        now: datetime | None = None,
-    ) -> SwitchboardEndpoint:
-        """Update ``low_max_defer_seconds`` on an active endpoint."""
-        return await scheduler.update_endpoint(
-            session,
-            endpoint_id,
-            low_max_defer_seconds=low_max_defer_seconds,
-            now=now,
-        )
-
-    async def list_sources(
-        self,
-        session: AsyncSession,
-        endpoint_id: str,
-        *,
-        writable_only: bool = False,
-    ) -> list[SwitchboardSource]:
-        """List bound ``SwitchboardSource`` lines on ``endpoint_id``."""
-        return await scheduler.list_sources(
-            session, endpoint_id, writable_only=writable_only
-        )
+    async def list_sources(self, session: AsyncSession, thread_id: str) -> list[SwitchboardSource]:
+        return await scheduler.list_sources(session, thread_id)
 
     async def bind_source(
         self,
         session: AsyncSession,
         *,
-        endpoint_id: str,
+        thread_id: str,
         source_id: str,
         display_name: str | None = None,
         writable: bool = True,
-        coalesce_low: bool = True,
-        sink_kind: SwitchboardSinkKind = "direct",
-        sink_config: Mapping[str, Any] | None = None,
-        allow_channel_prefix: bool = False,
+        metadata: Mapping[str, Any] | None = None,
         now: datetime | None = None,
     ) -> SwitchboardSource:
-        """Idempotently bind or update a ``source_id`` line on ``endpoint_id``."""
         return await scheduler.bind_source(
             session,
-            endpoint_id=endpoint_id,
+            thread_id=thread_id,
             source_id=source_id,
             display_name=display_name,
             writable=writable,
-            coalesce_low=coalesce_low,
-            sink_kind=sink_kind,
-            sink_config=sink_config,
-            allow_channel_prefix=allow_channel_prefix,
+            metadata=metadata,
             now=now,
         )
 
@@ -128,123 +58,121 @@ class SwitchboardService:
         self,
         session: AsyncSession,
         *,
-        endpoint_id: str,
+        thread_id: str,
         source_id: str,
-        drop_reason: str = "source_unbound",
-        now: datetime | None = None,
-    ) -> tuple[bool, tuple[PostCommitNotification, ...]]:
-        """Unbind ``source_id`` from ``endpoint_id`` and drop its pending inbox items."""
-        return await scheduler.unbind_source(
-            session,
-            endpoint_id=endpoint_id,
-            source_id=source_id,
-            drop_reason=drop_reason,
-            wake_hook=self._wake_hook,
-            now=now,
-        )
-
-    async def compute_schedule(
-        self,
-        session: AsyncSession,
-        endpoint_id: str,
-        *,
-        now: datetime | None = None,
-    ) -> SwitchboardScheduleState:
-        """Inspect pending ``Priority × Timeline`` work on ``endpoint_id``."""
-        return await scheduler.compute_schedule_state(session, endpoint_id, now=now)
+    ) -> bool:
+        return await scheduler.unbind_source(session, thread_id=thread_id, source_id=source_id)
 
     async def enqueue(
         self,
         session: AsyncSession,
         payload: SwitchboardEnqueueInput,
         *,
-        invoke_wake_hook: bool = True,
+        auto_commit: bool = False,
         now: datetime | None = None,
     ) -> SwitchboardEnqueueResult:
-        """Enqueue one item into ``kaly_switchboard_inbox`` (flush-only)."""
-        return await scheduler.enqueue(
-            session,
-            payload,
-            wake_hook=self._wake_hook,
-            invoke_wake_hook=invoke_wake_hook,
-            now=now,
-        )
+        res = await scheduler.enqueue(session, payload, now=now)
+        if auto_commit:
+            await session.commit()
+            await publish_notifications_best_effort(self._redis, res.notifications)
+        return res
+
+    async def poll(
+        self,
+        session: AsyncSession,
+        thread_id: str,
+        *,
+        auto_commit: bool = False,
+        now: datetime | None = None,
+    ) -> SwitchboardPollResult:
+        res = await scheduler.trigger_poll(session, thread_id, now=now)
+        if auto_commit:
+            await session.commit()
+            await publish_notifications_best_effort(self._redis, res.notifications)
+        return res
 
     async def withdraw(
         self,
         session: AsyncSession,
-        endpoint_id: str,
         *,
+        thread_id: str,
         inbox_id: str | None = None,
         external_message_id: str | None = None,
         now: datetime | None = None,
     ) -> SwitchboardWithdrawResult:
-        """Withdraw pending items matching ``inbox_id`` and/or ``external_message_id``."""
         return await scheduler.withdraw(
             session,
-            endpoint_id,
+            thread_id=thread_id,
             inbox_id=inbox_id,
             external_message_id=external_message_id,
-            wake_hook=self._wake_hook,
-            now=now,
-        )
-
-    async def trigger_poll(
-        self,
-        session: AsyncSession,
-        endpoint_id: str,
-        *,
-        now: datetime | None = None,
-    ) -> SwitchboardPollResult:
-        """Wake an endpoint to drain pending ``Tier B`` (``low``) items."""
-        return await scheduler.trigger_poll(
-            session,
-            endpoint_id,
-            wake_hook=self._wake_hook,
             now=now,
         )
 
     async def claim_mid_run_steer(
         self,
         session: AsyncSession,
-        endpoint_id: str,
         *,
+        thread_id: str,
+        expected_token: int,
         now: datetime | None = None,
-    ) -> list[SwitchboardClaimedBatch]:
-        """Claim pending ``high`` items mid-run with Law 2 causal prefix promotion."""
-        return await scheduler.claim_mid_run_steer(session, endpoint_id, now=now)
+    ) -> SwitchboardClaimedBatch | None:
+        return await scheduler.claim_mid_run_steer(
+            session,
+            thread_id=thread_id,
+            expected_token=expected_token,
+            now=now,
+        )
 
     async def claim_next_run_batch(
         self,
         session: AsyncSession,
-        endpoint_id: str,
         *,
-        allow_undue_low: bool = True,
+        thread_id: str,
+        expected_token: int,
+        allow_low: bool = True,
+        phase: SwitchboardClaimPhase = "turn_start",
         now: datetime | None = None,
     ) -> SwitchboardClaimedBatch | None:
-        """Claim the next single-source ``Tier A`` or ``Tier B`` run batch."""
         return await scheduler.claim_next_run_batch(
             session,
-            endpoint_id,
-            allow_undue_low=allow_undue_low,
+            thread_id=thread_id,
+            expected_token=expected_token,
+            allow_low=allow_low,
+            phase=phase,
             now=now,
         )
 
-    async def drop_pending_items(
+    async def commit_reply(
         self,
         session: AsyncSession,
-        endpoint_id: str,
         *,
-        drop_reason: str,
-        source_id: str | None = None,
-    ) -> list[SwitchboardInboxItem]:
-        """Mark pending inbox items as ``dropped`` with ``drop_reason``."""
-        return await scheduler.drop_pending_items(
+        thread_id: str,
+        expected_token: int,
+        turn_id: str,
+        source_id: str,
+        text: str,
+        method: ReplyCommitMethod,
+        attachments: Sequence[Mapping[str, Any]] = (),
+        enqueue_callback: bool = True,
+        auto_commit: bool = False,
+        now: datetime | None = None,
+    ) -> SwitchboardReplyResult:
+        res = await scheduler.commit_reply(
             session,
-            endpoint_id,
-            drop_reason=drop_reason,
+            thread_id=thread_id,
+            expected_token=expected_token,
+            turn_id=turn_id,
             source_id=source_id,
+            text=text,
+            method=method,
+            attachments=attachments,
+            enqueue_callback=enqueue_callback,
+            now=now,
         )
+        if auto_commit:
+            await session.commit()
+            await publish_notifications_best_effort(self._redis, res.notifications)
+        return res
 
 
 __all__ = ["SwitchboardService"]

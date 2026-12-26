@@ -1,8 +1,9 @@
 """Async Redis wrapper and Pub/Sub key helpers for Kaly live fan-out and nudges.
 
-Redis is strictly a low-latency nudge and ephemeral delta channel in Kaly
-(LD-5 / LD-6): PostgreSQL remains the durable source of truth, and plaintext
-credentials must never be written to Redis keys or Pub/Sub payloads.
+Redis is strictly a low-latency nudge and live SSE observation channel (LD-5 /
+LD-6): PostgreSQL remains the durable source of truth, plaintext credentials
+never enter Redis, and Redis is strictly forbidden as a synchronous RPC
+transport or binary file relay.
 """
 
 from __future__ import annotations
@@ -46,23 +47,14 @@ async def publish_notifications_best_effort(
             )
     return published
 
+
 WAKE_CHANNEL = "kaly:wake"
+OUTBOUND_CALLBACK_WAKE_CHANNEL = "kaly:outbound_callbacks:wake"
 MACHINE_REVOCATIONS_CHANNEL = "kaly:machine:revocations"
-MEMBER_CALLBACK_WAKE_CHANNEL = "kaly:member_callbacks:wake"
-
-
-def channel_stream_key(channel_id: str) -> str:
-    """Pub/Sub channel name for committed messages and live stream deltas on a Channel."""
-    return f"kaly:channel:{channel_id}:stream"
-
-
-def member_control_key(namespace: str, actor_kind: str, actor_id: str) -> str:
-    """Pub/Sub channel name for ``membership_changed`` notifications to Member streams."""
-    return f"kaly:member:{namespace}:{actor_kind}:{actor_id}:control"
 
 
 def thread_events_key(thread_id: str) -> str:
-    """Pub/Sub channel name for execution events and ephemeral deltas on a Thread."""
+    """Pub/Sub channel name for committed ThreadEvents and read-only SSE deltas."""
     return f"kaly:thread:{thread_id}:events"
 
 
@@ -71,13 +63,13 @@ def thread_control_key(thread_id: str) -> str:
     return f"kaly:thread:{thread_id}:control"
 
 
-class RedisClient:
-    """Async Redis client wrapper providing JSON Pub/Sub helpers and health checks.
+def resource_group_control_key(resource_group_id: str) -> str:
+    """Pub/Sub channel name for ResourceGroup-wide ``retired`` / ``revoked`` SSE control."""
+    return f"kaly:resource_group:{resource_group_id}:control"
 
-    Accepts either a ``redis_url`` or a pre-constructed ``redis.asyncio.Redis``
-    client (for dependency injection in tests). Call ``await close()`` on
-    shutdown when constructed with ``redis_url``.
-    """
+
+class RedisClient:
+    """Async Redis client wrapper providing JSON Pub/Sub helpers and health checks."""
 
     def __init__(
         self,
@@ -117,12 +109,12 @@ class RedisClient:
         body.setdefault("type", "wake")
         return await self.publish_json(WAKE_CHANNEL, body)
 
-    async def publish_channel_event(self, channel_id: str, payload: Mapping[str, Any]) -> int:
-        """Publish a live message or delta frame to a Channel's stream topic."""
-        return await self.publish_json(channel_stream_key(channel_id), payload)
+    async def publish_outbound_callback_wake(self) -> int:
+        """Publish a lightweight wake nudge to ``kaly:outbound_callbacks:wake``."""
+        return await self.publish_json(OUTBOUND_CALLBACK_WAKE_CHANNEL, {"type": "wake"})
 
     async def publish_thread_event(self, thread_id: str, payload: Mapping[str, Any]) -> int:
-        """Publish an execution milestone or ephemeral delta to a Thread's event topic."""
+        """Publish a committed ThreadEvent or read-only observation delta."""
         return await self.publish_json(thread_events_key(thread_id), payload)
 
     async def publish_thread_control(self, thread_id: str, payload: Mapping[str, Any]) -> int:
@@ -130,15 +122,11 @@ class RedisClient:
         return await self.publish_json(thread_control_key(thread_id), payload)
 
     async def publish_machine_revocation(self, payload: Mapping[str, Any]) -> int:
-        """Publish a credential/pool revocation notice to all active Workers."""
+        """Publish a credential/pool revocation notice to Gateway & Worker runtimes."""
         return await self.publish_json(MACHINE_REVOCATIONS_CHANNEL, payload)
 
     async def subscribe_json(self, *channels: str) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        """Yield ``(channel, decoded_payload)`` pairs from one or more Pub/Sub channels.
-
-        Ignores subscription bookkeeping frames and logs/skips malformed or
-        non-object JSON frames so a bad producer cannot crash a subscriber loop.
-        """
+        """Yield ``(channel, decoded_payload)`` pairs from one or more Pub/Sub channels."""
         if not channels:
             return
         pubsub = self._redis.pubsub()
@@ -184,13 +172,12 @@ class RedisClient:
 
 __all__ = [
     "MACHINE_REVOCATIONS_CHANNEL",
-    "MEMBER_CALLBACK_WAKE_CHANNEL",
+    "OUTBOUND_CALLBACK_WAKE_CHANNEL",
     "WAKE_CHANNEL",
     "PostCommitNotification",
     "RedisClient",
-    "channel_stream_key",
-    "member_control_key",
     "publish_notifications_best_effort",
+    "resource_group_control_key",
     "thread_control_key",
     "thread_events_key",
 ]

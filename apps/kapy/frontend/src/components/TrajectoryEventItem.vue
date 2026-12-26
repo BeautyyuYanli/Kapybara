@@ -1,12 +1,7 @@
 <script setup lang="ts">
 /**
- * Reusable single trajectory event card shared by `ExecutionSteps.vue`
- * (timeline `execution_step` frames) and `ThreadInspector.vue` (durable
- * `kaly_thread_events` drawer).
- *
- * Parameterized by `testIdPrefix` (`"exec-step"` or `"thread-event"`) so both
- * contexts keep consistent visual rendering and stable test selectors without
- * duplicating markup or expand-toggle state.
+ * Reusable single trajectory event card used in `AgentActivityDrawer.vue` to
+ * render faithful `kaly_thread_events` records.
  */
 import { ref } from "vue";
 import { trajectoryBadgeClass, type TrajectoryEventView } from "../utils/helpers";

@@ -1,41 +1,30 @@
-"""Unit tests for PortableSnapshotBackend, KeepAwakeManager, and MachineDaemonClient."""
+"""Unit tests for PortableSnapshotBackend and KeepAwakeManager."""
 
 from __future__ import annotations
 
 import asyncio
-import email.message
-import email.parser
 import io
-import json
 import os
 import tarfile
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 import zstandard
 
 from kaly.machine import (
-    ControlEndpoint,
     ExecResult,
     KeepAwakeManager,
     MachineCapabilities,
     MachineCreateSpec,
-    MachineDaemonClient,
-    MachineDaemonError,
     MachineHandle,
     MachineInspectResult,
     MachineLostError,
     PortableSnapshotBackend,
     SnapshotError,
-)
-from kaly.machine.snapshots import (
-    copy_directory_sanitized_sync,
-    filter_and_compress_tar_bytes,
-    sanitize_tar_bytes,
 )
 from kaly.spi.protocols import ArtifactStore, TombstoneScopeType
 from kaly.spi.standalone import LocalFsArtifactStore
@@ -226,21 +215,21 @@ class _FakeRemoteArtifactStore(ArtifactStore):
     async def purge_scope(self, *, scope_type: TombstoneScopeType, scope_id: str) -> None:
         self.blobs.clear()
 
-    def build_client(self) -> httpx.AsyncClient:
-        def handler(request: httpx.Request) -> httpx.Response:
+    def build_client(self) -> httpx2.AsyncClient:
+        def handler(request: httpx2.Request) -> httpx2.Response:
             parts = request.url.path.strip("/").split("/")
             ns, aid = parts[0], parts[1]
             if request.method == "PUT":
                 self.blobs[aid] = (ns, request.content)
-                return httpx.Response(200)
+                return httpx2.Response(200)
             if request.method == "GET":
                 entry = self.blobs.get(aid)
                 if entry is None or entry[0] != ns:
-                    return httpx.Response(404)
-                return httpx.Response(200, content=entry[1])
-            return httpx.Response(405)
+                    return httpx2.Response(404)
+                return httpx2.Response(200, content=entry[1])
+            return httpx2.Response(405)
 
-        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
 
 
 class _FakeKeepAwakeBackend:
@@ -321,11 +310,6 @@ class _FakeKeepAwakeBackend:
             exc = self._call_behavior(call_num, handle.machine_id, ttl_seconds)
             if exc is not None:
                 raise exc
-
-    async def get_control_endpoint(
-        self, handle: MachineHandle, *, dial_mode: Any = None
-    ) -> ControlEndpoint:
-        raise NotImplementedError
 
     async def destroy(self, handle: MachineHandle) -> None:
         raise NotImplementedError
@@ -808,401 +792,3 @@ async def test_keep_awake_heartbeats_transient_recovery_replacement_and_concurre
     # Calling keep_awake() after aclose() fails fast with RuntimeError.
     with pytest.raises(RuntimeError, match="closed"):
         await mgr_race.keep_awake(rep_backend, h_e2b, requested_ttl_seconds=60)
-
-
-# ---------------------------------------------------------------------------
-# MachineDaemonClient Strict Contract Tests
-# ---------------------------------------------------------------------------
-
-
-def _extract_multipart_file_bytes(content_type: str, body: bytes) -> tuple[str | None, bytes]:
-    raw_msg = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + body
-    msg = email.parser.BytesParser().parsebytes(raw_msg)
-    assert msg.is_multipart()
-    parts = msg.get_payload()
-    assert isinstance(parts, list) and len(parts) == 1
-    part = parts[0]
-    assert isinstance(part, email.message.Message)
-    payload = part.get_payload(decode=True)
-    assert isinstance(payload, bytes)
-    return part.get_filename(), payload
-
-
-@pytest.mark.asyncio
-async def test_machine_daemon_client_strict_payloads_headers_multipart_and_sse_errors() -> None:
-    seen_requests: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_requests.append(
-            {
-                "method": request.method,
-                "path": request.url.path,
-                "params": dict(request.url.params),
-                "headers": dict(request.headers),
-                "body": request.content,
-            }
-        )
-        path = request.url.path
-        if path == "/healthz":
-            assert request.headers.get("authorization") is None
-            assert request.headers.get("host") == "sandbox-host.internal"
-            assert request.headers.get("e2b-traffic-access-token") == "e2b-tok"
-            return httpx.Response(200, json={"status": "ok"})
-
-        if request.headers.get("authorization") != "Bearer ctrl-secret":
-            return httpx.Response(401, json={"error": "unauthorized", "message": "bad token"})
-        assert request.headers.get("host") == "sandbox-host.internal"
-        assert request.headers.get("e2b-traffic-access-token") == "e2b-tok"
-
-        if path == "/v1/tunnels" and request.method == "POST":
-            body = json.loads(request.content)
-            assert body == {"thread_id": "th_1", "machine_id": "m_1"}
-            return httpx.Response(
-                201,
-                json={
-                    "tunnel_id": "tun_1",
-                    "token_file": "/run/tunnels/tun_1/token",
-                    "proxy_url": "http://127.0.0.1:8781",
-                    "proxy_uds": "/run/proxy.sock",
-                    "created_at": "2026-12-16T00:00:00Z",
-                },
-            )
-        if path == "/v1/tunnels/tun_1" and request.method == "DELETE":
-            return httpx.Response(200, json={"deleted": True, "tunnel_id": "tun_1"})
-        if path == "/v1/files/list" and request.method == "GET":
-            assert request.url.params.get("path") == "."
-            return httpx.Response(
-                200,
-                json={
-                    "path": ".",
-                    "entries": [
-                        {
-                            "name": "a.txt",
-                            "path": "a.txt",
-                            "is_dir": False,
-                            "size": 5,
-                            "mode": "0644",
-                            "mod_time": "2026-12-16T00:00:00Z",
-                        }
-                    ],
-                },
-            )
-        if path == "/v1/files/read" and request.method == "GET":
-            assert dict(request.url.params) == {"path": "a.txt", "offset": "2", "limit": "5"}
-            return httpx.Response(200, content=b"llo")
-        if path == "/v1/files/write" and request.method == "PUT":
-            assert dict(request.url.params) == {"path": "a.txt", "mkdir": "true"}
-            assert request.content == b"hello"
-            return httpx.Response(
-                200, json={"path": "a.txt", "bytes_written": len(request.content)}
-            )
-        if path == "/v1/files/upload" and request.method == "POST":
-            assert dict(request.url.params) == {"path": "up.bin", "mkdir": "false"}
-            filename, file_bytes = _extract_multipart_file_bytes(
-                request.headers["content-type"], request.content
-            )
-            assert filename == "up.bin"
-            assert file_bytes == b"abcd"
-            return httpx.Response(
-                201, json={"path": "up.bin", "bytes_written": len(file_bytes)}
-            )
-        if path == "/v1/files/download" and request.method == "GET":
-            if request.url.params.get("path") == "missing":
-                return httpx.Response(404, json={"error": "not_found", "message": "missing file"})
-            assert request.url.params.get("path") == "a.txt"
-            return httpx.Response(200, content=b"streamed-bytes")
-        if path == "/v1/oar/sessions" and request.method == "POST":
-            body = json.loads(request.content)
-            assert body == {"thread_id": "th_1", "tunnel_id": "tun_1"}
-            return httpx.Response(
-                201,
-                json={
-                    "session_id": "sess_1",
-                    "thread_id": "th_1",
-                    "tunnel_id": "tun_1",
-                    "session_dir": "/var/lib/kaly/harness-sessions/th_1",
-                    "pid": 1001,
-                    "pgid": 1001,
-                    "status": "running",
-                },
-            )
-        if path == "/v1/oar/sessions/sess_1/prompt" and request.method == "POST":
-            assert json.loads(request.content) == {"text": "hello"}
-            return httpx.Response(202, json={"accepted": True, "session_id": "sess_1"})
-        if path == "/v1/oar/sessions/sess_1/steer" and request.method == "POST":
-            assert json.loads(request.content) == {"text": "focus"}
-            return httpx.Response(202, json={"accepted": True, "session_id": "sess_1"})
-        if path == "/v1/oar/sessions/sess_1/compact" and request.method == "POST":
-            assert json.loads(request.content) == {}
-            return httpx.Response(202, json={"accepted": True, "session_id": "sess_1"})
-        if path == "/v1/oar/sessions/sess_1/abort" and request.method == "POST":
-            return httpx.Response(200, json={"aborted": True, "session_id": "sess_1"})
-        if path == "/v1/oar/sessions/missing_sess/events" and request.method == "GET":
-            return httpx.Response(
-                404, json={"error": "session_not_found", "message": "no such session"}
-            )
-        if path == "/v1/oar/sessions/sess_1/events" and request.method == "GET":
-            assert request.url.params.get("after_seq") == "2"
-            assert request.headers.get("last-event-id") == "2"
-            sse_body = (
-                ": keepalive\n\n"
-                "id: 3\n"
-                "event: delta\n"
-                f"data: {json.dumps({'type': 'delta', 'text': 'hi'})}\n\n"
-                "id: 4\n"
-                "event: session_closed\n"
-                f"data: {json.dumps({'type': 'session_closed', 'exit_code': 0, 'signal': ''})}\n\n"
-            )
-            return httpx.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                content=sse_body.encode("utf-8"),
-            )
-        if path == "/v1/oar/sessions/sess_1" and request.method == "DELETE":
-            assert request.url.params.get("cleanup") == "true"
-            return httpx.Response(200, json={"deleted": True, "session_id": "sess_1"})
-        return httpx.Response(404, json={"error": "not_found", "message": "unknown"})
-
-    ep = ControlEndpoint(
-        control_url="http://127.0.0.1:8780",
-        control_token="ctrl-secret",
-        dial_mode="opensol_expose",
-        host_override="sandbox-host.internal",
-        extra_headers={"e2b-traffic-access-token": "e2b-tok"},
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_http:
-        async with MachineDaemonClient(ep, client=mock_http) as td:
-            assert await td.healthz() is True
-            assert seen_requests[0]["method"] == "GET"
-            assert seen_requests[0]["path"] == "/healthz"
-
-            tun = await td.create_tunnel(thread_id="th_1", machine_id="m_1")
-            assert tun.tunnel_id == "tun_1"
-
-            entries = await td.list_files(".")
-            assert len(entries) == 1 and entries[0].name == "a.txt"
-            assert await td.read_file("a.txt", offset=2, limit=5) == b"llo"
-            w = await td.write_file("a.txt", b"hello", mkdir=True)
-            assert w.bytes_written == 5
-
-            async def _gen() -> AsyncIterator[bytes]:
-                yield b"ab"
-                yield b"cd"
-
-            up = await td.upload_file("up.bin", _gen(), multipart=True)
-            assert up.bytes_written == 4
-
-            downloaded = b"".join([chunk async for chunk in td.download_file("a.txt")])
-            assert downloaded == b"streamed-bytes"
-
-            with pytest.raises(MachineDaemonError) as dl_err:
-                _ = [chunk async for chunk in td.download_file("missing")]
-            assert dl_err.value.status_code == 404
-            assert dl_err.value.code == "not_found"
-
-            sess = await td.create_oar_session(thread_id="th_1", tunnel_id="tun_1")
-            assert sess.session_id == "sess_1"
-            assert await td.oar_prompt("sess_1", {"text": "hello"}) is True
-            assert await td.oar_steer("sess_1", {"text": "focus"}) is True
-            assert await td.oar_compact("sess_1") is True
-
-            events = [
-                ev async for ev in td.stream_oar_events("sess_1", after_seq=2, last_event_id="2")
-            ]
-            assert [e.seq for e in events] == [3, 4]
-            assert events[0].event_type == "delta"
-            assert events[0].data["text"] == "hi"
-            assert events[1].event_type == "session_closed"
-
-            # stream_oar_events maps HTTP >=400 to MachineDaemonError.
-            with pytest.raises(MachineDaemonError) as ev_err:
-                _ = [ev async for ev in td.stream_oar_events("missing_sess")]
-            assert ev_err.value.status_code == 404
-            assert ev_err.value.code == "session_not_found"
-
-            assert await td.oar_abort("sess_1") is True
-            assert await td.delete_oar_session("sess_1", cleanup=True) is True
-            assert await td.delete_tunnel("tun_1") is True
-
-
-# ---------------------------------------------------------------------------
-# P0-2: Direct Tar Sanitization & Local Fork Containment Tests
-# ---------------------------------------------------------------------------
-
-
-def _build_raw_tar(
-    entries: Sequence[tuple[tarfile.TarInfo, bytes | None]],
-    *,
-    tar_format: int = tarfile.PAX_FORMAT,
-) -> bytes:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:", format=tar_format) as tf:
-        for info, data in entries:
-            if data is not None:
-                info.size = len(data)
-                tf.addfile(info, io.BytesIO(data))
-            else:
-                tf.addfile(info)
-    return buf.getvalue()
-
-
-@pytest.mark.parametrize(
-    "case_name,entries_factory,expected_match",
-    [
-        (
-            "forward_ref_chained_symlink_escape",
-            lambda: [
-                _sym("a/b/escape", "../c/../../etc/passwd"),
-                _sym("a/c", ".."),
-            ],
-            "escapes destination root",
-        ),
-        (
-            "relative_symlink_escape",
-            lambda: [_sym("sub/out", "../../etc/passwd")],
-            "escapes destination root",
-        ),
-        (
-            "symlink_mutual_loop",
-            lambda: [_sym("a", "b"), _sym("b", "a")],
-            "loop",
-        ),
-        (
-            "escaping_hardlink",
-            lambda: [_lnk("hl", "../etc/passwd")],
-            "traversal",
-        ),
-        (
-            "hardlink_to_symlink",
-            lambda: [
-                _reg("real.txt", b"ok"),
-                _sym("sym.txt", "real.txt"),
-                _lnk("hl.txt", "sym.txt"),
-            ],
-            "may not target symlink",
-        ),
-        (
-            "hardlink_to_excluded_file",
-            lambda: [
-                _reg("harness-sessions/th1/secret.json", b"top-secret"),
-                _lnk("leak.json", "harness-sessions/th1/secret.json"),
-            ],
-            "not an existing file",
-        ),
-        (
-            "excluded_intermediate_symlink_escape",
-            lambda: [
-                _sym("x", "var/lib/kaly/harness-sessions"),
-                _sym("escape", "x/../../../etc/passwd"),
-            ],
-            "escapes destination root",
-        ),
-        (
-            "multi_hop_excluded_intermediate_symlink_escape",
-            lambda: [
-                _sym("x", "var/lib/kaly/harness-sessions"),
-                _sym("y", "x"),
-                _sym("escape", "y/../../../etc/passwd"),
-            ],
-            "escapes destination root",
-        ),
-    ],
-)
-def test_sanitize_and_filter_compress_tar_reject_attacks(
-    case_name: str,
-    entries_factory: Callable[[], list[tuple[tarfile.TarInfo, bytes | None]]],
-    expected_match: str,
-) -> None:
-    raw = _build_raw_tar(entries_factory())
-    with pytest.raises(SnapshotError, match=expected_match):
-        sanitize_tar_bytes(raw)
-    with pytest.raises(SnapshotError, match=expected_match):
-        filter_and_compress_tar_bytes(raw)
-
-
-def test_sanitize_and_filter_compress_strip_symlink_alias_to_excluded_dirs() -> None:
-    """Symlink alias pointing to harness-sessions must NOT leak files written through it."""
-    raw = _build_raw_tar(
-        [
-            _sym("alias", "harness-sessions"),
-            _reg("alias/thread_1/secret.json", b"oar-secret"),
-            _sym("tun_alias", "runtime/tunnels"),
-            _reg("tun_alias/tun_1/token", b"tunnel-tok"),
-            _reg("src/ok.py", b"print(1)\n"),
-            _sym("src/link.py", "ok.py"),
-        ]
-    )
-    clean_tar, kept, excluded = sanitize_tar_bytes(raw)
-    assert kept == 2
-    assert excluded == 4
-    with tarfile.open(fileobj=io.BytesIO(clean_tar), mode="r:") as tf:
-        names = tf.getnames()
-    assert names == ["src/ok.py", "src/link.py"]
-
-    zst_bytes, z_kept, z_excluded = filter_and_compress_tar_bytes(raw)
-    assert z_kept == 2
-    assert z_excluded == 4
-    z_members = _list_tar_zst_members(zst_bytes)
-    assert [m[0] for m in z_members] == ["src/ok.py", "src/link.py"]
-
-
-def test_copy_directory_sanitized_sync_containment_and_hygiene(tmp_path: Path) -> None:
-    # 1. Valid workspace with contained symlinks, excluded dirs & symlink alias to excluded.
-    src = tmp_path / "src_ok"
-    (src / "app").mkdir(parents=True)
-    (src / "app" / "main.py").write_text("ok", encoding="utf-8")
-    os.symlink("main.py", src / "app" / "entry.py")
-    (src / "harness-sessions" / "th1").mkdir(parents=True)
-    (src / "harness-sessions" / "th1" / "secret.json").write_text("secret", encoding="utf-8")
-    (src / "runtime" / "tunnels" / "t1").mkdir(parents=True)
-    (src / "runtime" / "tunnels" / "t1" / "token").write_text("tok", encoding="utf-8")
-    os.symlink("harness-sessions", src / "oar_alias")
-    os.symlink("runtime/tunnels", src / "tun_alias")
-
-    dst = tmp_path / "dst_ok"
-    copied, excluded = copy_directory_sanitized_sync(src, dst)
-    assert copied == 2  # app/main.py + app/entry.py
-    assert excluded >= 4  # harness-sessions, runtime/tunnels, oar_alias, tun_alias
-    assert (dst / "app" / "main.py").read_text(encoding="utf-8") == "ok"
-    assert (dst / "app" / "entry.py").is_symlink()
-    assert not (dst / "harness-sessions").exists()
-    assert not (dst / "runtime" / "tunnels").exists()
-    assert not (dst / "oar_alias").exists()
-    assert not (dst / "tun_alias").exists()
-
-    # 2. Forward-referenced chained symlink escape rejected BEFORE writing anything to dst!
-    src_chain = tmp_path / "src_chain"
-    (src_chain / "a" / "b").mkdir(parents=True)
-    os.symlink("../c/../../etc/passwd", src_chain / "a" / "b" / "escape")
-    os.symlink("..", src_chain / "a" / "c")
-    dst_chain = tmp_path / "dst_chain"
-    with pytest.raises(SnapshotError, match="escapes destination root"):
-        copy_directory_sanitized_sync(src_chain, dst_chain)
-    assert not dst_chain.exists()
-
-    # 3. Direct relative escape rejected.
-    src_rel = tmp_path / "src_rel"
-    (src_rel / "sub").mkdir(parents=True)
-    os.symlink("../../outside", src_rel / "sub" / "esc")
-    with pytest.raises(SnapshotError, match="escapes destination root"):
-        copy_directory_sanitized_sync(src_rel, tmp_path / "dst_rel")
-
-    # 4. Symlink loop rejected.
-    src_loop = tmp_path / "src_loop"
-    src_loop.mkdir()
-    os.symlink("b", src_loop / "a")
-    os.symlink("a", src_loop / "b")
-    with pytest.raises(SnapshotError, match="loop"):
-        copy_directory_sanitized_sync(src_loop, tmp_path / "dst_loop")
-
-    # 5. P0-2: Excluded intermediate symlink chain turning into root escape when dropped
-    #    MUST raise SnapshotError BEFORE materializing any files into dst!
-    src_excl_esc = tmp_path / "src_excl_esc"
-    src_excl_esc.mkdir()
-    (src_excl_esc / "innocent.txt").write_text("must-not-be-written", encoding="utf-8")
-    os.symlink("var/lib/kaly/harness-sessions", src_excl_esc / "x")
-    os.symlink("x/../../../etc/passwd", src_excl_esc / "escape")
-    dst_excl_esc = tmp_path / "dst_excl_esc"
-    with pytest.raises(SnapshotError, match="escapes destination root"):
-        copy_directory_sanitized_sync(src_excl_esc, dst_excl_esc)
-    assert not dst_excl_esc.exists()

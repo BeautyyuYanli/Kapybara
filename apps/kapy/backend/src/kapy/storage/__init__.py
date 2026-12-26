@@ -1,10 +1,4 @@
-"""Independent lightweight SQLModel database layer for Kapy.
-
-Stores only Kapy-owned product configuration (providers, machine profiles,
-agents) and thin channel bookmarks. Never duplicates Kaly runtime state.
-Importing this package registers all four SQLModel tables on ``target_metadata``
-so Alembic autogenerate and runtime initialization see the complete schema.
-"""
+"""Kapy independent database models, engine setup, secret manager, and repository."""
 
 from __future__ import annotations
 
@@ -17,10 +11,17 @@ from .db import (
     normalize_sync_database_url,
 )
 from .models import (
+    AGENT_ID_PREFIX,
+    MACHINE_PROFILE_ID_PREFIX,
+    MESSAGE_ID_PREFIX,
+    PROVIDER_ID_PREFIX,
+    ROOM_ID_PREFIX,
     KapyAgent,
-    KapyChannelBookmark,
     KapyMachineProfile,
     KapyProvider,
+    KapyRoom,
+    KapyRoomMember,
+    KapyRoomMessage,
     UTCDateTime,
     compute_agent_snapshot_hash,
     generate_prefixed_id,
@@ -28,12 +29,12 @@ from .models import (
 )
 from .repository import (
     AgentPatch,
-    BookmarkPatch,
     ConflictError,
     KapyRepository,
     MachineProfilePatch,
     NotFoundError,
     ProviderPatch,
+    RoomPatch,
     StorageError,
 )
 from .secrets import SecretManager, SecretResolutionError, SecretValidationError
@@ -41,17 +42,24 @@ from .secrets import SecretManager, SecretResolutionError, SecretValidationError
 target_metadata = SQLModel.metadata
 
 __all__ = [
+    "AGENT_ID_PREFIX",
+    "MACHINE_PROFILE_ID_PREFIX",
+    "MESSAGE_ID_PREFIX",
+    "PROVIDER_ID_PREFIX",
+    "ROOM_ID_PREFIX",
     "AgentPatch",
-    "BookmarkPatch",
     "ConflictError",
     "KapyAgent",
-    "KapyChannelBookmark",
     "KapyMachineProfile",
     "KapyProvider",
     "KapyRepository",
+    "KapyRoom",
+    "KapyRoomMember",
+    "KapyRoomMessage",
     "MachineProfilePatch",
     "NotFoundError",
     "ProviderPatch",
+    "RoomPatch",
     "SecretManager",
     "SecretResolutionError",
     "SecretValidationError",

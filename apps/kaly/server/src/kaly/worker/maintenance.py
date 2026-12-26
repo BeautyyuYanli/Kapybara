@@ -1,26 +1,19 @@
-"""Leader-elected Worker maintenance: Lease Reaper, Stage 2/3 GC, Idle Stopper, and queue depth.
+"""Leader-elected Worker maintenance: Reaper, Stage 2/3 GC, Idle Stopper, and Checkpoint Pruner.
 
-Implements Design 01 §2.3, §4.1, Design 07 §2.3, and Proposal §4.3:
-- Uses a dedicated PostgreSQL session connection executing
-  ``SELECT pg_try_advisory_lock(:lock_id)`` with a fixed 64-bit Kaly lock
-  key so exactly one active Worker replica runs maintenance sweeps at any time
-  (releasing via ``pg_advisory_unlock`` on shutdown or automatically on crash).
-- Exposes both a background loop (``start`` / ``stop``) and deterministic
-  single-pass methods for direct testing:
-  1. ``run_lease_reaper_once``: reaps expired leases into ``interrupted`` via
-     ``repositories.reap_expired_leases`` and publishes wake nudges when
-     ``requeue_reaped_threads=True``.
-  2. ``run_machine_and_tombstone_gc_once``: Stage 2 retired Machine physical
-     destruction (with exponential backoff on transient failures) and Stage 3
-     Tombstone purging (destroying remaining Machines first and retaining the
-     Tombstone unpurged if any physical destroy or artifact purge fails).
-  3. ``run_idle_stopper_once``: Generalized Worker Idle Stopper for registered
-     backends with ``sleep_behavior == "ephemeral"`` and
-     ``supports_native_set_timeout is False``, preserving logical
-     ``status="active"``, paginating past watermarked rows, and respecting
-     per-profile ``idle_stop_ttl_seconds``.
-  4. ``update_queue_depth_metric_once``: updates
-     ``kaly_pending_work_queue_depth`` from PostgreSQL.
+Implements Design 01 §2.3 & §4.1, Design 04 §2.2 (D8):
+- Acquires a PostgreSQL session advisory lock (``pg_try_advisory_lock``) so
+  exactly one active Worker replica runs periodic sweeps at a time.
+- 1. ``run_lease_reaper_once``: harvests expired running Thread leases into
+     ``interrupted`` and publishes wake nudges when ``requeue_reaped_threads=True``.
+- 2. ``run_machine_and_tombstone_gc_once``: Stage-2 retired managed Machine
+     physical destruction + Stage-3 Tombstone physical purge (destroying
+     remaining Machines and calling ``ArtifactStore.purge_scope`` first).
+- 3. ``run_idle_stopper_once``: Generalized Worker Idle Stopper for ``managed``
+     ``ephemeral`` OpenSOL backends without native ``set_timeout`` (O1),
+     preserving logical ``status="active"``.
+- 4. ``run_checkpoint_pruner_once``: prunes expired cold working-memory
+     ``kaly_thread_checkpoints`` beyond ``checkpoint_cold_ttl_hours``.
+- 5. ``update_queue_depth_metric_once``: updates ``kaly_pending_work_queue_depth``.
 """
 
 from __future__ import annotations
@@ -36,16 +29,16 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlmodel import col, select
 
-from kaly.loop.checkpoint import machine_handle_from_row
 from kaly.machine.backend import MachineLostError
 from kaly.machine.keepalive import KeepAwakeManager
 from kaly.machine.registry import MachineBackendRegistry
+from kaly.machine.service import machine_handle_from_row
 from kaly.spi.plumbing import KalyMetrics, compute_backoff_seconds
 from kaly.spi.protocols import ArtifactStore
 from kaly.storage import repositories
 from kaly.storage.db import Database
-from kaly.storage.models import Machine, Thread, Tombstone
-from kaly.storage.redis import RedisClient
+from kaly.storage.models import Machine, Thread
+from kaly.storage.redis import RedisClient, publish_notifications_best_effort
 
 logger = logging.getLogger(__name__)
 
@@ -70,11 +63,12 @@ class MaintenanceSweepResult:
     reaped_thread_ids: tuple[str, ...] = ()
     gc: GcSweepResult = field(default_factory=GcSweepResult)
     idle_stopped_machine_ids: tuple[str, ...] = ()
+    pruned_checkpoints: int = 0
     pending_work_queue_depth: int = 0
 
 
 class LeaderMaintenanceRunner:
-    """PG-advisory-lock maintenance runner for Reaper, GC, Idle Stopper, and queue metrics."""
+    """PG-advisory-lock maintenance runner for Reaper, GC, Idle Stopper, and Checkpoint pruner."""
 
     def __init__(
         self,
@@ -87,6 +81,7 @@ class LeaderMaintenanceRunner:
         metrics: KalyMetrics | None = None,
         requeue_reaped_threads: bool = True,
         idle_stop_ttl_seconds: int = 900,
+        checkpoint_cold_ttl_hours: int = 168,
         sweep_interval_seconds: float = 10.0,
         lock_key: int = KALY_MAINTENANCE_LOCK_KEY,
     ) -> None:
@@ -98,6 +93,7 @@ class LeaderMaintenanceRunner:
         self._metrics = metrics
         self._requeue_reaped_threads = requeue_reaped_threads
         self._idle_stop_ttl_seconds = max(1, idle_stop_ttl_seconds)
+        self._checkpoint_cold_ttl_hours = max(1, checkpoint_cold_ttl_hours)
         self._sweep_interval_seconds = max(0.05, sweep_interval_seconds)
         self._lock_key = lock_key
 
@@ -105,16 +101,17 @@ class LeaderMaintenanceRunner:
         self._is_leader = False
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
-        # Tracks machine_id -> last_used_at watermark already stopped to avoid redundant stops.
         self._stopped_watermarks: dict[str, datetime] = {}
 
     @property
     def is_leader(self) -> bool:
-        """Return ``True`` while this runner holds the PostgreSQL advisory lock."""
         return self._is_leader
 
     async def try_acquire_leadership(self) -> bool:
         """Attempt to acquire (or verify liveness of) the session-level PG advisory lock."""
+        if self._database.engine.dialect.name != "postgresql":
+            self._is_leader = True
+            return True
         if self._is_leader and self._leader_conn is not None and not self._leader_conn.closed:
             lock_hi = (self._lock_key >> 32) & 0xFFFFFFFF
             lock_lo = self._lock_key & 0xFFFFFFFF
@@ -138,8 +135,7 @@ class LeaderMaintenanceRunner:
                     return True
             except Exception:
                 logger.warning(
-                    "Leader advisory lock liveness probe failed; re-acquiring leadership",
-                    exc_info=True,
+                    "Leader advisory lock probe failed; re-acquiring leadership", exc_info=True
                 )
         await self.release_leadership()
         conn = await self._database.engine.connect()
@@ -162,7 +158,6 @@ class LeaderMaintenanceRunner:
             raise
 
     async def release_leadership(self) -> None:
-        """Explicitly unlock the advisory lock and close the dedicated leader connection."""
         conn = self._leader_conn
         was_leader = self._is_leader
         self._leader_conn = None
@@ -182,14 +177,12 @@ class LeaderMaintenanceRunner:
                     await conn.close()
 
     def start(self) -> None:
-        """Start the background leader-election and maintenance sweep loop."""
         if self._task is not None and not self._task.done():
             return
         self._stop_event.clear()
         self._task = asyncio.create_task(self._run_loop(), name="kaly-leader-maintenance")
 
     async def stop(self) -> None:
-        """Stop the background loop and release the PostgreSQL advisory lock cleanly."""
         self._stop_event.set()
         if self._task is not None and not self._task.done():
             self._task.cancel()
@@ -218,50 +211,37 @@ class LeaderMaintenanceRunner:
         finally:
             await self.release_leadership()
 
-    # ------------------------------------------------------------------
-    # Deterministic Single-Pass Sweeps
-    # ------------------------------------------------------------------
-
     async def run_once(self, *, now: datetime | None = None) -> MaintenanceSweepResult:
-        """Execute all 4 maintenance passes once (Reaper, Stage 2/3 GC, Idle Stopper, Depth)."""
+        """Execute all 5 maintenance passes deterministically once."""
         reaped = await self.run_lease_reaper_once(now=now)
         gc_res = await self.run_machine_and_tombstone_gc_once(now=now)
         stopped = await self.run_idle_stopper_once(now=now)
+        pruned = await self.run_checkpoint_pruner_once(now=now)
         depth = await self.update_queue_depth_metric_once()
         return MaintenanceSweepResult(
             reaped_thread_ids=tuple(reaped),
             gc=gc_res,
             idle_stopped_machine_ids=tuple(stopped),
+            pruned_checkpoints=pruned,
             pending_work_queue_depth=depth,
         )
 
     async def run_lease_reaper_once(
         self, *, batch_size: int = 50, now: datetime | None = None
     ) -> list[str]:
-        """Reap expired running Thread leases into ``interrupted`` and optionally publish wakes."""
         async with self._database.session() as session:
-            reaped = await repositories.reap_expired_leases(
+            reaped_ids, notifications = await repositories.reap_expired_leases(
                 session,
-                batch_size=batch_size,
                 requeue=self._requeue_reaped_threads,
+                limit=batch_size,
                 now=now,
             )
-            reaped_ids = [t.thread_id for t in reaped]
             await session.commit()
-
-        if self._requeue_reaped_threads and self._redis is not None:
-            for tid in reaped_ids:
-                with contextlib.suppress(Exception):
-                    await self._redis.publish_wake(tid)
+        if notifications:
+            await publish_notifications_best_effort(self._redis, notifications)
         return reaped_ids
 
-    async def _destroy_physical_machine(
-        self,
-        machine: Machine,
-        *,
-        ts: datetime,
-    ) -> bool:
-        """Idempotently destroy one physical Machine and update its DB status / GC backoff."""
+    async def _destroy_physical_machine(self, machine: Machine, *, ts: datetime) -> bool:
         await self._keep_awake_manager.cancel(machine.machine_id)
         try:
             backend = self._registry.get(machine.backend_type)
@@ -273,13 +253,12 @@ class LeaderMaintenanceRunner:
                 base_seconds=10.0,
                 max_seconds=3600.0,
             )
-            next_gc = ts + timedelta(seconds=backoff_seconds)
             async with self._database.session() as session:
                 await repositories.record_machine_gc_failure(
                     session,
                     machine.machine_id,
                     error=str(exc),
-                    next_gc_at=next_gc,
+                    backoff_seconds=backoff_seconds,
                     now=ts,
                 )
                 await session.commit()
@@ -294,16 +273,15 @@ class LeaderMaintenanceRunner:
     async def run_machine_and_tombstone_gc_once(
         self, *, limit: int = 50, now: datetime | None = None
     ) -> GcSweepResult:
-        """Execute Stage 2 retired Machine destruction and Stage 3 Tombstone physical purge."""
         ts = now if now is not None else datetime.now(UTC)
         destroyed_ids: list[str] = []
         failed_ids: list[str] = []
         purged_tombstones: list[tuple[str, str]] = []
         deferred_tombstones: list[tuple[str, str]] = []
 
-        # Stage 2: Scan retired Machines due for physical destruction.
+        # Stage 2: Destroy retired managed Machines
         async with self._database.session() as session:
-            due_machines = await repositories.list_machines_due_for_gc(
+            due_machines = await repositories.list_retired_managed_machines_for_gc(
                 session, limit=limit, now=ts
             )
 
@@ -313,23 +291,11 @@ class LeaderMaintenanceRunner:
             else:
                 failed_ids.append(machine.machine_id)
 
-        # Stage 3: Scan unpurged Tombstones (`purged_at IS NULL`).
+        # Stage 3: Purge Tombstones
         async with self._database.session() as session:
-            tombstones = list(
-                (
-                    await session.execute(
-                        select(Tombstone)
-                        .where(col(Tombstone.purged_at).is_(None))
-                        .order_by(col(Tombstone.created_at).asc())
-                        .limit(limit)
-                    )
-                )
-                .scalars()
-                .all()
-            )
+            tombstones = await repositories.list_tombstones(session)
 
-        for tomb in tombstones:
-            # Find any remaining non-destroyed Machines in this tombstone's scope.
+        for tomb in tombstones[:limit]:
             async with self._database.session() as session:
                 if tomb.scope_type == "resource_group":
                     scope_pred: Any = col(Machine.resource_group_id) == tomb.scope_id
@@ -351,7 +317,6 @@ class LeaderMaintenanceRunner:
             all_destroyed = True
             for machine in remaining_machines:
                 if machine.ownership_mode == "attached":
-                    # Never physically destroy attached external hosts; only detach local handles.
                     try:
                         backend = self._registry.get(machine.backend_type)
                         detach_fn = getattr(backend, "detach", None)
@@ -373,7 +338,6 @@ class LeaderMaintenanceRunner:
                     all_destroyed = False
 
             if not all_destroyed:
-                # Retain tombstone unpurged when any physical Machine destroy failed transiently.
                 deferred_tombstones.append((tomb.scope_type, tomb.scope_id))
                 continue
 
@@ -398,7 +362,6 @@ class LeaderMaintenanceRunner:
                     session,
                     scope_type=tomb.scope_type,  # type: ignore[arg-type]
                     scope_id=tomb.scope_id,
-                    now=ts,
                 )
                 await session.commit()
             purged_tombstones.append((tomb.scope_type, tomb.scope_id))
@@ -411,12 +374,8 @@ class LeaderMaintenanceRunner:
         )
 
     def _resolve_idle_ttl_for_machine(
-        self,
-        machine: Machine,
-        *,
-        profile_id: str | None,
+        self, machine: Machine, *, profile_id: str | None
     ) -> int:
-        """Resolve per-profile ``idle_stop_ttl_seconds`` via public runtime helper."""
         runtime = self._registry.opensol_runtime
         if runtime is not None:
             return runtime.resolve_idle_stop_ttl(
@@ -431,15 +390,14 @@ class LeaderMaintenanceRunner:
         runtime = self._registry.opensol_runtime
         if runtime is not None:
             return runtime.min_idle_stop_ttl(
-                eligible_types,
-                default_ttl=self._idle_stop_ttl_seconds,
+                eligible_types, default_ttl=self._idle_stop_ttl_seconds
             )
         return max(1, self._idle_stop_ttl_seconds)
 
     async def run_idle_stopper_once(
         self, *, limit: int = 50, now: datetime | None = None
     ) -> list[str]:
-        """Stop all idle ``managed`` ephemeral Machines while preserving logical ``active``."""
+        """Stop idle ``managed`` ephemeral Machines while preserving logical ``active``."""
         caps_by_type = self._registry.list_capabilities(ownership_mode="managed")
         eligible_types = [
             btype
@@ -449,105 +407,82 @@ class LeaderMaintenanceRunner:
         if not eligible_types:
             return []
 
+        eligible_set = set(eligible_types)
         ts = now if now is not None else datetime.now(UTC)
         min_ttl = self._compute_min_eligible_ttl(eligible_types)
         broad_cutoff = ts - timedelta(seconds=min_ttl)
         runtime = self._registry.opensol_runtime
 
+        async with self._database.session() as session:
+            candidates = await repositories.list_machines_for_idle_stop(
+                session, idle_before=broad_cutoff, limit=limit, now=ts
+            )
+
         stopped_ids: list[str] = []
-        processed_non_watermarked = 0
-        cursor_ts: datetime | None = None
-        cursor_mid: str | None = None
+        for machine in candidates:
+            if machine.backend_type not in eligible_set:
+                continue
+            if self._stopped_watermarks.get(machine.machine_id) == machine.last_used_at:
+                continue
+            handle = machine_handle_from_row(machine)
+            effective_ttl = self._resolve_idle_ttl_for_machine(
+                machine, profile_id=handle.profile_id
+            )
+            if machine.last_used_at >= ts - timedelta(seconds=effective_ttl):
+                continue
+            if runtime is not None and runtime.has_active_lease(machine.machine_id):
+                continue
 
-        # Paginate across keyset (last_used_at, machine_id) so watermarked rows never starve #51+.
-        while processed_non_watermarked < limit:
-            async with self._database.session() as session:
-                batch = await repositories.list_idle_machines_for_stop(
-                    session,
-                    backend_types=eligible_types,
-                    idle_before=broad_cutoff,
-                    limit=limit,
-                    now=ts,
-                    after_last_used_at=cursor_ts,
-                    after_machine_id=cursor_mid,
-                )
-            if not batch:
-                break
+            backend = self._registry.get(machine.backend_type)
+            stop_status_fn = getattr(backend, "stop_idle_status", None)
+            stop_fn = getattr(backend, "stop_idle", None)
+            if not callable(stop_status_fn) and not callable(stop_fn):
+                continue
 
-            for machine in batch:
-                cursor_ts = machine.last_used_at
-                cursor_mid = machine.machine_id
-
-                if self._stopped_watermarks.get(machine.machine_id) == machine.last_used_at:
-                    continue
-
-                handle = machine_handle_from_row(machine)
-                effective_ttl = self._resolve_idle_ttl_for_machine(
-                    machine, profile_id=handle.profile_id
-                )
-                if machine.last_used_at >= ts - timedelta(seconds=effective_ttl):
-                    continue
-
-                if runtime is not None and runtime.has_active_lease(machine.machine_id):
-                    continue
-
-                backend = self._registry.get(machine.backend_type)
-                stop_status_fn = getattr(backend, "stop_idle_status", None)
-                stop_fn = getattr(backend, "stop_idle", None)
-                if not callable(stop_status_fn) and not callable(stop_fn):
-                    continue
-
-                processed_non_watermarked += 1
-                try:
-                    if callable(stop_status_fn):
-                        status = await stop_status_fn(handle)
-                    else:
-                        assert callable(stop_fn)
-                        status = "stopped" if await stop_fn(handle) else "already_stopped"
-                except MachineLostError:
-                    # Watermark so subsequent sweeps do not loop inspect() / inflate metrics.
-                    self._stopped_watermarks[machine.machine_id] = machine.last_used_at
-                    logger.warning(
-                        "Idle stopper detected MachineLostError on %s (%s)",
-                        machine.machine_id,
-                        machine.backend_type,
+            try:
+                if callable(stop_status_fn):
+                    status = await stop_status_fn(handle)
+                else:
+                    assert callable(stop_fn)
+                    status = "stopped" if await stop_fn(handle) else "already_stopped"
+            except MachineLostError:
+                self._stopped_watermarks[machine.machine_id] = machine.last_used_at
+                if self._metrics is not None:
+                    self._metrics.inc_machine_lost(
+                        backend_type=machine.backend_type,
+                        machine_owner_rg_id=machine.resource_group_id,
                     )
-                    if self._metrics is not None:
-                        self._metrics.inc_machine_lost(
-                            backend_type=machine.backend_type,
-                            machine_owner_rg_id=machine.resource_group_id,
-                        )
-                    continue
-                except Exception:
-                    logger.warning(
-                        "Idle stopper transiently failed on %s (%s)",
-                        machine.machine_id,
-                        machine.backend_type,
-                        exc_info=True,
+                continue
+            except Exception:
+                logger.warning(
+                    "Idle stopper transiently failed on %s (%s)",
+                    machine.machine_id,
+                    machine.backend_type,
+                    exc_info=True,
+                )
+                continue
+
+            if status in ("stopped", "already_stopped"):
+                self._stopped_watermarks[machine.machine_id] = machine.last_used_at
+            if status == "stopped":
+                stopped_ids.append(machine.machine_id)
+                if self._metrics is not None:
+                    self._metrics.inc_machine_idle_stop(
+                        backend_type=machine.backend_type,
+                        machine_owner_rg_id=machine.resource_group_id,
                     )
-                    continue
-
-                # Watermark ONLY stopped / already_stopped machines; never watermark "pending"
-                # or "busy" sandboxes so they are re-evaluated once settled/idle.
-                if status in ("stopped", "already_stopped"):
-                    self._stopped_watermarks[machine.machine_id] = machine.last_used_at
-                if status == "stopped":
-                    stopped_ids.append(machine.machine_id)
-                    if self._metrics is not None:
-                        self._metrics.inc_machine_idle_stop(
-                            backend_type=machine.backend_type,
-                            machine_owner_rg_id=machine.resource_group_id,
-                        )
-                if processed_non_watermarked >= limit:
-                    break
-
-            if len(batch) < limit:
-                break
 
         return stopped_ids
 
+    async def run_checkpoint_pruner_once(self, *, now: datetime | None = None) -> int:
+        ts = now if now is not None else datetime.now(UTC)
+        cutoff = ts - timedelta(hours=self._checkpoint_cold_ttl_hours)
+        async with self._database.session() as session:
+            pruned = await repositories.prune_cold_checkpoints(session, older_than=cutoff)
+            await session.commit()
+        return pruned
+
     async def update_queue_depth_metric_once(self) -> int:
-        """Query ``COUNT(*) WHERE has_pending_work = true`` and update Prometheus gauge."""
         async with self._database.session() as session:
             depth = (
                 await session.execute(

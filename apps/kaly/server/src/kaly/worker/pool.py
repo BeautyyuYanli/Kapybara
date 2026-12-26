@@ -1,23 +1,15 @@
 """Multi-replica PostgreSQL ``SKIP LOCKED`` Worker claim pool, lease heartbeat, and drain.
 
-Implements Design 01 §1–2 (LD-5) and Proposal §4.2:
-- Subscribes to Redis ``WAKE_CHANNEL`` (auto-reconnecting on transient errors)
-  backed by a periodic ``poll_interval_seconds`` PostgreSQL fallback sweep so
-  Redis jitter never drops pending Threads.
-- Claims up to ``concurrency - active_count`` pending Threads atomically via
-  ``repositories.claim_pending_threads`` (``FOR UPDATE SKIP LOCKED`` +
-  monotonic ``fencing_token`` increment).
+Implements Design 01 §1–2 (LD-5):
+- Subscribes to Redis ``WAKE_CHANNEL`` backed by a periodic PostgreSQL fallback
+  sweep so Redis jitter never drops pending Threads.
+- Claims pending Threads atomically via ``repositories.claim_pending_threads``
+  (``FOR UPDATE SKIP LOCKED`` + monotonic ``fencing_token`` increment).
 - Renews every active Thread lease every ``lease_ttl_seconds / 3`` via
-  ``repositories.renew_lease``; on ``FencingError``, immediately cancels the
-  local turn task so a partitioned/stalled Worker can never corrupt state.
-- Updates ``KalyMetrics.set_worker_active_leases`` on every lease
-  acquisition/release and atomically writes an ISO-8601 heartbeat to
-  ``worker_health_file`` (when configured) on every claim-loop tick for
-  zero-port Docker ``HEALTHCHECK``.
-- Graceful ``drain()``: stops claiming new work immediately, waits up to
-  ``drain_grace_seconds`` for active turns to finish naturally, then signals
-  ``worker_draining`` so remaining active turns checkpoint ``interrupted``,
-  preserve pending work, and release leases for millisecond-scale takeover.
+  ``repositories.renew_thread_lease``; cancels the local turn immediately on
+  ``FencingError``.
+- Updates ``KalyMetrics.set_worker_active_leases`` and writes an atomic
+  ISO-8601 heartbeat to ``worker_health_file`` for zero-port container probes.
 """
 
 from __future__ import annotations
@@ -58,21 +50,13 @@ class ThreadTurnRunner(Protocol):
 
 
 def _touch_health_file_sync(path: Path) -> None:
-    """Atomically write an ISO-8601 UTC heartbeat timestamp to ``path``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = f"{datetime.now(UTC).isoformat()}\n".encode("ascii")
     write_bytes_atomic(path, payload, prefix=".tmp-health-", fsync=False)
 
 
 class WorkerPool:
-    """Sticky-free multi-replica Thread claim pool with fenced lease renewal and graceful drain.
-
-    ``runner`` must satisfy ``ThreadTurnRunner`` (``await runner.run_turn(thread_id,
-    fencing_token, drain_event=...)``). The pool owns lease heartbeats and cancels
-    the turn task immediately upon ``FencingError``; ``runner`` owns checkpointing
-    and normal lease release, while ``WorkerPool`` releases to ``interrupted`` as a
-    safety fallback if ``runner.run_turn`` raises an unhandled exception.
-    """
+    """Sticky-free multi-replica Thread claim pool with fenced lease renewal and graceful drain."""
 
     def __init__(
         self,
@@ -119,25 +103,20 @@ class WorkerPool:
 
     @property
     def worker_id(self) -> str:
-        """Unique replica identifier stamped into ``kaly_threads.lease_owner``."""
         return self._worker_id
 
     @property
     def active_lease_count(self) -> int:
-        """Number of Thread leases currently held by this Worker replica."""
         return len(self._active_tasks)
 
     @property
     def is_draining(self) -> bool:
-        """Return ``True`` once graceful drain has started."""
         return self._draining
 
     def nudge(self) -> None:
-        """Wake the claim loop immediately (e.g., from Redis or in-process tests)."""
         self._wake_event.set()
 
     def start(self) -> None:
-        """Launch the Redis wake subscriber (if configured) and DB claim loop."""
         self._draining = False
         self._stopped = False
         self._drain_event.clear()
@@ -154,7 +133,6 @@ class WorkerPool:
             )
 
     async def touch_health_file(self) -> None:
-        """Atomically update ``worker_health_file`` with the current UTC timestamp."""
         if self._health_file is None:
             return
         try:
@@ -165,7 +143,6 @@ class WorkerPool:
             )
 
     async def claim_once(self) -> list[str]:
-        """Claim up to remaining local concurrency slots and spawn leased turn tasks."""
         if self._draining or self._stopped:
             return []
         slots = self._concurrency - len(self._active_tasks)
@@ -182,9 +159,9 @@ class WorkerPool:
             await session.commit()
 
         claimed_ids: list[str] = []
-        for thread in claimed:
-            tid = thread.thread_id
-            token = thread.fencing_token
+        for entry in claimed:
+            tid = entry.thread.thread_id
+            token = entry.fencing_token
             claimed_ids.append(tid)
             task = asyncio.create_task(
                 self._run_leased_thread(tid, token),
@@ -208,7 +185,6 @@ class WorkerPool:
     async def _claim_loop(self) -> None:
         while not self._draining and not self._stopped:
             await self.touch_health_file()
-            # Clear BEFORE claim_once so nudges arriving during claim_once are never lost.
             self._wake_event.clear()
             try:
                 claimed = await self.claim_once()
@@ -259,7 +235,7 @@ class WorkerPool:
                 return
             try:
                 async with self._database.session() as session:
-                    await repositories.renew_lease(
+                    await repositories.renew_thread_lease(
                         session,
                         thread_id=thread_id,
                         expected_token=fencing_token,
@@ -311,11 +287,11 @@ class WorkerPool:
             if not fencing_lost.is_set():
                 with contextlib.suppress(Exception):
                     async with self._database.session() as session:
-                        await repositories.release_lease(
+                        await repositories.release_thread_lease(
                             session,
                             thread_id=thread_id,
                             expected_token=fencing_token,
-                            status="interrupted",
+                            target_status="interrupted",
                             has_pending_work=False,
                         )
                         await session.commit()
@@ -326,34 +302,26 @@ class WorkerPool:
                     await hb_task
 
     async def drain(self, *, grace_seconds: float | None = None) -> None:
-        """Stop claiming new work, wait for natural completion, then interrupt remaining turns."""
         self._draining = True
         self._wake_event.set()
 
-        if self._sub_task is not None and not self._sub_task.done():
-            self._sub_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._sub_task
+        for task in (self._sub_task, self._claim_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         self._sub_task = None
-
-        if self._claim_task is not None and not self._claim_task.done():
-            self._claim_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._claim_task
         self._claim_task = None
 
         effective_grace = (
             self._drain_grace_seconds if grace_seconds is None else max(0.0, grace_seconds)
         )
-
-        # Phase 1: Wait up to drain_grace_seconds for in-flight turns to finish naturally.
         active = list(self._active_tasks.values())
         if active and effective_grace > 0:
             _done, pending = await asyncio.wait(active, timeout=effective_grace)
         else:
             pending = set(active)
 
-        # Phase 2: Signal worker_draining so remaining turns checkpoint & release leases.
         if pending:
             self._drain_event.set()
             teardown_timeout = min(10.0, max(2.0, effective_grace))

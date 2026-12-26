@@ -1,14 +1,13 @@
 [project]
 name = "kaly-server"
 version = "0.1.0"
-description = "Kaly standalone headless persistent agent runtime (API v3; FastAPI + SQLModel + Alembic + Redis)"
+description = "Kaly standalone foundational persistent agent runtime (API v3; FastAPI + SQLModel + Alembic + Redis)"
 requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.16",
     "anyio>=4.12",
     "fastapi>=0.135",
-    "h2>=4.2",
-    "httpx>=0.28.1",
+    "httpx2>=2.18",
     "opentelemetry-api>=1.29",
     "opentelemetry-exporter-otlp-proto-http>=1.29",
     "opentelemetry-sdk>=1.29",
@@ -22,7 +21,6 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0",
     "sqlmodel>=0.0.24",
     "uvicorn[standard]>=0.35",
-    "websockets>=15,<17",
     "zstandard>=0.23",
 ]
 
@@ -31,6 +29,7 @@ kaly-server = "kaly.app:main"
 
 [project.entry-points."kaly.integrations"]
 standalone = "kaly.spi.standalone:build_adapter"
+builtin = "kaly.spi.standalone:build_adapter"
 
 [build-system]
 requires = ["uv_build>=0.11.13,<0.12.0"]

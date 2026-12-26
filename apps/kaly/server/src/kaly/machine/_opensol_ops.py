@@ -14,17 +14,18 @@ from __future__ import annotations
 import contextlib
 import math
 import mimetypes
+import re
+import shutil
+import tempfile
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 
-from ._opensol_daemon import sanitize_content_disposition_filename
 from .backend import (
     MachineBackendProfile,
     MachineConfigError,
-    MachineDaemonError,
     MachineError,
     MachineHandle,
     MachineLease,
@@ -70,34 +71,64 @@ def resolve_workspace_root(handle: MachineHandle, profile: MachineBackendProfile
     return DEFAULT_SANDBOX_WORKSPACE
 
 
+_SAFE_LOCAL_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def sanitize_content_disposition_filename(filename: str) -> str:
+    """Sanitize a filename for HTTP ``Content-Disposition`` headers."""
+    cleaned = filename.replace("\r", "").replace("\n", "").replace('"', "_").replace("\\", "_")
+    cleaned = cleaned.strip()
+    return cleaned or "download.bin"
+
+
+def _validate_local_segment(value: str, field_name: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or cleaned in (".", "..") or not _SAFE_LOCAL_SEGMENT_RE.match(cleaned):
+        raise MachineConfigError(
+            f"Invalid {field_name} segment {value!r} for managed local layout",
+            details={field_name: value},
+        )
+    return cleaned
+
+
+def create_local_layout_sync(
+    local_root: str | None,
+    namespace: str,
+    machine_id: str,
+) -> dict[str, str]:
+    """Atomically create isolated ``0700`` ``(root_dir, home_dir, workspace_dir)``."""
+    base = (
+        Path(local_root).resolve()
+        if local_root
+        else (Path(tempfile.gettempdir()) / "kaly-machines").resolve()
+    )
+    ns = _validate_local_segment(namespace, "namespace")
+    mid = _validate_local_segment(machine_id, "machine_id")
+    root_dir = (base / ns / mid).resolve()
+    home_dir = (root_dir / "home").resolve()
+    workspace_dir = (root_dir / "workspace").resolve()
+    for d in (root_dir, home_dir, workspace_dir):
+        d.mkdir(parents=True, mode=0o700, exist_ok=True)
+    return {
+        "root_dir": str(root_dir),
+        "home_dir": str(home_dir),
+        "workspace_dir": str(workspace_dir),
+    }
+
+
+def remove_local_dirs_sync(local_layout: Mapping[str, str]) -> None:
+    """Best-effort recursive cleanup of a managed local machine layout."""
+    root = local_layout.get("root_dir")
+    if root:
+        shutil.rmtree(Path(root), ignore_errors=True)
+
+
 def extra_exclude_prefixes(
     handle: MachineHandle,
     profile: MachineBackendProfile,
     workspace_root: str,
 ) -> tuple[str, ...]:
-    """Compute any custom ``oar_sessions_root`` prefix nested inside ``workspace_root``."""
-    raw_oar = profile.daemon_dial.oar_sessions_root or (
-        handle.local_layout.get("oar_sessions_root") if handle.local_layout else None
-    )
-    if not raw_oar:
-        return ()
-    try:
-        ws_path = PurePosixPath(workspace_root.rstrip("/") or "/")
-        oar_path = PurePosixPath(raw_oar.rstrip("/") or "/")
-        if oar_path.is_absolute() and ws_path.is_absolute():
-            rel = oar_path.relative_to(ws_path)
-            rel_str = rel.as_posix().strip("/")
-            if rel_str and rel_str != ".":
-                return (rel_str,)
-        elif not oar_path.is_absolute():
-            rel_str = oar_path.as_posix()
-            while rel_str.startswith("./"):
-                rel_str = rel_str[2:]
-            rel_str = rel_str.strip("/")
-            if rel_str and rel_str != "." and not rel_str.startswith(".."):
-                return (rel_str,)
-    except ValueError:
-        return ()
+    """Return any workspace-relative exclude prefixes for portable snapshots."""
     return ()
 
 
@@ -162,7 +193,7 @@ async def iter_bytes_chunks(data: bytes, chunk_size: int = 65536) -> AsyncIterat
 
 
 def _supports_o4_file_transfer(lease: MachineLease) -> bool:
-    if not lease.capabilities.files.enabled or not lease.profile.daemon_dial.enable_files:
+    if not lease.capabilities.files.enabled:
         return False
     if lease.connection is not None:
         cap_fn = getattr(lease.connection, "capabilities", None)
@@ -262,10 +293,7 @@ async def run_transfer_write_file(
                 f"File write is unsupported on machine '{handle.machine_id}' "
                 f"({handle.backend_type})"
             )
-        if (
-            lease.capabilities.files.mode == "ro"
-            or lease.profile.daemon_dial.files_mode == "ro"
-        ):
+        if lease.capabilities.files.mode == "ro":
             raise PermissionError(
                 f"File write is forbidden on read-only machine '{handle.machine_id}'"
             )
@@ -299,9 +327,8 @@ async def run_transfer_download_file(
 ) -> dict[str, Any]:
     raw = await _transfer_read_bytes(runtime, handle, path, operation_label="download")
     if len(raw) > max_binary_bytes:
-        raise MachineDaemonError(
+        raise MachineError(
             f"Downloaded file exceeds max_binary_bytes ({max_binary_bytes})",
-            status_code=413,
             code="payload_too_large",
             details={"size": len(raw), "max_binary_bytes": max_binary_bytes},
         )

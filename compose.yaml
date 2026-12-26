@@ -1,31 +1,30 @@
-# Production-grade 9-service split Docker Compose deployment for Kapy + Kaly v3.
+# Production-grade split Docker Compose deployment for Kapy + Kaly v3.
 #
-# Invariants:
-# - No KALY_MODE=all, no Vite dev server, no --reload, no shared databases.
-# - Zero host ports published on any backend or data service; only kapy-frontend
+# Architecture & Invariants (D1-D10):
+# - 6 core long-running services + 2 one-shot migration jobs:
+#   postgres (shared PG 17 with isolated logical DBs `kaly` & `kapy`),
+#   kaly-redis, kaly-gateway, kaly-worker, kapy-backend, kapy-frontend.
+# - No KALY_MODE=all, no Vite dev server, no --reload, zero cross-DB access.
+# - Zero host ports published on backend/data services; only kapy-frontend
 #   publishes :8080 (bound to 127.0.0.1 by default via KAPY_HTTP_BIND).
-# - kaly-worker binds zero inbound ports (ports and expose omitted) and uses
-#   a portless healthcheck probing /var/run/kaly/worker-healthy.
-# - The host Docker socket (${DOCKER_SOCK:-/var/run/docker.sock}) is mounted
-#   exclusively into kaly-worker (non-root UID 10001 with supplementary group
-#   DOCKER_GID) for OpenSOL `docker` managed machines, and kaly-worker joins
-#   the dedicated `managed-machines` bridge network so sibling managed containers
-#   are reachable via `opensol_expose` without publishing host ports or exposing
-#   internal data/control-plane networks.
-# - All 6 required secrets fail closed if unset or empty; run ./deploy/scripts/init-env.sh first.
+# - kaly-gateway connects directly to Tier-1 OpenSOL backends (zero Redis RPC, D5).
+# - kaly-worker binds zero inbound ports and integrates with kapy-backend via
+#   built-in config-driven HttpAdmissionProvider & OutboundCallbackWorker (D9).
+# - All required secrets fail closed if unset or empty; run ./deploy/scripts/init-env.sh first.
 
 x-kaly-build: &kaly-build
   context: .
   dockerfile: deploy/docker/kaly-server.Dockerfile
 
 x-kaly-common-env: &kaly-common-env
-  KALY_INTEGRATION: kapy
-  KALY_DATABASE_URL: postgresql+psycopg://${KALY_POSTGRES_USER:-kaly}:${KALY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@kaly-postgres:5432/${KALY_POSTGRES_DB:-kaly}
+  KALY_INTEGRATION: standalone
+  KALY_DATABASE_URL: postgresql+psycopg://${KALY_POSTGRES_USER:-kaly}:${KALY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@postgres:5432/${KALY_POSTGRES_DB:-kaly}
   KALY_REDIS_URL: redis://kaly-redis:6379/0
-  KAPY_INTEGRATION_ARTIFACT_BACKEND: local_fs
-  KAPY_INTEGRATION_ARTIFACT_DATA_DIR: /var/lib/kaly/artifacts
-  KAPY_INTEGRATION_ARTIFACT_BASE_URL: http://kaly-gateway:8000
-  KAPY_INTEGRATION_ARTIFACT_SIGNING_SECRET: ${KAPY_INTEGRATION_ARTIFACT_SIGNING_SECRET:?Run ./deploy/scripts/init-env.sh first}
+  KALY_ARTIFACT_BACKEND: local_fs
+  KALY_ARTIFACT_DATA_DIR: /var/lib/kaly/artifacts
+  KALY_ARTIFACT_BASE_URL: http://kaly-gateway:8000
+  KALY_ARTIFACT_SIGNING_SECRET: ${KALY_ARTIFACT_SIGNING_SECRET:?Run ./deploy/scripts/init-env.sh first}
+  KALY_MACHINE_LOCAL_ROOT: /var/lib/kaly/machines
 
 x-kapy-backend-build: &kapy-backend-build
   context: .
@@ -33,25 +32,29 @@ x-kapy-backend-build: &kapy-backend-build
 
 services:
   # -------------------------------------------------------------------------
-  # Data Services (strictly isolated PostgreSQL instances + Kaly Redis)
+  # Data Services (1 shared PostgreSQL 17 instance with 2 isolated DBs + Redis)
   # -------------------------------------------------------------------------
-  kaly-postgres:
+  postgres:
     image: postgres:17-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${KALY_POSTGRES_DB:-kaly}
-      POSTGRES_USER: ${KALY_POSTGRES_USER:-kaly}
-      POSTGRES_PASSWORD: ${KALY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Run ./deploy/scripts/init-env.sh first}
+      KALY_POSTGRES_DB: ${KALY_POSTGRES_DB:-kaly}
+      KALY_POSTGRES_USER: ${KALY_POSTGRES_USER:-kaly}
+      KALY_POSTGRES_PASSWORD: ${KALY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}
+      KAPY_POSTGRES_DB: ${KAPY_POSTGRES_DB:-kapy}
+      KAPY_POSTGRES_USER: ${KAPY_POSTGRES_USER:-kapy}
+      KAPY_POSTGRES_PASSWORD: ${KAPY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}
     volumes:
-      - kaly_pg_data:/var/lib/postgresql/data
+      - pg_data:/var/lib/postgresql/data
+      - ./deploy/postgres/init-dbs.sh:/docker-entrypoint-initdb.d/01-init-dbs.sh:ro
     networks:
       - kaly-data
+      - kapy-data
     healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          'pg_isready -U "${KALY_POSTGRES_USER:-kaly}" -d "${KALY_POSTGRES_DB:-kaly}"',
-        ]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -72,40 +75,18 @@ services:
       retries: 10
       start_period: 5s
 
-  kapy-postgres:
-    image: postgres:17-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: ${KAPY_POSTGRES_DB:-kapy}
-      POSTGRES_USER: ${KAPY_POSTGRES_USER:-kapy}
-      POSTGRES_PASSWORD: ${KAPY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}
-    volumes:
-      - kapy_pg_data:/var/lib/postgresql/data
-    networks:
-      - kapy-data
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          'pg_isready -U "${KAPY_POSTGRES_USER:-kapy}" -d "${KAPY_POSTGRES_DB:-kapy}"',
-        ]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-      start_period: 10s
-
   # -------------------------------------------------------------------------
-  # One-Shot Schema Migration Jobs
+  # One-Shot Independent Schema Migration Jobs
   # -------------------------------------------------------------------------
   kaly-migrate:
     build: *kaly-build
     restart: "no"
     command: ["alembic", "-c", "/app/apps/kaly/server/alembic.ini", "upgrade", "head"]
     depends_on:
-      kaly-postgres:
+      postgres:
         condition: service_healthy
     environment:
-      KALY_DATABASE_URL: postgresql+psycopg://${KALY_POSTGRES_USER:-kaly}:${KALY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@kaly-postgres:5432/${KALY_POSTGRES_DB:-kaly}
+      KALY_DATABASE_URL: postgresql+psycopg://${KALY_POSTGRES_USER:-kaly}:${KALY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@postgres:5432/${KALY_POSTGRES_DB:-kaly}
     networks:
       - kaly-data
 
@@ -114,15 +95,15 @@ services:
     restart: "no"
     command: ["alembic", "-c", "/app/apps/kapy/backend/alembic.ini", "upgrade", "head"]
     depends_on:
-      kapy-postgres:
+      postgres:
         condition: service_healthy
     environment:
-      KAPY_DATABASE_URL: postgresql+psycopg://${KAPY_POSTGRES_USER:-kapy}:${KAPY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@kapy-postgres:5432/${KAPY_POSTGRES_DB:-kapy}
+      KAPY_DATABASE_URL: postgresql+psycopg://${KAPY_POSTGRES_USER:-kapy}:${KAPY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@postgres:5432/${KAPY_POSTGRES_DB:-kapy}
     networks:
       - kapy-data
 
   # -------------------------------------------------------------------------
-  # Kaly Split Runtime: Stateless Gateway + Portless Worker
+  # Kaly Split Runtime: Stateless HTTP/SSE Gateway + Portless Worker
   # -------------------------------------------------------------------------
   kaly-gateway:
     build: *kaly-build
@@ -149,13 +130,16 @@ services:
       <<: *kaly-common-env
       KALY_MODE: gateway
       KALY_API_TOKEN: ${KALY_API_TOKEN:?Run ./deploy/scripts/init-env.sh first}
-      KALY_MEMBER_SIGNING_SECRET: ${KALY_MEMBER_SIGNING_SECRET:-}
-      KALY_MEMBER_CALLBACK_ALLOWED_HOSTS: ${KALY_MEMBER_CALLBACK_ALLOWED_HOSTS:-}
+    group_add:
+      - "${DOCKER_GID:-0}"
     volumes:
       - kaly_artifacts_data:/var/lib/kaly/artifacts
+      - kaly_machines_data:/var/lib/kaly/machines
+      - "${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock"
     networks:
       - kaly-data
       - app-edge
+      - machine-egress
     healthcheck:
       test:
         [
@@ -186,26 +170,21 @@ services:
       KALY_WORKER_CONCURRENCY: ${KALY_WORKER_CONCURRENCY:-8}
       KALY_WORKER_DRAIN_GRACE_SECONDS: "35"
       KALY_WORKER_HEALTH_FILE: /var/run/kaly/worker-healthy
-      KALY_MACHINE_DAEMON_BINARY: /usr/local/bin/kapy
-      KALY_MACHINE_DAEMON_ARGS: daemon
-      KALY_MACHINE_LOCAL_ROOT: /var/lib/kaly/machines
-      KALY_MACHINE_OAR_SESSIONS_ROOT: /var/lib/kaly/harness-sessions
-      KAPY_INTEGRATION_BASE_URL: http://kapy-backend:8001
-      KAPY_INTEGRATION_INTERNAL_TOKEN: ${KAPY_INTERNAL_TOKEN:?Run ./deploy/scripts/init-env.sh first}
-      KALY_MEMBER_WEBHOOK_SECRET: ${KALY_MEMBER_WEBHOOK_SECRET:-}
-      KALY_MEMBER_CALLBACK_ALLOWED_HOSTS: ${KALY_MEMBER_CALLBACK_ALLOWED_HOSTS:-}
+      KALY_ADMISSION_URL: http://kapy-backend:8001/internal/kaly/wake-admission
+      KALY_ADMISSION_TOKEN: ${KAPY_INTERNAL_TOKEN:?Run ./deploy/scripts/init-env.sh first}
+      KALY_CALLBACK_URL: http://kapy-backend:8001/internal/kaly/callbacks
+      KALY_CALLBACK_SECRET: ${KAPY_CALLBACK_SECRET:?Run ./deploy/scripts/init-env.sh first}
+      KALY_CALLBACK_ALLOWED_HOSTS: ${KALY_CALLBACK_ALLOWED_HOSTS:-kapy-backend}
     group_add:
       - "${DOCKER_GID:-0}"
     volumes:
       - kaly_artifacts_data:/var/lib/kaly/artifacts
-      - kaly_worker_machines_data:/var/lib/kaly/machines
-      - kaly_worker_oar_data:/var/lib/kaly/harness-sessions
+      - kaly_machines_data:/var/lib/kaly/machines
       - "${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock"
     networks:
       - kaly-data
       - kapy-internal
-      - worker-egress
-      - managed-machines
+      - machine-egress
     healthcheck:
       test:
         [
@@ -220,7 +199,7 @@ services:
       start_period: 15s
 
   # -------------------------------------------------------------------------
-  # Kapy Control Plane & Frontend Edge Proxy
+  # Kapy Host Control Plane & Nginx SSE Edge Proxy
   # -------------------------------------------------------------------------
   kapy-backend:
     build: *kapy-backend-build
@@ -232,10 +211,11 @@ services:
       kaly-gateway:
         condition: service_healthy
     environment:
-      KAPY_DATABASE_URL: postgresql+psycopg://${KAPY_POSTGRES_USER:-kapy}:${KAPY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@kapy-postgres:5432/${KAPY_POSTGRES_DB:-kapy}
+      KAPY_DATABASE_URL: postgresql+psycopg://${KAPY_POSTGRES_USER:-kapy}:${KAPY_POSTGRES_PASSWORD:?Run ./deploy/scripts/init-env.sh first}@postgres:5432/${KAPY_POSTGRES_DB:-kapy}
       KAPY_KALY_BASE_URL: http://kaly-gateway:8000
       KAPY_KALY_API_TOKEN: ${KALY_API_TOKEN:?Run ./deploy/scripts/init-env.sh first}
       KAPY_INTERNAL_TOKEN: ${KAPY_INTERNAL_TOKEN:?Run ./deploy/scripts/init-env.sh first}
+      KAPY_CALLBACK_SECRET: ${KAPY_CALLBACK_SECRET:?Run ./deploy/scripts/init-env.sh first}
       KAPY_SECRET_ENCRYPTION_KEY: ${KAPY_SECRET_ENCRYPTION_KEY:?Run ./deploy/scripts/init-env.sh first}
       KAPY_WEB_TOKEN: ${KAPY_WEB_TOKEN:-}
       WEB_CONCURRENCY: ${KAPY_WEB_CONCURRENCY:-2}
@@ -288,17 +268,13 @@ networks:
     internal: true
   frontend-edge:
     internal: true
-  worker-egress:
-    driver: bridge
-  managed-machines:
+  machine-egress:
     driver: bridge
   public-edge:
     driver: bridge
 
 volumes:
-  kaly_pg_data:
+  pg_data:
   kaly_redis_data:
-  kapy_pg_data:
   kaly_artifacts_data:
-  kaly_worker_machines_data:
-  kaly_worker_oar_data:
+  kaly_machines_data:

@@ -6,7 +6,7 @@ import asyncio
 import copy
 from typing import Any
 
-import httpx
+import httpx2
 
 from kaly.spi.plumbing import (
     AdmissionGuard,
@@ -127,18 +127,18 @@ async def test_admission_guard_classification_renewal_and_memory_creds() -> None
     assert tr.backoff_seconds == 7.0
 
     # HTTPStatusError 401 -> denied; 429 with Retry-After & 502 -> transient; timeout/transport
-    http_req = httpx.Request("POST", "https://host/admit")
-    err_401 = httpx.HTTPStatusError(
-        "unauth", request=http_req, response=httpx.Response(401, request=http_req)
+    http_req = httpx2.Request("POST", "https://host/admit")
+    err_401 = httpx2.HTTPStatusError(
+        "unauth", request=http_req, response=httpx2.Response(401, request=http_req)
     )
     res_401 = await AdmissionGuard(_StubAdmissionProvider(lambda _: err_401)).check(req_changed)
     assert res_401.status == "denied"
     assert res_401.status_code == 401
 
-    err_429 = httpx.HTTPStatusError(
+    err_429 = httpx2.HTTPStatusError(
         "rate limit",
         request=http_req,
-        response=httpx.Response(429, headers={"Retry-After": "11"}, request=http_req),
+        response=httpx2.Response(429, headers={"Retry-After": "11"}, request=http_req),
     )
     res_429 = await AdmissionGuard(_StubAdmissionProvider(lambda _: err_429)).check(req_changed)
     assert res_429.status == "transient_error"
@@ -146,8 +146,8 @@ async def test_admission_guard_classification_renewal_and_memory_creds() -> None
     assert res_429.retry_after_seconds == 11.0
     assert res_429.backoff_seconds == 11.0
 
-    err_502 = httpx.HTTPStatusError(
-        "bad gw", request=http_req, response=httpx.Response(502, request=http_req)
+    err_502 = httpx2.HTTPStatusError(
+        "bad gw", request=http_req, response=httpx2.Response(502, request=http_req)
     )
     res_502 = await AdmissionGuard(_StubAdmissionProvider(lambda _: err_502)).check(
         req_changed, attempt=4
@@ -155,7 +155,7 @@ async def test_admission_guard_classification_renewal_and_memory_creds() -> None
     assert res_502.status == "transient_error"
     assert res_502.backoff_seconds == 8.0
 
-    err_timeout = httpx.ReadTimeout("timed out", request=http_req)
+    err_timeout = httpx2.ReadTimeout("timed out", request=http_req)
     res_timeout = await AdmissionGuard(_StubAdmissionProvider(lambda _: err_timeout)).check(
         req_changed, attempt=2
     )
@@ -164,7 +164,7 @@ async def test_admission_guard_classification_renewal_and_memory_creds() -> None
     assert res_timeout.reason == "ReadTimeout"
     assert res_timeout.backoff_seconds == 2.0
 
-    err_conn = httpx.ConnectError("refused", request=http_req)
+    err_conn = httpx2.ConnectError("refused", request=http_req)
     res_conn = await AdmissionGuard(_StubAdmissionProvider(lambda _: err_conn)).check(
         req_changed, attempt=3
     )
@@ -313,25 +313,25 @@ def test_webhook_signing_against_independent_hmac_reference_vector() -> None:
 
 
 async def test_callback_dispatcher_retries_retry_after_exhaustion_and_queue_drops() -> None:
-    calls: list[httpx.Request] = []
+    calls: list[httpx2.Request] = []
     sleeps: list[float] = []
 
     async def fake_sleep(delay: float) -> None:
         sleeps.append(delay)
 
     # Attempt 1: ConnectError, Attempt 2: 429 w/ Retry-After: 3, Attempt 3: 500, Attempt 4: 200
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         calls.append(request)
         idx = len(calls)
         if idx == 1:
-            raise httpx.ConnectError("network flap", request=request)
+            raise httpx2.ConnectError("network flap", request=request)
         if idx == 2:
-            return httpx.Response(429, headers={"Retry-After": "3"}, request=request)
+            return httpx2.Response(429, headers={"Retry-After": "3"}, request=request)
         if idx == 3:
-            return httpx.Response(500, request=request)
-        return httpx.Response(200, request=request)
+            return httpx2.Response(500, request=request)
+        return httpx2.Response(200, request=request)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         dispatcher = CallbackDispatcher(
             webhook_url="https://hooks.example.test/kaly",
             secret="whsec_unit",
@@ -364,12 +364,12 @@ async def test_callback_dispatcher_retries_retry_after_exhaustion_and_queue_drop
     # Permanent 400 stops immediately after 1 attempt
     calls_400 = 0
 
-    def handler_400(request: httpx.Request) -> httpx.Response:
+    def handler_400(request: httpx2.Request) -> httpx2.Response:
         nonlocal calls_400
         calls_400 += 1
-        return httpx.Response(400, request=request)
+        return httpx2.Response(400, request=request)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_400)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler_400)) as client:
         dispatcher = CallbackDispatcher(
             webhook_url="https://hooks.example.test/kaly",
             max_attempts=6,
@@ -392,12 +392,12 @@ async def test_callback_dispatcher_retries_retry_after_exhaustion_and_queue_drop
     async def record_sleep(delay: float) -> None:
         exhaust_sleeps.append(delay)
 
-    def handler_503(request: httpx.Request) -> httpx.Response:
+    def handler_503(request: httpx2.Request) -> httpx2.Response:
         nonlocal exhaust_calls
         exhaust_calls += 1
-        return httpx.Response(503, request=request)
+        return httpx2.Response(503, request=request)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_503)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler_503)) as client:
         dispatcher = CallbackDispatcher(
             webhook_url="https://hooks.example.test/kaly",
             max_attempts=3,
@@ -418,11 +418,11 @@ async def test_callback_dispatcher_retries_retry_after_exhaustion_and_queue_drop
     # Full-queue and closed-dispatcher enqueue drop non-blockingly
     delivered_ids: list[str] = []
 
-    async def recording_handler(request: httpx.Request) -> httpx.Response:
+    async def recording_handler(request: httpx2.Request) -> httpx2.Response:
         delivered_ids.append(request.headers["X-Kaly-Event-Id"])
-        return httpx.Response(200, request=request)
+        return httpx2.Response(200, request=request)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(recording_handler)) as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(recording_handler)) as client:
         dispatcher = CallbackDispatcher(
             webhook_url="https://hooks.example.test/kaly",
             max_queue_size=1,
@@ -531,7 +531,7 @@ def test_prometheus_metrics_and_telemetry_scrubbing() -> None:
     metrics = KalyMetrics()
     metrics.set_pending_work_queue_depth(5)
     metrics.set_worker_active_leases(2)
-    metrics.set_ws_active_subscriptions(12)
+    metrics.set_sse_active_streams(12)
     metrics.inc_machine_idle_stop(backend_type="docker", machine_owner_rg_id="rg_owner")
     metrics.inc_machine_lost(backend_type="e2b", machine_owner_rg_id="rg_owner")
 
@@ -540,7 +540,7 @@ def test_prometheus_metrics_and_telemetry_scrubbing() -> None:
     assert "text/plain" in content_type
     assert "kaly_pending_work_queue_depth 5.0" in text
     assert "kaly_worker_active_leases 2.0" in text
-    assert "kaly_ws_active_subscriptions 12.0" in text
+    assert "kaly_sse_active_streams 12.0" in text
     expected_stop = (
         'kaly_machine_idle_stops_total{'
         'backend_type="docker",machine_owner_rg_id="rg_owner"} 1.0'

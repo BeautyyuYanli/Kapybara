@@ -1,33 +1,13 @@
-"""FastAPI routers and authentication helpers for Kapy.
+"""HTTP and SSE routers for Kapy's standalone backend."""
 
-Exposes ``/api/*`` and ``WS /api/stream`` for ``apps/kapy/frontend`` plus
-``/internal/kaly/*`` for ``packages/kapy_integration``.
-"""
-
-from __future__ import annotations
-
-from .auth import (
-    UnauthorizedError,
-    authenticate_websocket,
-    require_internal_auth,
-    require_web_auth,
-)
-from .config_routes import router as config_router
-from .deps import get_kaly_client, get_repository, get_secret_manager
-from .internal_routes import router as internal_router
-from .proxy_routes import http_router as proxy_http_router
-from .proxy_routes import ws_router as proxy_ws_router
+from . import config_routes, internal_routes, room_routes
+from .auth import UnauthorizedError, require_admission_auth, require_web_auth
 
 __all__ = [
     "UnauthorizedError",
-    "authenticate_websocket",
-    "config_router",
-    "get_repository",
-    "get_secret_manager",
-    "get_kaly_client",
-    "internal_router",
-    "proxy_http_router",
-    "proxy_ws_router",
-    "require_internal_auth",
+    "config_routes",
+    "internal_routes",
+    "require_admission_auth",
     "require_web_auth",
+    "room_routes",
 ]

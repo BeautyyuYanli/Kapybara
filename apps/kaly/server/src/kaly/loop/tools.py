@@ -1,103 +1,98 @@
-"""Unified Kaly runtime tool catalog, policy resolver, and ``RuntimeToolExecutor``.
+"""In-process Kaly runtime tool catalog, policy resolver, and ``KalyRuntimeToolExecutor``.
 
-Serves both the Worker-hosted built-in Agent Loop (native tool calls) and
-Machine-hosted OAR harnesses (``/mcp/runtime`` Streamable HTTP MCP over
-Reverse-H2) from a single canonical JSON-Schema catalog and policy map
-(Design 05 §4, Design 06 §2.2):
-
-- ``build_effective_tool_policies`` resolves one normalized
-  ``dict[str, ToolPolicyDecision]`` (``"allow" | "deny"``) at turn start stored
-  on ``TunnelContext.tool_policies`` and shared between both harnesses.
-- Standard tools default to ``"allow"``; policy-gated tools default to
-  ``"deny"`` (fail-closed) unless explicitly set to ``"allow"`` in
-  ``runtime_config["tool_policies"]``.
-- Frozen Prompt Cache tool catalog (Overlay §6.2 / Design 04 §3.1):
-  ``build_effective_tool_policies`` resolves one session-stable
-  ``dict[str, ToolPolicyDecision]`` from ``harness_type`` and ``runtime_config``
-  (``enabled_capability_families`` & ``tool_policies``) — never mutating tool
-  definitions when mounts are added/removed or permissions flip.
-- Enforces fail-closed runtime validation (capabilities ∩ mount.permissions ∩
-  same-``namespace`` isolation ∩ bound writable ``SwitchboardSource`` ∩
-  tool_policies) and honest ``MachineLostError`` reporting without silently
-  recreating empty Machines. Newly created/forked Machines and Snapshots are
-  assigned ``ctx.resource_group_id`` for lifecycle ownership.
+Implements Design 04 §3.1 and Design 05 §4:
+- Frozen per-session LLM ``tools`` JSON Schema derived strictly from
+  ``runtime_config`` (``enabled_capability_families`` & ``tool_policies``) so
+  KV Prompt Cache prefixes stay stable across dynamic Machine mounts/unmounts.
+- Binary ``allow | deny`` tool policy enforcement.
+- Direct execution over ``MachineService`` (zero Redis RPC) and
+  ``SwitchboardService.commit_reply`` (writing ``reply_committed`` + durable
+  ``OutboundDelivery`` atomically).
+- Optional direct Worker-side upstream MCP client for ``runtime_config["mcp_servers"]``.
 """
 
 from __future__ import annotations
 
 import base64
-import contextlib
 import functools
 import hashlib
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
-from typing import Any
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal
 
-import httpx
-from sqlmodel import col, select
+import httpx2
 
-from kaly.gateway.deps import publish_keep_awake_cancel
-from kaly.gateway.errors import GatewayHTTPError
-from kaly.gateway.machine_dispatch import MachineCommandDispatcher
 from kaly.machine.backend import (
-    VALID_OWNERSHIP_MODES,
-    VALID_REQUESTED_FORK_FIDELITIES,
     MachineCapabilities,
+    MachineError,
     MachineLostError,
+    MachineUnsupportedError,
+    RequestedForkFidelity,
 )
 from kaly.machine.registry import extract_static_machine_capabilities
+from kaly.machine.service import MachineService, ProcessAction
 from kaly.spi.plumbing import ManagedAsyncClient, read_artifact_blob, write_artifact_blob
 from kaly.spi.protocols import ArtifactStore, TelemetrySink
 from kaly.storage import repositories
 from kaly.storage.db import Database
 from kaly.storage.errors import ConflictError, ForbiddenError, NotFoundError
-from kaly.storage.ids import new_id
-from kaly.storage.models import (
-    VALID_MACHINE_ACCESS_MODES,
-    VALID_MOUNT_PERMISSIONS,
-    HarnessType,
-    Machine,
-    ThreadMachine,
-)
-from kaly.storage.redis import RedisClient
-from kaly.switchboard.egress import SwitchboardEgressGate
-from kaly.switchboard.models import serialize_switchboard_source
+from kaly.storage.models import Machine, ThreadMachine
+from kaly.storage.redis import RedisClient, publish_notifications_best_effort
 from kaly.switchboard.service import SwitchboardService
-from kaly.transport.context import ToolPolicyDecision, TunnelContext
-from kaly.transport.runtime_mcp import (
-    BUILTIN_RUNTIME_TOOL_DEFINITIONS,
-    POLICY_GATED_RUNTIME_TOOLS,
-    STANDARD_RUNTIME_TOOLS,
-    resolve_effective_tool_policy,
-)
 
-from ._stream import commit_and_record_reply, report_machine_lost, touch_machine_last_used
+from ._stream import report_machine_lost, touch_machine_last_used
 from .checkpoint import normalize_provider_family
 
 logger = logging.getLogger(__name__)
 
+ToolPolicyDecision = Literal["allow", "deny"]
 _VALID_POLICY_DECISIONS: frozenset[str] = frozenset({"allow", "deny"})
 
-STANDARD_LOOP_TOOLS: frozenset[str] = STANDARD_RUNTIME_TOOLS
 
-ARTIFACT_RUNTIME_TOOLS: frozenset[str] = frozenset({"upload_artifact", "download_artifact"})
+@dataclass(frozen=True)
+class ToolContext:
+    """Non-forgeable execution context bound to one active Worker lease & turn."""
 
-BUILTIN_MACHINE_TOOLS: tuple[str, ...] = (
-    "machine_exec",
-    "machine_files_list",
-    "machine_files_read",
-    "machine_files_write",
+    namespace: str
+    resource_group_id: str
+    thread_id: str
+    fencing_token: int
+    turn_id: str
+    tool_policies: Mapping[str, ToolPolicyDecision] = field(default_factory=dict)
+    enqueue_callbacks: bool = True
+
+
+ToolImpl = Callable[[ToolContext, Mapping[str, Any]], Awaitable[Any]]
+
+STANDARD_TOOLS: frozenset[str] = frozenset(
+    {
+        "reply",
+        "list_sources",
+        "list_attached_machines",
+        "machine_exec",
+        "machine_files_read",
+        "machine_files_write",
+        "machine_keep_awake",
+    }
 )
 
-OAR_REMOTE_MACHINE_TOOLS: tuple[str, ...] = (
-    "remote_machine_exec",
-    "remote_machine_files_list",
-    "remote_machine_files_read",
-    "remote_machine_files_write",
+ARTIFACT_TOOLS: frozenset[str] = frozenset({"upload_artifact", "download_artifact"})
+
+POLICY_GATED_TOOLS: frozenset[str] = frozenset(
+    {
+        "compact_context",
+        "create_machine",
+        "attach_machine",
+        "detach_machine",
+        "retire_machine",
+        "machine_fork",
+        "machine_snapshot",
+    }
 )
 
-PROCESS_RUNTIME_TOOLS: tuple[str, ...] = (
+PROCESS_TOOLS: tuple[str, ...] = (
     "machine_process_spawn",
     "machine_process_inspect",
     "machine_process_wait",
@@ -110,19 +105,16 @@ PROCESS_RUNTIME_TOOLS: tuple[str, ...] = (
     "machine_terminal_tail",
 )
 
-# Declarative OpenSOL capability-facet -> canonical tool family registry (Overlay §6.2).
 CAPABILITY_TOOL_FAMILIES: dict[str, tuple[str, ...]] = {
     "exec": ("machine_exec",),
-    "files": ("machine_files_list", "machine_files_read", "machine_files_write"),
+    "files": ("machine_files_read", "machine_files_write"),
     "liveness": ("machine_keep_awake",),
     "derivation": ("machine_fork", "machine_snapshot"),
-    "processes": PROCESS_RUNTIME_TOOLS,
-    "remote_machines": OAR_REMOTE_MACHINE_TOOLS,
+    "processes": PROCESS_TOOLS,
 }
 
 
 def _process_tool_schemas() -> dict[str, dict[str, Any]]:
-    """Declarative Layer-3 OpenSOL ProcessManager & Terminal tool schemas."""
     return {
         "machine_process_spawn": {
             "name": "machine_process_spawn",
@@ -154,12 +146,7 @@ def _process_tool_schemas() -> dict[str, dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "process_id": {"type": "string"},
-                    "pty": {
-                        "type": "boolean",
-                        "description": (
-                            "Optional PTY mode override; defaults to the spawned process mode."
-                        ),
-                    },
+                    "pty": {"type": "boolean"},
                     "machine": {"type": "string"},
                 },
                 "required": ["process_id"],
@@ -172,12 +159,7 @@ def _process_tool_schemas() -> dict[str, dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "process_id": {"type": "string"},
-                    "pty": {
-                        "type": "boolean",
-                        "description": (
-                            "Optional PTY mode override; defaults to the spawned process mode."
-                        ),
-                    },
+                    "pty": {"type": "boolean"},
                     "machine": {"type": "string"},
                     "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
                 },
@@ -194,19 +176,14 @@ def _process_tool_schemas() -> dict[str, dict[str, Any]]:
         },
         "machine_process_input": {
             "name": "machine_process_input",
-            "description": "Write stdin bytes to a Layer-3 managed process.",
+            "description": "Write stdin data to a Layer-3 managed process.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "process_id": {"type": "string"},
                     "data": {"type": "string"},
                     "close": {"type": "boolean", "default": False},
-                    "pty": {
-                        "type": "boolean",
-                        "description": (
-                            "Optional PTY mode override; defaults to the spawned process mode."
-                        ),
-                    },
+                    "pty": {"type": "boolean"},
                     "machine": {"type": "string"},
                 },
                 "required": ["process_id", "data"],
@@ -220,12 +197,7 @@ def _process_tool_schemas() -> dict[str, dict[str, Any]]:
                 "properties": {
                     "process_id": {"type": "string"},
                     "signal": {"type": "integer", "default": 15},
-                    "pty": {
-                        "type": "boolean",
-                        "description": (
-                            "Optional PTY mode override; defaults to the spawned process mode."
-                        ),
-                    },
+                    "pty": {"type": "boolean"},
                     "machine": {"type": "string"},
                 },
                 "required": ["process_id"],
@@ -238,12 +210,7 @@ def _process_tool_schemas() -> dict[str, dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "process_id": {"type": "string"},
-                    "pty": {
-                        "type": "boolean",
-                        "description": (
-                            "Optional PTY mode override; defaults to the spawned process mode."
-                        ),
-                    },
+                    "pty": {"type": "boolean"},
                     "machine": {"type": "string"},
                 },
                 "required": ["process_id"],
@@ -267,12 +234,7 @@ def _process_tool_schemas() -> dict[str, dict[str, Any]]:
                         "type": "string",
                         "enum": ["stdout", "stderr", "terminal", "combined"],
                     },
-                    "pty": {
-                        "type": "boolean",
-                        "description": (
-                            "Optional PTY mode override; defaults to the spawned process mode."
-                        ),
-                    },
+                    "pty": {"type": "boolean"},
                     "machine": {"type": "string"},
                 },
                 "required": ["process_id"],
@@ -285,12 +247,7 @@ def _process_tool_schemas() -> dict[str, dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "process_id": {"type": "string"},
-                    "pty": {
-                        "type": "boolean",
-                        "description": (
-                            "Optional PTY mode override; defaults to the spawned process mode."
-                        ),
-                    },
+                    "pty": {"type": "boolean"},
                     "machine": {"type": "string"},
                 },
                 "required": ["process_id"],
@@ -304,12 +261,7 @@ def _process_tool_schemas() -> dict[str, dict[str, Any]]:
                 "properties": {
                     "process_id": {"type": "string"},
                     "lines": {"type": "integer", "minimum": 1, "default": 50},
-                    "pty": {
-                        "type": "boolean",
-                        "description": (
-                            "Optional PTY mode override; defaults to the spawned process mode."
-                        ),
-                    },
+                    "pty": {"type": "boolean"},
                     "machine": {"type": "string"},
                 },
                 "required": ["process_id"],
@@ -318,84 +270,96 @@ def _process_tool_schemas() -> dict[str, dict[str, Any]]:
     }
 
 
-def _workspace_tool_schemas(prefix: str, scope_label: str) -> dict[str, dict[str, Any]]:
-    return {
-        f"{prefix}_exec": {
-            "name": f"{prefix}_exec",
-            "description": f"Execute a shell or argv command on a {scope_label} Machine.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "cmd": {
-                        "description": "Shell command string or argv array.",
-                        "oneOf": [
-                            {"type": "string"},
-                            {"type": "array", "items": {"type": "string"}},
-                        ],
-                    },
-                    "machine": {
-                        "type": "string",
-                        "description": "Mounted Machine alias (defaults to default/sole mount).",
-                    },
-                    "cwd": {"type": "string"},
-                    "env": {"type": "object", "additionalProperties": {"type": "string"}},
-                    "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
-                },
-                "required": ["cmd"],
-            },
-        },
-        f"{prefix}_files_list": {
-            "name": f"{prefix}_files_list",
-            "description": f"List directory entries inside a {scope_label} Machine.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "default": "."},
-                    "machine": {"type": "string"},
-                },
-            },
-        },
-        f"{prefix}_files_read": {
-            "name": f"{prefix}_files_read",
-            "description": f"Read file contents from a {scope_label} Machine.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "machine": {"type": "string"},
-                    "offset": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Byte offset to begin reading from.",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Maximum number of bytes to return.",
-                    },
-                },
-                "required": ["path"],
-            },
-        },
-        f"{prefix}_files_write": {
-            "name": f"{prefix}_files_write",
-            "description": f"Write text content to a file on a {scope_label} Machine.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "content": {"type": "string"},
-                    "machine": {"type": "string"},
-                    "create_dirs": {"type": "boolean", "default": True},
-                },
-                "required": ["path", "content"],
-            },
-        },
-    }
-
-
 CANONICAL_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
-    **BUILTIN_RUNTIME_TOOL_DEFINITIONS,
+    "reply": {
+        "name": "reply",
+        "description": (
+            "Commit a formal reply to a bound writable Switchboard source_id "
+            "(required for multi-source threads, mid-run replies, or attachments)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_id": {"type": "string"},
+                "content": {"type": "string"},
+                "attachments": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                },
+            },
+            "required": ["source_id", "content"],
+        },
+    },
+    "list_sources": {
+        "name": "list_sources",
+        "description": "List Switchboard source_id lines bound to this Thread.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    "list_attached_machines": {
+        "name": "list_attached_machines",
+        "description": "List logical Machines currently mounted onto this Thread.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    "machine_exec": {
+        "name": "machine_exec",
+        "description": "Execute a shell or argv command on a mounted Machine.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cmd": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ]
+                },
+                "machine": {"type": "string"},
+                "cwd": {"type": "string"},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
+            },
+            "required": ["cmd"],
+        },
+    },
+    "machine_files_read": {
+        "name": "machine_files_read",
+        "description": "Read text file contents from a mounted Machine via OpenSOL transfer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "machine": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1},
+            },
+            "required": ["path"],
+        },
+    },
+    "machine_files_write": {
+        "name": "machine_files_write",
+        "description": "Write UTF-8 text to a file on a writable mounted Machine.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "machine": {"type": "string"},
+                "create_dirs": {"type": "boolean", "default": True},
+            },
+            "required": ["path", "content"],
+        },
+    },
+    "machine_keep_awake": {
+        "name": "machine_keep_awake",
+        "description": "Extend or cancel bounded Layer-1 keep-awake on a managed mounted Machine.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "duration_seconds": {"type": "integer", "minimum": 0},
+                "machine": {"type": "string"},
+            },
+            "required": ["duration_seconds"],
+        },
+    },
     "upload_artifact": {
         "name": "upload_artifact",
         "description": "Persist a managed artifact in the active Thread's namespace/ResourceGroup.",
@@ -403,7 +367,7 @@ CANONICAL_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "filename": {"type": "string"},
-                "content": {"type": "string", "description": "UTF-8 text or base64 payload."},
+                "content": {"type": "string"},
                 "encoding": {"type": "string", "enum": ["utf-8", "base64"], "default": "utf-8"},
                 "mime": {"type": "string", "default": "application/octet-stream"},
             },
@@ -422,42 +386,104 @@ CANONICAL_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             "required": ["artifact_uri"],
         },
     },
-    **_workspace_tool_schemas("machine", "mounted"),
-    **_workspace_tool_schemas("remote_machine", "remote mounted peer"),
+    "compact_context": {
+        "name": "compact_context",
+        "description": "Request TieredCompaction on this Thread's working memory.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    "create_machine": {
+        "name": "create_machine",
+        "description": "Create a new managed Machine owned by this Thread's ResourceGroup.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "backend_type": {"type": "string"},
+                "alias": {"type": "string"},
+                "permissions": {"type": "string", "enum": ["rw", "ro"], "default": "rw"},
+                "is_default": {"type": "boolean", "default": False},
+                "keep_awake_seconds": {"type": "integer", "minimum": 0},
+                "options": {"type": "object"},
+            },
+            "required": ["backend_type"],
+        },
+    },
+    "attach_machine": {
+        "name": "attach_machine",
+        "description": "Mount an existing same-namespace Machine onto this Thread.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "machine_id": {"type": "string"},
+                "alias": {"type": "string"},
+                "permissions": {"type": "string", "enum": ["rw", "ro"], "default": "rw"},
+                "is_default": {"type": "boolean", "default": False},
+            },
+            "required": ["machine_id", "alias"],
+        },
+    },
+    "detach_machine": {
+        "name": "detach_machine",
+        "description": "Unmount a mounted Machine from this Thread without destroying it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"machine": {"type": "string"}},
+            "required": ["machine"],
+        },
+    },
+    "retire_machine": {
+        "name": "retire_machine",
+        "description": "Retire a mounted Machine owned by this Thread's ResourceGroup.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"machine": {"type": "string"}},
+            "required": ["machine"],
+        },
+    },
+    "machine_fork": {
+        "name": "machine_fork",
+        "description": "Live-fork a mounted managed Machine into a new Machine in this group.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "machine": {"type": "string"},
+                "fidelity": {
+                    "type": "string",
+                    "enum": ["auto", "memory_and_fs", "filesystem_only"],
+                    "default": "auto",
+                },
+                "alias": {"type": "string"},
+                "mount": {"type": "boolean", "default": True},
+                "keep_awake_seconds": {"type": "integer", "minimum": 0},
+            },
+        },
+    },
+    "machine_snapshot": {
+        "name": "machine_snapshot",
+        "description": "Capture an immutable logical Snapshot fork point of a mounted Machine.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "machine": {"type": "string"},
+                "fidelity": {
+                    "type": "string",
+                    "enum": ["auto", "memory_and_fs", "filesystem_only"],
+                    "default": "auto",
+                },
+                "label": {"type": "string"},
+            },
+        },
+    },
     **_process_tool_schemas(),
 }
-
-
-# ---------------------------------------------------------------------------
-# Single Normalized Policy Resolution & Provider Schema Translation
-# ---------------------------------------------------------------------------
 
 
 def build_effective_tool_policies(
     runtime_config: Mapping[str, Any] | None,
     *,
-    harness_type: HarnessType = "pydantic_ai",
     artifact_store_enabled: bool = False,
+    external_tool_names: Sequence[str] = (),
 ) -> dict[str, ToolPolicyDecision]:
-    """Build one normalized, session-stable ``tool_name -> ToolPolicyDecision`` map.
-
-    Prompt Cache stability invariant (Overlay §6.2 / Design 04 §3.1):
-    - Tool availability is derived strictly from ``harness_type`` and session
-      ``runtime_config`` (``enabled_capability_families`` & ``tool_policies``) —
-      NEVER mutated dynamically when mounts are added/removed, permissions flip
-      ``rw``/``ro``, or Machines retire/detach/lose.
-    - Standard tools default to ``"allow"``.
-    - Policy-gated tools (including ``machine_fork``, ``machine_snapshot``,
-      ``create_machine``, ``retire_machine``) default to ``"deny"`` (fail-closed).
-    - Built-in loop always advertises canonical ``machine_{exec,files_*}`` +
-      ``machine_keep_awake`` (unless explicitly denied by ``tool_policies``).
-    - OAR advertises ``remote_machine_*`` (keeping ``machine_{exec,files_*}`` denied
-      since OAR uses its native local tools on the execution host).
-    - Layer-3 ``machine_process_*`` / ``machine_terminal_*`` tools default to ``"deny"``
-      and enable declaratively when ``"processes"`` is in
-      ``runtime_config["enabled_capability_families"]`` or explicitly allowed in
-      ``runtime_config["tool_policies"]``.
-    """
+    """Resolve one session-frozen ``tool_name -> 'allow' | 'deny'`` policy map."""
     cfg = runtime_config if isinstance(runtime_config, Mapping) else {}
     raw_families = cfg.get("enabled_capability_families")
     enabled_families: frozenset[str] = (
@@ -467,33 +493,16 @@ def build_effective_tool_policies(
     )
 
     policies: dict[str, ToolPolicyDecision] = {}
-
-    for name in STANDARD_LOOP_TOOLS:
+    for name in STANDARD_TOOLS:
         policies[name] = "allow"
-    for name in POLICY_GATED_RUNTIME_TOOLS:
+    for name in POLICY_GATED_TOOLS:
         policies[name] = "deny"
-    for name in ARTIFACT_RUNTIME_TOOLS:
+    for name in ARTIFACT_TOOLS:
         policies[name] = "allow" if artifact_store_enabled else "deny"
-    for name in CAPABILITY_TOOL_FAMILIES["processes"]:
+    for name in PROCESS_TOOLS:
         policies[name] = "deny"
-
-    if harness_type == "pydantic_ai":
-        for name in (
-            *CAPABILITY_TOOL_FAMILIES["exec"],
-            *CAPABILITY_TOOL_FAMILIES["files"],
-            *CAPABILITY_TOOL_FAMILIES["liveness"],
-        ):
-            policies[name] = "allow"
-        for name in CAPABILITY_TOOL_FAMILIES["remote_machines"]:
-            policies[name] = "deny"
-    else:
-        for name in (
-            *CAPABILITY_TOOL_FAMILIES["exec"],
-            *CAPABILITY_TOOL_FAMILIES["files"],
-        ):
-            policies[name] = "deny"
-        for name in CAPABILITY_TOOL_FAMILIES["remote_machines"]:
-            policies[name] = "allow"
+    for name in external_tool_names:
+        policies[name] = "allow"
 
     for family_name in enabled_families:
         family_tools = CAPABILITY_TOOL_FAMILIES.get(family_name)
@@ -520,29 +529,25 @@ def get_active_tool_definitions(
     tool_policies: Mapping[str, ToolPolicyDecision],
     *,
     extra_definitions: Sequence[Mapping[str, Any]] = (),
-    only_tools: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return canonical MCP-shaped schemas for all non-denied tools."""
+    """Return canonical tool schemas for all allowed tools sorted deterministically."""
     catalog: dict[str, dict[str, Any]] = dict(CANONICAL_TOOL_DEFINITIONS)
     for extra in extra_definitions:
         name = extra.get("name")
         if isinstance(name, str) and name:
             catalog[name] = dict(extra)
-
-    active: list[dict[str, Any]] = []
-    for name in sorted(catalog):
-        if only_tools is not None and name not in only_tools:
-            continue
-        if tool_policies.get(name, "deny") != "deny":
-            active.append(catalog[name])
-    return active
+    return [
+        catalog[name]
+        for name in sorted(catalog)
+        if tool_policies.get(name, "deny") == "allow"
+    ]
 
 
 def build_provider_tools(
     tool_definitions: Sequence[Mapping[str, Any]],
     provider_family: str | None,
 ) -> list[dict[str, Any]]:
-    """Translate canonical MCP tool schemas to OpenAI, Anthropic, or Gemini tool definitions."""
+    """Translate canonical tool schemas to OpenAI, Anthropic, or Gemini tool definitions."""
     if not tool_definitions:
         return []
     family = normalize_provider_family(provider_family) or "openai"
@@ -556,10 +561,6 @@ def build_provider_tools(
             for t in tool_definitions
         ]
     if family == "google":
-        # Use Gemini v1beta `parametersJsonSchema` rather than `parameters`
-        # because `parameters` only accepts Gemini's restricted OpenAPI subset
-        # and rejects standard JSON Schema keywords (`oneOf`, `exclusiveMinimum`,
-        # `additionalProperties`) used by tools such as `machine_exec`.
         return [
             {
                 "functionDeclarations": [
@@ -574,7 +575,6 @@ def build_provider_tools(
                 ]
             }
         ]
-    # Default: OpenAI / OpenAI-compatible chat completions format.
     return [
         {
             "type": "function",
@@ -588,60 +588,29 @@ def build_provider_tools(
     ]
 
 
-# ---------------------------------------------------------------------------
-# Unified RuntimeToolExecutor Implementation
-# ---------------------------------------------------------------------------
-
-
-def _is_machine_lost_error(exc: Exception) -> bool:
-    if isinstance(exc, MachineLostError):
-        return True
-    if isinstance(exc, GatewayHTTPError) and (exc.code == "machine_lost" or exc.status_code == 410):
-        return True
-    return False
-
-
-ToolImpl = Callable[[TunnelContext, Mapping[str, Any]], Awaitable[Any]]
-
-
 class KalyRuntimeToolExecutor:
-    """Production RuntimeToolExecutor backed by PG, SwitchboardEgressGate, and Machine RPC.
-
-    Satisfies ``kaly.transport.runtime_mcp.RuntimeToolExecutor`` protocol:
-    - Policy enforcement precondition: callers (``ThreadLoopRunner`` or
-      ``RuntimeMcpApp``) MUST enforce ``ctx.tool_policies`` BEFORE invoking
-      ``call_tool``.
-    - Handler precedence: ``custom_handlers`` supplied at construction take
-      precedence over built-in handlers of the same name.
-    - Machine loss handling: workspace, keep-awake, and snapshot operations catch
-      ``MachineLostError`` (or Gateway HTTP ``410 machine_lost``), record honest
-      telemetry and a ``machine_lost`` ``ThreadEvent``, and return a structured
-      ``{"error": "machine_lost", "machine_id", "alias", "message"}`` dict instead
-      of recreating the Machine or crashing the loop.
-    """
+    """In-process tool executor backed directly by PG, SwitchboardService, and MachineService."""
 
     def __init__(
         self,
         *,
         database: Database,
         switchboard: SwitchboardService,
-        egress_gate: SwitchboardEgressGate,
-        machine_dispatcher: MachineCommandDispatcher,
+        machine_service: MachineService,
         artifact_store: ArtifactStore | None = None,
         telemetry: TelemetrySink | None = None,
         redis: RedisClient | None = None,
         max_keep_awake_seconds: int = 3600,
         custom_handlers: Mapping[str, ToolImpl] | None = None,
         custom_schemas: Sequence[Mapping[str, Any]] = (),
-        http_client: httpx.AsyncClient | None = None,
+        http_client: httpx2.AsyncClient | None = None,
     ) -> None:
         self._database = database
         self._switchboard = switchboard
-        self._egress_gate = egress_gate
-        self._machine_dispatcher = machine_dispatcher
+        self._machine_service = machine_service
         self._artifact_store = artifact_store
         self._telemetry = telemetry
-        self._redis = redis if redis is not None else egress_gate.redis
+        self._redis = redis
         self._max_keep_awake_seconds = max(1, max_keep_awake_seconds)
         self._custom_handlers: dict[str, ToolImpl] = (
             dict(custom_handlers) if custom_handlers is not None else {}
@@ -649,31 +618,25 @@ class KalyRuntimeToolExecutor:
         self._custom_schemas: list[dict[str, Any]] = [dict(s) for s in custom_schemas]
         self._http = ManagedAsyncClient(
             client=http_client,
-            timeout=httpx.Timeout(60.0, connect=10.0),
+            timeout=httpx2.Timeout(60.0, connect=10.0),
         )
         self._handlers: dict[str, ToolImpl] = {
             "reply": self._tool_reply,
-            "deliver_draft": self._tool_deliver_draft,
-            "discard_draft": self._tool_discard_draft,
             "list_sources": self._tool_list_sources,
             "list_attached_machines": self._tool_list_attached_machines,
+            "machine_exec": self._tool_machine_exec,
+            "machine_files_read": self._tool_machine_files_read,
+            "machine_files_write": self._tool_machine_files_write,
             "machine_keep_awake": self._tool_machine_keep_awake,
-            "machine_fork": self._tool_machine_fork,
-            "machine_snapshot": self._tool_machine_snapshot,
             "upload_artifact": self._tool_upload_artifact,
             "download_artifact": self._tool_download_artifact,
+            "compact_context": self._tool_compact_context,
             "create_machine": self._tool_create_machine,
             "attach_machine": self._tool_attach_machine,
             "detach_machine": self._tool_detach_machine,
             "retire_machine": self._tool_retire_machine,
-            "machine_exec": self._tool_machine_exec,
-            "machine_files_list": self._tool_machine_files_list,
-            "machine_files_read": self._tool_machine_files_read,
-            "machine_files_write": self._tool_machine_files_write,
-            "remote_machine_exec": self._tool_machine_exec,
-            "remote_machine_files_list": self._tool_machine_files_list,
-            "remote_machine_files_read": self._tool_machine_files_read,
-            "remote_machine_files_write": self._tool_machine_files_write,
+            "machine_fork": self._tool_machine_fork,
+            "machine_snapshot": self._tool_machine_snapshot,
             "machine_process_spawn": functools.partial(
                 self._tool_machine_process_op, action="spawn", require_rw=True
             ),
@@ -707,1230 +670,651 @@ class KalyRuntimeToolExecutor:
         }
 
     @property
-    def artifact_store_enabled(self) -> bool:
-        """Return ``True`` when an ``ArtifactStore`` is configured on this executor."""
-        return self._artifact_store is not None
-
-    @property
     def artifact_store(self) -> ArtifactStore | None:
-        """Return the configured ``ArtifactStore``, or ``None``."""
         return self._artifact_store
 
     @property
-    def http_client(self) -> httpx.AsyncClient:
-        """Return the shared pooled ``httpx.AsyncClient`` used for artifact transfers."""
+    def artifact_store_enabled(self) -> bool:
+        return self._artifact_store is not None
+
+    @property
+    def http_client(self) -> httpx2.AsyncClient:
         return self._http.get()
-
-    async def aclose(self) -> None:
-        """Close the internal HTTP client if owned by this executor."""
-        await self._http.aclose()
-
-    def extra_tool_definitions(self) -> list[dict[str, Any]]:
-        """Advertise tools beyond ``RuntimeMcpApp``'s built-in catalog."""
-        extra_names = (
-            *BUILTIN_MACHINE_TOOLS,
-            *OAR_REMOTE_MACHINE_TOOLS,
-            *PROCESS_RUNTIME_TOOLS,
-            *(ARTIFACT_RUNTIME_TOOLS if self._artifact_store is not None else ()),
-        )
-        defs = [CANONICAL_TOOL_DEFINITIONS[name] for name in extra_names]
-        defs.extend(self._custom_schemas)
-        return defs
 
     @property
     def custom_schemas(self) -> list[dict[str, Any]]:
-        """Return registered custom tool schemas."""
         return list(self._custom_schemas)
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
 
     async def call_tool(
         self,
-        ctx: TunnelContext,
+        ctx: ToolContext,
         tool_name: str,
         arguments: Mapping[str, Any],
     ) -> Any:
-        """Execute an authorized runtime tool under ``ctx``.
-
-        Callers MUST verify ``ctx.tool_policies[tool_name] == "allow"`` before
-        invoking this method. ``custom_handlers`` override built-in handlers of
-        the same name; unknown tools raise ``KeyError``.
-        """
         handler = self._custom_handlers.get(tool_name) or self._handlers.get(tool_name)
         if handler is None:
             raise KeyError(f"Unknown runtime tool '{tool_name}'")
         return await handler(ctx, arguments)
 
     # ------------------------------------------------------------------
-    # Internal Helpers
+    # Mount resolution & MachineLostError handling
     # ------------------------------------------------------------------
 
-    async def _resolve_mounted_machine(
+    async def _resolve_mount(
         self,
         thread_id: str,
         alias: str | None,
     ) -> tuple[ThreadMachine, Machine]:
         async with self._database.session() as session:
-            mounts = await repositories.list_thread_machines(session, thread_id)
-            if not mounts:
-                raise NotFoundError(
-                    f"Thread '{thread_id}' has no mounted Machines",
-                    details={"thread_id": thread_id},
-                )
-            selected: ThreadMachine | None = None
-            if alias is not None and alias.strip():
-                wanted = alias.strip()
-                for m in mounts:
-                    if m.alias == wanted or m.machine_id == wanted:
-                        selected = m
-                        break
-                if selected is None:
-                    raise NotFoundError(
-                        f"Mounted Machine '{wanted}' not found on Thread '{thread_id}'",
-                        details={
-                            "thread_id": thread_id,
-                            "alias": wanted,
-                            "available_aliases": [m.alias for m in mounts],
-                        },
-                    )
-            else:
-                defaults = [m for m in mounts if m.is_default]
-                if len(defaults) == 1:
-                    selected = defaults[0]
-                elif len(mounts) == 1:
-                    selected = mounts[0]
-                else:
-                    raise ConflictError(
-                        "Multiple Machines are mounted without a default; specify 'machine' alias",
-                        code="ambiguous_machine",
-                        details={"available_aliases": [m.alias for m in mounts]},
-                    )
+            rows = await repositories.list_thread_mounts(session, thread_id)
+        if not rows:
+            raise NotFoundError(
+                f"Thread '{thread_id}' has no mounted Machines",
+                details={"thread_id": thread_id},
+            )
+        if alias is not None and alias.strip():
+            wanted = alias.strip()
+            for mount, machine in rows:
+                if mount.alias == wanted or mount.machine_id == wanted:
+                    return mount, machine
+            raise NotFoundError(
+                f"Mounted Machine '{wanted}' not found on Thread '{thread_id}'",
+                details={"available_aliases": [m.alias for m, _ in rows]},
+            )
+        defaults = [(m, mc) for m, mc in rows if m.is_default]
+        if len(defaults) == 1:
+            return defaults[0]
+        if len(rows) == 1:
+            return rows[0]
+        raise ConflictError(
+            "Multiple Machines mounted; specify 'machine' alias explicitly",
+            details={"available_aliases": [m.alias for m, _ in rows]},
+        )
 
-            machine = await repositories.get_machine(session, selected.machine_id)
-            if machine is None:
-                raise NotFoundError(
-                    f"Machine '{selected.machine_id}' not found",
-                    details={"machine_id": selected.machine_id},
-                )
-            if machine.status != "active":
-                raise ConflictError(
-                    f"Machine '{machine.machine_id}' is '{machine.status}'",
-                    code="invalid_state",
-                    details={"machine_id": machine.machine_id, "status": machine.status},
-                )
-            return selected, machine
+    def _require_active_machine(self, mount: ThreadMachine, machine: Machine) -> None:
+        if machine.status != "active":
+            raise ConflictError(
+                f"Mounted Machine '{mount.alias}' ({machine.machine_id}) is '{machine.status}'",
+                code="invalid_state",
+            )
 
     async def _handle_machine_lost(
         self,
-        ctx: TunnelContext,
-        mount: ThreadMachine | None,
+        ctx: ToolContext,
+        mount: ThreadMachine,
         machine: Machine,
-        exc: Exception,
+        exc: MachineLostError,
     ) -> dict[str, Any]:
-        """Record honest ``machine_lost`` telemetry + ``ThreadEvent`` without recreating."""
-        alias = mount.alias if mount is not None else None
         await report_machine_lost(
             database=self._database,
-            egress_gate=self._egress_gate,
+            redis=self._redis,
             telemetry=self._telemetry,
-            endpoint_id=f"thread:{ctx.thread_id}",
             thread_id=ctx.thread_id,
-            origin_source=None,
             resource_group_id=ctx.resource_group_id,
             namespace=ctx.namespace,
             fencing_token=ctx.fencing_token,
-            turn_id=ctx.turn_id or new_id("turn"),
+            turn_id=ctx.turn_id,
             machine=machine,
-            alias=alias,
+            alias=mount.alias,
             exc=exc,
         )
-
         return {
             "error": "machine_lost",
             "machine_id": machine.machine_id,
-            "alias": alias,
+            "alias": mount.alias,
             "message": str(exc),
         }
 
     # ------------------------------------------------------------------
-    # Standard Tools
+    # Switchboard I/O tools
     # ------------------------------------------------------------------
 
-    async def _tool_reply(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        target_source_id = str(arguments.get("source_id") or "").strip()
-        content = arguments.get("content")
-        if not target_source_id or not isinstance(content, str):
-            raise ValueError("reply requires non-empty 'source_id' and string 'content'")
-        raw_attachments = arguments.get("attachments")
-        attachments: list[dict[str, Any]] = (
-            [dict(a) for a in raw_attachments if isinstance(a, Mapping)]
-            if isinstance(raw_attachments, list)
+    async def _tool_reply(self, ctx: ToolContext, args: Mapping[str, Any]) -> dict[str, Any]:
+        source_id = str(args.get("source_id") or "").strip()
+        if not source_id:
+            return {"error": "invalid_arguments", "message": "source_id is required"}
+        content = str(args.get("content") or "")
+        raw_atts = args.get("attachments")
+        attachments = (
+            [dict(a) for a in raw_atts if isinstance(a, Mapping)]
+            if isinstance(raw_atts, Sequence) and not isinstance(raw_atts, (str, bytes))
             else []
         )
-        endpoint_id = f"thread:{ctx.thread_id}"
-        turn_id = ctx.turn_id or new_id("turn")
-        receipt = await commit_and_record_reply(
-            database=self._database,
-            egress_gate=self._egress_gate,
-            redis=self._redis,
-            thread_id=ctx.thread_id,
-            fencing_token=ctx.fencing_token,
-            turn_id=turn_id,
-            source_id=target_source_id,
-            method="reply_tool",
-            attachments=attachments,
-            fallback_text=content,
-            commit_fn=lambda session: self._egress_gate.reply(
-                session,
-                endpoint_id=endpoint_id,
-                source_id=target_source_id,
-                stream_id=turn_id,
-                content=content,
-                attachments=attachments,
-                sink_context=ctx.build_sink_context(target_source_id),
-                expected_fencing_token=ctx.fencing_token,
-                auto_commit=False,
-            ),
-        )
-        return {
-            "delivered": True,
-            "source_id": target_source_id,
-            "sink_kind": receipt.sink_kind,
-            "external_message_id": receipt.external_message_id,
-            "receipt": dict(receipt.details),
-        }
-
-    async def _tool_deliver_draft(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        draft_id = str(arguments.get("draft_id") or "").strip()
-        target_source_id = str(arguments.get("source_id") or "").strip()
-        if not draft_id or not target_source_id:
-            raise ValueError("deliver_draft requires non-empty 'draft_id' and 'source_id'")
-        endpoint_id = f"thread:{ctx.thread_id}"
-        turn_id = ctx.turn_id or new_id("turn")
-        receipt = await commit_and_record_reply(
-            database=self._database,
-            egress_gate=self._egress_gate,
-            redis=self._redis,
-            thread_id=ctx.thread_id,
-            fencing_token=ctx.fencing_token,
-            turn_id=turn_id,
-            source_id=target_source_id,
-            method="deliver_draft",
-            draft_id=draft_id,
-            commit_fn=lambda session: self._egress_gate.deliver_draft(
-                session,
-                endpoint_id=endpoint_id,
-                source_id=target_source_id,
-                stream_id=turn_id,
-                draft_id=draft_id,
-                sink_context=ctx.build_sink_context(target_source_id),
-                expected_fencing_token=ctx.fencing_token,
-                auto_commit=False,
-            ),
-        )
-        return {
-            "delivered": True,
-            "draft_id": draft_id,
-            "source_id": target_source_id,
-            "sink_kind": receipt.sink_kind,
-            "external_message_id": receipt.external_message_id,
-            "receipt": dict(receipt.details),
-        }
-
-    async def _tool_discard_draft(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        draft_id = str(arguments.get("draft_id") or "").strip()
-        if not draft_id:
-            raise ValueError("discard_draft requires non-empty 'draft_id'")
-        discarded = self._egress_gate.discard_draft(ctx.turn_id or "", draft_id)
-        return {"discarded": discarded, "draft_id": draft_id}
+        try:
+            async with self._database.session() as session:
+                res = await self._switchboard.commit_reply(
+                    session,
+                    thread_id=ctx.thread_id,
+                    expected_token=ctx.fencing_token,
+                    turn_id=ctx.turn_id,
+                    source_id=source_id,
+                    text=content,
+                    method="reply_tool",
+                    attachments=attachments,
+                    enqueue_callback=ctx.enqueue_callbacks,
+                )
+                await session.commit()
+            await publish_notifications_best_effort(self._redis, res.notifications)
+            return {
+                "ok": True,
+                "source_id": res.source_id,
+                "event_id": res.event.event_id,
+                "seq": res.event.seq,
+            }
+        except (NotFoundError, ForbiddenError) as exc:
+            return {"error": exc.code, "message": exc.message, "source_id": source_id}
 
     async def _tool_list_sources(
-        self, ctx: TunnelContext, _arguments: Mapping[str, Any]
+        self, ctx: ToolContext, _args: Mapping[str, Any]
     ) -> dict[str, Any]:
-        endpoint_id = f"thread:{ctx.thread_id}"
         async with self._database.session() as session:
-            sources = await self._switchboard.list_sources(session, endpoint_id)
+            sources = await self._switchboard.list_sources(session, ctx.thread_id)
         return {
-            "endpoint_id": endpoint_id,
-            "sources": [serialize_switchboard_source(s) for s in sources],
+            "sources": [
+                {
+                    "source_id": s.source_id,
+                    "display_name": s.display_name,
+                    "writable": s.writable,
+                    "metadata": dict(s.metadata_json),
+                }
+                for s in sources
+            ]
         }
+
+    # ------------------------------------------------------------------
+    # Mounted Machine tools
+    # ------------------------------------------------------------------
 
     async def _tool_list_attached_machines(
-        self, ctx: TunnelContext, _arguments: Mapping[str, Any]
+        self, ctx: ToolContext, _args: Mapping[str, Any]
     ) -> dict[str, Any]:
         async with self._database.session() as session:
-            mounts = await repositories.list_thread_machines(session, ctx.thread_id)
-            machines_by_id: dict[str, Machine] = {}
-            if mounts:
-                rows = (
-                    (
-                        await session.execute(
-                            select(Machine).where(
-                                col(Machine.machine_id).in_([m.machine_id for m in mounts])
-                            )
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                machines_by_id = {m.machine_id: m for m in rows}
-        items: list[dict[str, Any]] = []
-        for mount in mounts:
-            m = machines_by_id.get(mount.machine_id)
-            caps_dict = extract_static_machine_capabilities(m) if m is not None else None
-            items.append(
+            rows = await repositories.list_thread_mounts(session, ctx.thread_id)
+        return {
+            "machines": [
                 {
-                    "machine_id": mount.machine_id,
+                    "machine_id": machine.machine_id,
                     "alias": mount.alias,
                     "is_default": mount.is_default,
-                    "is_execution_host": mount.is_execution_host,
                     "permissions": mount.permissions,
-                    "backend_type": m.backend_type if m is not None else None,
-                    "ownership_mode": m.ownership_mode if m is not None else None,
-                    "status": m.status if m is not None else None,
-                    "parent_machine_id": m.parent_machine_id if m is not None else None,
-                    "base_snapshot_id": m.base_snapshot_id if m is not None else None,
-                    "awake_until": (
-                        m.awake_until.isoformat() if m is not None and m.awake_until else None
-                    ),
-                    "capabilities": caps_dict,
+                    "backend_type": machine.backend_type,
+                    "ownership_mode": machine.ownership_mode,
+                    "status": machine.status,
+                    "capabilities": extract_static_machine_capabilities(machine),
                 }
-            )
-        return {"thread_id": ctx.thread_id, "machines": items}
-
-    @staticmethod
-    def _machine_capabilities(machine: Machine) -> MachineCapabilities:
-        return MachineCapabilities.from_dict(extract_static_machine_capabilities(machine))
-
-    @staticmethod
-    def _capability_unsupported_error(
-        mount: ThreadMachine, machine: Machine, detail: str
-    ) -> dict[str, Any]:
-        return {
-            "error": "capability_unsupported",
-            "machine_id": machine.machine_id,
-            "alias": mount.alias,
-            "message": f"capability_unsupported: {detail}",
+                for mount, machine in rows
+            ]
         }
 
-    async def _run_mounted_machine_op(
-        self,
-        ctx: TunnelContext,
-        alias: str | None,
-        op: Callable[[ThreadMachine, Machine, MachineCapabilities], Awaitable[Mapping[str, Any]]],
-        *,
-        require_rw: bool = False,
-        touch_last_used: bool = True,
+    async def _tool_machine_exec(
+        self, ctx: ToolContext, args: Mapping[str, Any]
     ) -> dict[str, Any]:
-        """Resolve mount, enforce ``rw`` & capabilities fail-closed, execute ``op``, handle loss."""
-        mount, machine = await self._resolve_mounted_machine(ctx.thread_id, alias)
+        cmd = args.get("cmd")
+        if not isinstance(cmd, (str, list)) or not cmd:
+            return {"error": "invalid_arguments", "message": "cmd must be a non-empty string/list"}
+        alias = str(args["machine"]) if args.get("machine") else None
+        mount, machine = await self._resolve_mount(ctx.thread_id, alias)
+        self._require_active_machine(mount, machine)
+        try:
+            res = await self._machine_service.exec_machine(
+                machine=machine,
+                cmd=cmd,
+                cwd=str(args["cwd"]) if args.get("cwd") else None,
+                env=dict(args["env"]) if isinstance(args.get("env"), Mapping) else None,
+                timeout_seconds=(
+                    float(args["timeout_seconds"])
+                    if args.get("timeout_seconds") is not None
+                    else None
+                ),
+            )
+        except MachineLostError as exc:
+            return await self._handle_machine_lost(ctx, mount, machine, exc)
+        except MachineError as exc:
+            return {"error": exc.code, "message": str(exc), "alias": mount.alias}
+        await touch_machine_last_used(self._database, machine.machine_id)
+        return {"alias": mount.alias, "machine_id": machine.machine_id, **res}
+
+    async def _tool_machine_files_read(
+        self, ctx: ToolContext, args: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        path = str(args.get("path") or "").strip()
+        if not path:
+            return {"error": "invalid_arguments", "message": "path is required"}
+        alias = str(args["machine"]) if args.get("machine") else None
+        mount, machine = await self._resolve_mount(ctx.thread_id, alias)
+        self._require_active_machine(mount, machine)
+        caps = MachineCapabilities.from_dict(extract_static_machine_capabilities(machine))
+        if not caps.files.enabled:
+            return {
+                "error": "unsupported",
+                "message": f"Machine '{mount.alias}' does not support OpenSOL file transfer",
+            }
+        try:
+            res = await self._machine_service.read_file(
+                machine=machine,
+                path=path,
+                offset=int(args["offset"]) if args.get("offset") is not None else None,
+                limit=int(args["limit"]) if args.get("limit") is not None else None,
+            )
+        except MachineLostError as exc:
+            return await self._handle_machine_lost(ctx, mount, machine, exc)
+        except MachineError as exc:
+            return {"error": exc.code, "message": str(exc), "alias": mount.alias}
+        await touch_machine_last_used(self._database, machine.machine_id)
+        return {"alias": mount.alias, "machine_id": machine.machine_id, **res}
+
+    async def _tool_machine_files_write(
+        self, ctx: ToolContext, args: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        path = str(args.get("path") or "").strip()
+        if not path:
+            return {"error": "invalid_arguments", "message": "path is required"}
+        content = str(args.get("content") or "")
+        alias = str(args["machine"]) if args.get("machine") else None
+        mount, machine = await self._resolve_mount(ctx.thread_id, alias)
+        self._require_active_machine(mount, machine)
+        if mount.permissions != "rw":
+            return {
+                "error": "permission_denied",
+                "message": f"Machine '{mount.alias}' is mounted read-only",
+            }
+        caps = MachineCapabilities.from_dict(extract_static_machine_capabilities(machine))
+        if not caps.files.enabled or caps.files.mode == "ro":
+            return {
+                "error": "unsupported",
+                "message": f"Machine '{mount.alias}' does not support writable file transfer",
+            }
+        try:
+            res = await self._machine_service.write_file(
+                machine=machine,
+                path=path,
+                content=content,
+                create_dirs=bool(args.get("create_dirs", True)),
+            )
+        except MachineLostError as exc:
+            return await self._handle_machine_lost(ctx, mount, machine, exc)
+        except MachineError as exc:
+            return {"error": exc.code, "message": str(exc), "alias": mount.alias}
+        await touch_machine_last_used(self._database, machine.machine_id)
+        return {"alias": mount.alias, "machine_id": machine.machine_id, **res}
+
+    async def _tool_machine_keep_awake(
+        self, ctx: ToolContext, args: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        raw_dur = args.get("duration_seconds")
+        if raw_dur is None:
+            return {"error": "invalid_arguments", "message": "duration_seconds is required"}
+        duration = max(0, min(int(raw_dur), self._max_keep_awake_seconds))
+        alias = str(args["machine"]) if args.get("machine") else None
+        mount, machine = await self._resolve_mount(ctx.thread_id, alias)
+        self._require_active_machine(mount, machine)
+        try:
+            res = await self._machine_service.keep_awake(
+                machine=machine, duration_seconds=duration
+            )
+        except MachineLostError as exc:
+            return await self._handle_machine_lost(ctx, mount, machine, exc)
+        except MachineError as exc:
+            return {"error": exc.code, "message": str(exc), "alias": mount.alias}
+
+        if res.get("supported"):
+            async with self._database.session() as session:
+                await repositories.set_machine_awake_until(
+                    session, machine.machine_id, res.get("awake_until_dt")
+                )
+                await session.commit()
+        return {
+            "alias": mount.alias,
+            "machine_id": machine.machine_id,
+            "supported": bool(res.get("supported")),
+            "duration_seconds": res.get("duration_seconds", 0),
+            "awake_until": res.get("awake_until"),
+        }
+
+    async def _tool_machine_process_op(
+        self,
+        ctx: ToolContext,
+        args: Mapping[str, Any],
+        *,
+        action: ProcessAction,
+        require_rw: bool,
+    ) -> dict[str, Any]:
+        alias = str(args["machine"]) if args.get("machine") else None
+        mount, machine = await self._resolve_mount(ctx.thread_id, alias)
+        self._require_active_machine(mount, machine)
         if require_rw and mount.permissions != "rw":
             return {
                 "error": "permission_denied",
-                "reason": "read_only_mount",
-                "machine_id": machine.machine_id,
-                "alias": mount.alias,
+                "message": f"Machine '{mount.alias}' is mounted read-only",
             }
-        caps = self._machine_capabilities(machine)
+        params = {k: v for k, v in args.items() if k != "machine"}
         try:
-            res = await op(mount, machine, caps)
-        except GatewayHTTPError as exc:
-            if _is_machine_lost_error(exc):
-                return await self._handle_machine_lost(ctx, mount, machine, exc)
-            if exc.status_code == 400 and exc.code == "unsupported":
-                return self._capability_unsupported_error(mount, machine, exc.message)
-            if exc.status_code == 409 and exc.code == "machine_busy":
-                return {
-                    "error": "machine_busy",
-                    "machine_id": machine.machine_id,
-                    "alias": mount.alias,
-                    "message": exc.message,
-                }
-            raise
-        except Exception as exc:
-            if _is_machine_lost_error(exc):
-                return await self._handle_machine_lost(ctx, mount, machine, exc)
-            raise
-        if touch_last_used and "error" not in res:
-            await touch_machine_last_used(self._database, machine.machine_id)
-        out = dict(res)
-        out.setdefault("machine_id", machine.machine_id)
-        if "alias" not in out:
-            out["alias"] = mount.alias
-        return out
-
-    @staticmethod
-    def _extract_machine_target(arguments: Mapping[str, Any]) -> str | None:
-        raw_alias = str(arguments["machine"]).strip() if arguments.get("machine") else None
-        if raw_alias:
-            return raw_alias
-        raw_mid = str(arguments["machine_id"]).strip() if arguments.get("machine_id") else None
-        return raw_mid or None
-
-    async def _tool_machine_keep_awake(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        raw_duration = arguments.get("duration_seconds")
-        if raw_duration is None:
-            raise ValueError("machine_keep_awake requires 'duration_seconds'")
-        clamped = min(max(0, int(raw_duration)), self._max_keep_awake_seconds)
-        alias = self._extract_machine_target(arguments)
-
-        async def _op(
-            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
-        ) -> dict[str, Any]:
-            if machine.ownership_mode == "attached" or not caps.supports_keep_awake:
-                await touch_machine_last_used(self._database, machine.machine_id)
-                return {
-                    "machine_id": machine.machine_id,
-                    "alias": mount.alias,
-                    "supported": False,
-                    "duration_seconds": 0,
-                    "awake_until": None,
-                }
-            before_dispatch_ts = datetime.now(UTC)
-            res = await self._machine_dispatcher.keep_awake(
-                machine_id=machine.machine_id,
-                machine_ref=machine.machine_ref,
-                backend_type=machine.backend_type,
-                ownership_mode=machine.ownership_mode,
-                duration_seconds=clamped,
+            res = await self._machine_service.process_operation(
+                machine=machine, action=action, params=params
             )
-            supported = bool(res.get("supported", True))
-            now = datetime.now(UTC)
-            awake_until_dt: datetime | None = None
-            if supported:
-                if clamped > 0:
-                    raw_until = res.get("awake_until")
-                    if isinstance(raw_until, str) and raw_until.strip():
-                        awake_until_dt = datetime.fromisoformat(raw_until.strip())
-                        if awake_until_dt.tzinfo is None:
-                            awake_until_dt = awake_until_dt.replace(tzinfo=UTC)
-                    else:
-                        awake_until_dt = now + timedelta(seconds=clamped)
-                async with self._database.session() as session:
-                    updated = await repositories.update_machine_keep_awake(
-                        session,
-                        machine.machine_id,
-                        awake_until=awake_until_dt,
-                        now=now,
-                    )
-                    await session.commit()
-                if self._redis is not None:
-                    if clamped == 0:
-                        await publish_keep_awake_cancel(self._redis, (machine.machine_id,))
-                    else:
-                        await publish_keep_awake_cancel(
-                            self._redis,
-                            (machine.machine_id,),
-                            replace_before=before_dispatch_ts,
-                        )
-                return {
-                    "machine_id": machine.machine_id,
-                    "alias": mount.alias,
-                    "supported": True,
-                    "duration_seconds": clamped,
-                    "awake_until": (
-                        updated.awake_until.isoformat()
-                        if updated.awake_until is not None
-                        else None
-                    ),
-                }
-            await touch_machine_last_used(self._database, machine.machine_id)
-            return {
-                "machine_id": machine.machine_id,
-                "alias": mount.alias,
-                "supported": False,
-                "duration_seconds": 0,
-                "awake_until": machine.awake_until.isoformat() if machine.awake_until else None,
-            }
+        except MachineLostError as exc:
+            return await self._handle_machine_lost(ctx, mount, machine, exc)
+        except MachineUnsupportedError as exc:
+            return {"error": "unsupported", "message": str(exc), "alias": mount.alias}
+        except MachineError as exc:
+            return {"error": exc.code, "message": str(exc), "alias": mount.alias}
+        await touch_machine_last_used(self._database, machine.machine_id)
+        return {"alias": mount.alias, "machine_id": machine.machine_id, **res}
 
-        return await self._run_mounted_machine_op(
-            ctx, alias, _op, require_rw=True, touch_last_used=False
-        )
-
-    async def _execute_fork_record(
-        self,
-        ctx: TunnelContext,
-        *,
-        source_machine: Machine,
-        caps: MachineCapabilities,
-        fidelity: str,
-        new_alias: str | None,
-        access_mode: str,
-        clamped_ka: int | None,
-        source_alias: str | None = None,
-    ) -> dict[str, Any]:
-        """Dispatch live fork, persist same-RG child Machine, and optionally mount."""
-        if source_machine.ownership_mode == "attached":
-            return {
-                "error": "capability_unsupported",
-                "machine_id": source_machine.machine_id,
-                "alias": source_alias,
-                "message": "capability_unsupported: attached machines cannot be forked",
-            }
-        if caps.fork_fidelity == "none" or (
-            fidelity == "memory_and_fs" and caps.fork_fidelity != "memory_and_fs"
-        ):
-            target_desc = (
-                f'alias="{source_alias}"'
-                if source_alias
-                else f"machine='{source_machine.machine_id}'"
-            )
-            return {
-                "error": "capability_unsupported",
-                "machine_id": source_machine.machine_id,
-                "alias": source_alias,
-                "message": (
-                    f"capability_unsupported: fork({fidelity}) is not supported on "
-                    f"{target_desc} (fork_fidelity={caps.fork_fidelity})"
-                ),
-            }
-        child_id = new_id("m")
-        # Agent forks are strictly locked to caller's own ResourceGroup (Design 05 §4.1).
-        dispatched = await self._machine_dispatcher.fork_machine(
-            source_machine_id=source_machine.machine_id,
-            source_machine_ref=source_machine.machine_ref,
-            source_backend_type=source_machine.backend_type,
-            source_ownership_mode=source_machine.ownership_mode,
-            target_resource_group_id=ctx.resource_group_id,
-            target_namespace=ctx.namespace,
-            fidelity=fidelity,
-            keep_awake_seconds=clamped_ka,
-            target_machine_id=child_id,
-        )
-        machine_ref = str(dispatched.get("machine_ref") or "")
-        if not machine_ref:
-            raise RuntimeError("fork_machine dispatcher did not return machine_ref")
-        resolved_child_id = str(dispatched.get("machine_id") or child_id)
-        awake_until_dt: datetime | None = None
-        raw_awake = dispatched.get("awake_until")
-        if isinstance(raw_awake, str) and raw_awake.strip():
-            awake_until_dt = datetime.fromisoformat(raw_awake.strip())
-            if awake_until_dt.tzinfo is None:
-                awake_until_dt = awake_until_dt.replace(tzinfo=UTC)
-        elif (
-            clamped_ka is not None
-            and clamped_ka > 0
-            and source_machine.ownership_mode == "managed"
-            and caps.supports_keep_awake
-        ):
-            awake_until_dt = datetime.now(UTC) + timedelta(seconds=clamped_ka)
-        try:
-            async with self._database.session() as session:
-                child = await repositories.create_machine(
-                    session,
-                    resource_group_id=ctx.resource_group_id,
-                    backend_type=source_machine.backend_type,
-                    ownership_mode=source_machine.ownership_mode,  # type: ignore[arg-type]
-                    machine_ref=machine_ref,
-                    machine_id=resolved_child_id,
-                    parent_machine_id=source_machine.machine_id,
-                    access_mode=access_mode,  # type: ignore[arg-type]
-                    awake_until=awake_until_dt,
-                )
-                mounted = False
-                if new_alias:
-                    await repositories.mount_machine(
-                        session,
-                        thread_id=ctx.thread_id,
-                        machine_id=child.machine_id,
-                        alias=new_alias,
-                        permissions="rw",
-                    )
-                    mounted = True
-                await session.commit()
-        except BaseException:
-            with contextlib.suppress(Exception):
-                await self._machine_dispatcher.retire_machine(
-                    machine_id=resolved_child_id,
-                    machine_ref=machine_ref,
-                    backend_type=source_machine.backend_type,
-                )
-            raise
-        out: dict[str, Any] = {
-            "machine_id": child.machine_id,
-            "parent_machine_id": source_machine.machine_id,
-            "resource_group_id": child.resource_group_id,
-            "backend_type": child.backend_type,
-            "ownership_mode": child.ownership_mode,
-            "access_mode": child.access_mode,
-            "actual_fidelity": dispatched.get("actual_fidelity") or caps.fork_fidelity,
-            "awake_until": (
-                child.awake_until.isoformat() if child.awake_until is not None else None
-            ),
-            "mounted": mounted,
-            "alias": new_alias if mounted else None,
-            "mounted_alias": new_alias if mounted else None,
-        }
-        if source_alias is not None:
-            out["source_alias"] = source_alias
-        return out
-
-    def _parse_optional_keep_awake_seconds(self, raw_ka: Any) -> int | None:
-        if raw_ka is None:
-            return None
-        if isinstance(raw_ka, bool) or not isinstance(raw_ka, int):
-            raise ValueError("keep_awake_seconds must be a non-negative integer")
-        if raw_ka < 0:
-            raise ValueError("keep_awake_seconds must be >= 0")
-        return min(raw_ka, self._max_keep_awake_seconds)
-
-    async def _tool_machine_fork(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        alias = self._extract_machine_target(arguments)
-        fidelity = str(arguments.get("fidelity") or "auto")
-        if fidelity not in VALID_REQUESTED_FORK_FIDELITIES:
-            raise ValueError(f"Invalid fork fidelity '{fidelity}'")
-        new_alias = str(arguments["alias"]).strip() if arguments.get("alias") else None
-        clamped_ka = self._parse_optional_keep_awake_seconds(arguments.get("keep_awake_seconds"))
-
-        async def _op(
-            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
-        ) -> dict[str, Any]:
-            return await self._execute_fork_record(
-                ctx,
-                source_machine=machine,
-                caps=caps,
-                fidelity=fidelity,
-                new_alias=new_alias,
-                access_mode=machine.access_mode,
-                clamped_ka=clamped_ka,
-                source_alias=mount.alias,
-            )
-
-        return await self._run_mounted_machine_op(ctx, alias, _op)
-
-    async def _tool_machine_snapshot(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        alias = self._extract_machine_target(arguments)
-        fidelity = str(arguments.get("fidelity") or "auto")
-        if fidelity not in VALID_REQUESTED_FORK_FIDELITIES:
-            raise ValueError(f"Invalid snapshot fidelity '{fidelity}'")
-        label = str(arguments["label"]) if arguments.get("label") else None
-        raw_meta = arguments.get("metadata") or arguments.get("labels")
-        meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else None
-
-        async def _op(
-            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
-        ) -> dict[str, Any]:
-            if caps.snapshot_fidelity == "none" or (
-                fidelity == "memory_and_fs" and caps.snapshot_fidelity != "memory_and_fs"
-            ):
-                return self._capability_unsupported_error(
-                    mount,
-                    machine,
-                    f"snapshot({fidelity}) is not supported on alias=\"{mount.alias}\" "
-                    f"(snapshot_fidelity={caps.snapshot_fidelity})",
-                )
-            dispatched = await self._machine_dispatcher.create_snapshot(
-                machine_id=machine.machine_id,
-                machine_ref=machine.machine_ref,
-                backend_type=machine.backend_type,
-                ownership_mode=machine.ownership_mode,
-                fidelity=fidelity,
-                label=label,
-                metadata=meta,
-            )
-            snap_ref = str(dispatched.get("snapshot_ref") or dispatched.get("snapshot_id") or "")
-            actual_fid = str(dispatched.get("actual_fidelity") or caps.snapshot_fidelity)
-            try:
-                async with self._database.session() as session:
-                    record = await repositories.create_snapshot_record(
-                        session,
-                        namespace=ctx.namespace,
-                        resource_group_id=ctx.resource_group_id,
-                        source_machine_id=machine.machine_id,
-                        backend_type=machine.backend_type,
-                        snapshot_ref=snap_ref,
-                        actual_fidelity=actual_fid,  # type: ignore[arg-type]
-                        label=label,
-                        metadata=meta,
-                    )
-                    await session.commit()
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    await self._machine_dispatcher.delete_snapshot(
-                        snapshot_id=snap_ref,
-                        snapshot_ref=snap_ref,
-                        backend_type=machine.backend_type,
-                        namespace=ctx.namespace,
-                        resource_group_id=ctx.resource_group_id,
-                    )
-                raise
-            return {
-                "snapshot_id": record.snapshot_id,
-                "machine_id": machine.machine_id,
-                "actual_fidelity": record.actual_fidelity,
-                "label": record.label,
-                "created_at": record.created_at.isoformat(),
-            }
-
-        return await self._run_mounted_machine_op(ctx, alias, _op)
+    # ------------------------------------------------------------------
+    # Artifact Bus tools
+    # ------------------------------------------------------------------
 
     async def _tool_upload_artifact(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
+        self, ctx: ToolContext, args: Mapping[str, Any]
     ) -> dict[str, Any]:
         if self._artifact_store is None:
-            raise RuntimeError("ArtifactStore is not configured")
-        filename = str(arguments.get("filename") or "").strip()
-        raw_content = arguments.get("content")
-        if not filename or not isinstance(raw_content, str):
-            raise ValueError("upload_artifact requires 'filename' and string 'content'")
-        encoding = str(arguments.get("encoding") or "utf-8").lower()
-        mime = str(arguments.get("mime") or "application/octet-stream")
+            return {"error": "unsupported", "message": "ArtifactStore is not configured"}
+        filename = str(args.get("filename") or "").strip()
+        if not filename:
+            return {"error": "invalid_arguments", "message": "filename is required"}
+        raw_content = str(args.get("content") or "")
+        encoding = str(args.get("encoding") or "utf-8")
+        mime = str(args.get("mime") or "application/octet-stream")
         data = (
-            base64.b64decode(raw_content.encode("ascii"), validate=True)
+            base64.b64decode(raw_content)
             if encoding == "base64"
             else raw_content.encode("utf-8")
         )
-        digest = hashlib.sha256(data).hexdigest()
-
-        artifact_uri = await write_artifact_blob(
+        uri = await write_artifact_blob(
             self._artifact_store,
             namespace=ctx.namespace,
             resource_group_id=ctx.resource_group_id,
+            data=data,
             filename=filename,
             mime=mime,
-            data=data,
             http_client=self._http.get(),
         )
         return {
-            "artifact_uri": artifact_uri,
+            "artifact_uri": uri,
             "filename": filename,
-            "mime": mime,
-            "size": len(data),
-            "sha256": digest,
+            "size_bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
         }
 
     async def _tool_download_artifact(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
+        self, ctx: ToolContext, args: Mapping[str, Any]
     ) -> dict[str, Any]:
         if self._artifact_store is None:
-            raise RuntimeError("ArtifactStore is not configured")
-        artifact_uri = str(arguments.get("artifact_uri") or "").strip()
-        if not artifact_uri:
-            raise ValueError("download_artifact requires 'artifact_uri'")
-        encoding = str(arguments.get("encoding") or "utf-8").lower()
-        data, meta = await read_artifact_blob(
+            return {"error": "unsupported", "message": "ArtifactStore is not configured"}
+        uri = str(args.get("artifact_uri") or "").strip()
+        if not uri:
+            return {"error": "invalid_arguments", "message": "artifact_uri is required"}
+        encoding = str(args.get("encoding") or "utf-8")
+        data, _meta = await read_artifact_blob(
             self._artifact_store,
             namespace=ctx.namespace,
-            artifact_uri=artifact_uri,
+            artifact_uri=uri,
             http_client=self._http.get(),
         )
-        content_out = (
+        content = (
             base64.b64encode(data).decode("ascii")
             if encoding == "base64"
             else data.decode("utf-8", errors="replace")
         )
         return {
-            "artifact_uri": artifact_uri,
+            "artifact_uri": uri,
             "encoding": encoding,
-            "content": content_out,
-            "size": len(data),
-            "mime": meta.get("mime", "application/octet-stream"),
+            "size_bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "content": content,
         }
 
     # ------------------------------------------------------------------
-    # Policy-Gated Tools
+    # Policy-gated self-service tools (default: deny)
     # ------------------------------------------------------------------
 
-    async def _tool_create_machine(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
+    async def _tool_compact_context(
+        self, _ctx: ToolContext, _args: Mapping[str, Any]
     ) -> dict[str, Any]:
-        if "snapshot_ref" in arguments:
-            raise ValueError(
-                "Legacy 'snapshot_ref' is removed; pass source={'kind': 'snapshot', "
-                "'snapshot_id': ...}"
-            )
-        backend_type = str(arguments.get("backend_type") or "local").strip()
-        ownership_mode = str(arguments.get("ownership_mode") or "managed").strip()
-        if ownership_mode not in VALID_OWNERSHIP_MODES:
-            raise ValueError(f"Invalid ownership_mode '{ownership_mode}'")
-        raw_source = arguments.get("source")
-        if raw_source is not None and not isinstance(raw_source, Mapping):
-            raise ValueError("create_machine 'source' must be an object or null")
-        source = dict(raw_source) if isinstance(raw_source, Mapping) else None
-        if source is not None:
-            if "snapshot_ref" in source:
-                raise ValueError(
-                    "Legacy 'snapshot_ref' is removed; use source.snapshot_id"
-                )
-            if ownership_mode == "attached":
-                raise ValueError(
-                    "Attached machines cannot be derived from a machine or snapshot source"
-                )
-            source_kind = source.get("kind")
-            if source_kind not in ("snapshot", "machine"):
-                raise ValueError(
-                    f"Invalid source.kind '{source_kind}'; expected 'machine' or 'snapshot'"
-                )
-        alias = str(arguments["alias"]).strip() if arguments.get("alias") else None
-        access_mode = str(arguments.get("access_mode") or "concurrent")
-        if access_mode not in VALID_MACHINE_ACCESS_MODES:
-            raise ValueError(f"Invalid access_mode '{access_mode}'")
-        clamped_ka = self._parse_optional_keep_awake_seconds(arguments.get("keep_awake_seconds"))
-        effective_keep_awake = None if ownership_mode == "attached" else clamped_ka
+        return {"ok": True, "compact_requested": True}
 
-        resolved_source: dict[str, Any] | None = None
-        base_snapshot_id: str | None = None
-        if source is not None and source.get("kind") == "snapshot":
-            snap_id = str(source.get("snapshot_id") or "").strip()
-            if not snap_id:
-                raise ValueError("source.snapshot_id is required when source.kind == 'snapshot'")
-            async with self._database.session() as session:
-                snap = await repositories.get_snapshot_record(session, snap_id)
-                if snap is None or snap.namespace != ctx.namespace:
-                    raise NotFoundError(
-                        f"Snapshot '{snap_id}' not found", details={"snapshot_id": snap_id}
-                    )
-                base_snapshot_id = snap.snapshot_id
-                resolved_source = {
-                    "kind": "snapshot",
-                    "snapshot_id": snap.snapshot_id,
-                    "snapshot_ref": snap.snapshot_ref,
-                    "actual_fidelity": snap.actual_fidelity,
-                    "backend_type": snap.backend_type,
-                }
-        elif source is not None and source.get("kind") == "machine":
-            src_mid = str(source.get("machine_id") or "").strip()
-            if not src_mid:
-                raise ValueError("source.machine_id is required when source.kind == 'machine'")
-            # Fail closed (including empty ctx.tool_policies): live-forking via create_machine
-            # requires effective policy (stricter of create_machine and machine_fork) == "allow".
-            eff_policy = resolve_effective_tool_policy(
-                ctx.tool_policies, "create_machine", arguments
-            )
-            if eff_policy != "allow":
-                raise ForbiddenError(
-                    "create_machine(source.kind='machine') requires 'create_machine' and "
-                    "'machine_fork' tool policies to be 'allow'",
-                    code="policy_denied",
-                    details={
-                        "tool_name": "machine_fork",
-                        "policy": eff_policy,
-                    },
-                )
-            fidelity = str(source.get("fidelity") or "auto")
-            if fidelity not in VALID_REQUESTED_FORK_FIDELITIES:
-                raise ValueError(f"Invalid fork fidelity '{fidelity}'")
-            async with self._database.session() as session:
-                src_machine = await repositories.get_machine(session, src_mid)
-                if src_machine is None or src_machine.namespace != ctx.namespace:
-                    raise NotFoundError(
-                        f"Machine '{src_mid}' not found", details={"machine_id": src_mid}
-                    )
-                if src_machine.status != "active":
-                    raise ConflictError(
-                        f"Machine '{src_mid}' is '{src_machine.status}'",
-                        code="invalid_state",
-                        details={"machine_id": src_mid, "status": src_machine.status},
-                    )
-                if src_machine.ownership_mode == "attached":
-                    raise ValueError(
-                        "Attached machines cannot be forked via "
-                        "create_machine(source.kind='machine')"
-                    )
-                if (
-                    "backend_type" in arguments
-                    and arguments["backend_type"] is not None
-                    and backend_type != src_machine.backend_type
-                ):
-                    raise ValueError(
-                        f"Cannot live-fork backend '{src_machine.backend_type}' "
-                        f"into '{backend_type}'"
-                    )
-                mounts = await repositories.list_thread_machines(session, ctx.thread_id)
-                src_mount = next((m for m in mounts if m.machine_id == src_mid), None)
-            caps = self._machine_capabilities(src_machine)
-            try:
-                fork_out = await self._execute_fork_record(
-                    ctx,
-                    source_machine=src_machine,
-                    caps=caps,
-                    fidelity=fidelity,
-                    new_alias=alias,
-                    access_mode=access_mode,
-                    clamped_ka=clamped_ka,
-                    source_alias=src_mount.alias if src_mount is not None else None,
-                )
-            except GatewayHTTPError as exc:
-                if _is_machine_lost_error(exc):
-                    return await self._handle_machine_lost(ctx, src_mount, src_machine, exc)
-                if exc.status_code == 400 and exc.code == "unsupported":
-                    return {
-                        "error": "capability_unsupported",
-                        "machine_id": src_machine.machine_id,
-                        "alias": src_mount.alias if src_mount is not None else None,
-                        "message": f"capability_unsupported: {exc.message}",
-                    }
-                if exc.status_code == 409 and exc.code == "machine_busy":
-                    return {
-                        "error": "machine_busy",
-                        "machine_id": src_machine.machine_id,
-                        "alias": src_mount.alias if src_mount is not None else None,
-                        "message": exc.message,
-                    }
-                raise
-            except Exception as exc:
-                if _is_machine_lost_error(exc):
-                    return await self._handle_machine_lost(ctx, src_mount, src_machine, exc)
-                raise
-            if "error" not in fork_out:
-                await touch_machine_last_used(self._database, src_machine.machine_id)
-            return fork_out
-
-        allocated_machine_id = new_id("m")
-        dispatched = await self._machine_dispatcher.create_machine(
+    async def _tool_create_machine(
+        self, ctx: ToolContext, args: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        backend_type = str(args.get("backend_type") or "").strip()
+        if not backend_type:
+            return {"error": "invalid_arguments", "message": "backend_type is required"}
+        keep_awake = (
+            int(args["keep_awake_seconds"])
+            if args.get("keep_awake_seconds") is not None
+            else None
+        )
+        created = await self._machine_service.create_machine(
             resource_group_id=ctx.resource_group_id,
             namespace=ctx.namespace,
             backend_type=backend_type,
-            ownership_mode=ownership_mode,
-            source=source,
-            resolved_source=resolved_source,
-            access_mode=access_mode,
-            keep_awake_seconds=effective_keep_awake,
-            options={"machine_id": allocated_machine_id},
+            ownership_mode="managed",
+            keep_awake_seconds=keep_awake,
+            options=args.get("options") if isinstance(args.get("options"), Mapping) else None,
         )
-        machine_ref = str(dispatched.get("machine_ref") or "")
-        if not machine_ref:
-            raise RuntimeError("create_machine dispatcher did not return machine_ref")
-        resolved_machine_id = str(dispatched.get("machine_id") or allocated_machine_id)
-        awake_until_dt: datetime | None = None
-        if ownership_mode != "attached":
-            raw_awake = dispatched.get("awake_until")
-            if isinstance(raw_awake, str) and raw_awake.strip():
-                awake_until_dt = datetime.fromisoformat(raw_awake.strip())
-                if awake_until_dt.tzinfo is None:
-                    awake_until_dt = awake_until_dt.replace(tzinfo=UTC)
-
-        try:
-            async with self._database.session() as session:
-                machine = await repositories.create_machine(
+        awake_dt = (
+            datetime.fromisoformat(created["awake_until"])
+            if isinstance(created.get("awake_until"), str)
+            else None
+        )
+        async with self._database.session() as session:
+            row = await repositories.create_machine(
+                session,
+                resource_group_id=ctx.resource_group_id,
+                backend_type=backend_type,
+                ownership_mode="managed",
+                machine_ref=created["machine_ref"],
+                machine_id=created["machine_id"],
+                capabilities=created.get("capabilities"),
+                awake_until=awake_dt,
+            )
+            alias = str(args.get("alias") or "").strip()
+            if alias:
+                perms = "ro" if args.get("permissions") == "ro" else "rw"
+                await repositories.mount_machine(
                     session,
-                    resource_group_id=ctx.resource_group_id,
-                    backend_type=backend_type,
-                    ownership_mode=ownership_mode,  # type: ignore[arg-type]
-                    machine_ref=machine_ref,
-                    machine_id=resolved_machine_id,
-                    base_snapshot_id=base_snapshot_id or dispatched.get("base_snapshot_id"),
-                    access_mode=access_mode,  # type: ignore[arg-type]
-                    awake_until=awake_until_dt,
+                    thread_id=ctx.thread_id,
+                    machine_id=row.machine_id,
+                    alias=alias,
+                    is_default=bool(args.get("is_default", False)),
+                    permissions=perms,
                 )
-                mounted = False
-                if alias:
-                    await repositories.mount_machine(
-                        session,
-                        thread_id=ctx.thread_id,
-                        machine_id=machine.machine_id,
-                        alias=alias,
-                        permissions="rw",
-                    )
-                    mounted = True
-                await session.commit()
-        except BaseException:
-            if ownership_mode == "managed":
-                try:
-                    await self._machine_dispatcher.retire_machine(
-                        machine_id=resolved_machine_id,
-                        machine_ref=machine_ref,
-                        backend_type=backend_type,
-                    )
-                except Exception:
-                    logger.warning("Compensating destroy after create_machine DB failure failed")
-            raise
-
+            await session.commit()
         return {
-            "machine_id": machine.machine_id,
-            "resource_group_id": machine.resource_group_id,
-            "backend_type": machine.backend_type,
-            "ownership_mode": machine.ownership_mode,
-            "base_snapshot_id": machine.base_snapshot_id,
-            "awake_until": (
-                machine.awake_until.isoformat() if machine.awake_until is not None else None
-            ),
-            "mounted": mounted,
-            "alias": alias if mounted else None,
+            "machine_id": row.machine_id,
+            "backend_type": row.backend_type,
+            "alias": alias or None,
+            "capabilities": created.get("capabilities"),
         }
 
     async def _tool_attach_machine(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
+        self, ctx: ToolContext, args: Mapping[str, Any]
     ) -> dict[str, Any]:
-        machine_id = str(arguments.get("machine_id") or "").strip()
-        alias = str(arguments.get("alias") or "").strip()
-        permissions = str(arguments.get("permissions") or "rw")
+        machine_id = str(args.get("machine_id") or "").strip()
+        alias = str(args.get("alias") or "").strip()
         if not machine_id or not alias:
-            raise ValueError("attach_machine requires 'machine_id' and 'alias'")
-        if permissions not in VALID_MOUNT_PERMISSIONS:
-            raise ValueError(f"Invalid mount permissions '{permissions}'")
+            return {"error": "invalid_arguments", "message": "machine_id and alias are required"}
+        perms = "ro" if args.get("permissions") == "ro" else "rw"
         async with self._database.session() as session:
             mount = await repositories.mount_machine(
                 session,
                 thread_id=ctx.thread_id,
                 machine_id=machine_id,
                 alias=alias,
-                permissions=permissions,  # type: ignore[arg-type]
+                is_default=bool(args.get("is_default", False)),
+                permissions=perms,
             )
             await session.commit()
         return {
-            "attached": True,
-            "thread_id": mount.thread_id,
             "machine_id": mount.machine_id,
             "alias": mount.alias,
             "permissions": mount.permissions,
+            "is_default": mount.is_default,
         }
 
     async def _tool_detach_machine(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
+        self, ctx: ToolContext, args: Mapping[str, Any]
     ) -> dict[str, Any]:
-        machine_id = str(arguments.get("machine_id") or "").strip()
-        if not machine_id:
-            raise ValueError("detach_machine requires 'machine_id'")
+        alias = str(args.get("machine") or "").strip()
+        mount, machine = await self._resolve_mount(ctx.thread_id, alias)
         async with self._database.session() as session:
             removed = await repositories.unmount_machine(
-                session, thread_id=ctx.thread_id, machine_id=machine_id
+                session, thread_id=ctx.thread_id, machine_id=machine.machine_id
             )
             await session.commit()
-        return {"detached": removed, "thread_id": ctx.thread_id, "machine_id": machine_id}
+        return {"removed": removed, "machine_id": machine.machine_id, "alias": mount.alias}
 
     async def _tool_retire_machine(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
+        self, ctx: ToolContext, args: Mapping[str, Any]
     ) -> dict[str, Any]:
-        machine_id = str(arguments.get("machine_id") or "").strip()
-        if not machine_id:
-            raise ValueError("retire_machine requires 'machine_id'")
+        alias = str(args.get("machine") or "").strip()
+        mount, machine = await self._resolve_mount(ctx.thread_id, alias)
+        if machine.resource_group_id != ctx.resource_group_id:
+            return {
+                "error": "forbidden",
+                "message": "Cannot retire a Machine owned by another ResourceGroup",
+            }
         async with self._database.session() as session:
-            res = await repositories.retire_machine(
-                session, machine_id, expected_namespace=ctx.namespace
-            )
-            machine_ref = res.machine.machine_ref
-            backend_type = res.machine.backend_type
-            ownership_mode = res.machine.ownership_mode
-            status = res.machine.status
+            retired = await repositories.retire_machine(session, machine.machine_id)
             await session.commit()
-
-        if self._redis is not None:
-            await publish_keep_awake_cancel(self._redis, (machine_id,))
-
         try:
-            if ownership_mode == "attached":
-                await self._machine_dispatcher.detach_machine(
-                    machine_id=machine_id,
-                    machine_ref=machine_ref,
-                    backend_type=backend_type,
-                )
-            else:
-                await self._machine_dispatcher.retire_machine(
-                    machine_id=machine_id,
-                    machine_ref=machine_ref,
-                    backend_type=backend_type,
-                    ownership_mode=ownership_mode,
-                )
+            await self._machine_service.retire_machine(retired)
         except Exception:
-            logger.info("Best-effort retire/detach for '%s' deferred", machine_id)
-
+            logger.debug("Best-effort physical retire deferred to GC", exc_info=True)
         return {
-            "machine_id": machine_id,
-            "ownership_mode": ownership_mode,
-            "status": status,
-            "retired": status == "retired",
-            "detached": status == "detached",
+            "machine_id": retired.machine_id,
+            "alias": mount.alias,
+            "status": retired.status,
         }
 
-    # ------------------------------------------------------------------
-    # Shared Workspace & Layer-3 Process Tools (Fail-Closed Capability Checks)
-    # ------------------------------------------------------------------
-
-    async def _tool_machine_exec(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
+    async def _tool_machine_fork(
+        self, ctx: ToolContext, args: Mapping[str, Any]
     ) -> dict[str, Any]:
-        cmd = arguments.get("cmd")
-        if not isinstance(cmd, (str, list)) or (isinstance(cmd, list) and not cmd):
-            raise ValueError("machine_exec requires non-empty string or argv list 'cmd'")
-        alias = str(arguments["machine"]) if arguments.get("machine") else None
-        cwd = str(arguments["cwd"]) if arguments.get("cwd") else None
-        raw_env = arguments.get("env")
-        env = (
-            {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, Mapping) else None
+        alias = str(args["machine"]) if args.get("machine") else None
+        mount, machine = await self._resolve_mount(ctx.thread_id, alias)
+        self._require_active_machine(mount, machine)
+        raw_fid = str(args.get("fidelity") or "auto")
+        fidelity: RequestedForkFidelity = (
+            raw_fid  # type: ignore[assignment]
+            if raw_fid in ("auto", "memory_and_fs", "filesystem_only")
+            else "auto"
         )
-        raw_timeout = arguments.get("timeout_seconds")
-        timeout = float(raw_timeout) if raw_timeout is not None else None
-        return await self._run_mounted_machine_op(
-            ctx,
-            alias,
-            lambda _mount, machine, _caps: self._machine_dispatcher.exec_machine(
-                machine_id=machine.machine_id,
-                machine_ref=machine.machine_ref,
-                backend_type=machine.backend_type,
-                ownership_mode=machine.ownership_mode,
-                cmd=cmd,
-                cwd=cwd,
-                env=env,
-                timeout_seconds=timeout,
-            ),
-            require_rw=True,
+        keep_awake = (
+            int(args["keep_awake_seconds"])
+            if args.get("keep_awake_seconds") is not None
+            else None
         )
-
-    async def _tool_machine_files_list(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        path = str(arguments.get("path") or ".")
-        alias = str(arguments["machine"]) if arguments.get("machine") else None
-
-        async def _op(
-            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
-        ) -> Mapping[str, Any]:
-            if not caps.files.enabled or not caps.files.supports_list:
-                return self._capability_unsupported_error(
-                    mount,
-                    machine,
-                    f"files.list is not supported on alias=\"{mount.alias}\" "
-                    f"(via={caps.files.via}, supports_list={caps.files.supports_list})",
-                )
-            return await self._machine_dispatcher.list_files(
-                machine_id=machine.machine_id,
-                machine_ref=machine.machine_ref,
-                backend_type=machine.backend_type,
-                ownership_mode=machine.ownership_mode,
-                path=path,
+        try:
+            forked = await self._machine_service.fork_machine(
+                source_machine=machine,
+                target_resource_group_id=ctx.resource_group_id,
+                target_namespace=ctx.namespace,
+                fidelity=fidelity,
+                keep_awake_seconds=keep_awake,
             )
+        except MachineLostError as exc:
+            return await self._handle_machine_lost(ctx, mount, machine, exc)
+        except MachineError as exc:
+            return {"error": exc.code, "message": str(exc), "alias": mount.alias}
 
-        return await self._run_mounted_machine_op(ctx, alias, _op)
-
-    async def _tool_machine_files_read(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        path = str(arguments.get("path") or "").strip()
-        if not path:
-            raise ValueError("machine_files_read requires non-empty 'path'")
-        alias = str(arguments["machine"]) if arguments.get("machine") else None
-        offset = int(arguments["offset"]) if arguments.get("offset") is not None else None
-        limit = int(arguments["limit"]) if arguments.get("limit") is not None else None
-
-        async def _op(
-            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
-        ) -> Mapping[str, Any]:
-            if not caps.files.enabled:
-                return self._capability_unsupported_error(
-                    mount,
-                    machine,
-                    f"files.read is not supported on alias=\"{mount.alias}\" (files=disabled)",
-                )
-            return await self._machine_dispatcher.read_file(
-                machine_id=machine.machine_id,
-                machine_ref=machine.machine_ref,
+        awake_dt = (
+            datetime.fromisoformat(forked["awake_until"])
+            if isinstance(forked.get("awake_until"), str)
+            else None
+        )
+        async with self._database.session() as session:
+            child = await repositories.create_machine(
+                session,
+                resource_group_id=ctx.resource_group_id,
                 backend_type=machine.backend_type,
-                ownership_mode=machine.ownership_mode,
-                path=path,
-                offset=offset,
-                limit=limit,
+                ownership_mode="managed",
+                machine_ref=forked["machine_ref"],
+                machine_id=forked["machine_id"],
+                parent_machine_id=machine.machine_id,
+                capabilities=forked.get("capabilities"),
+                awake_until=awake_dt,
             )
+            new_alias = str(args.get("alias") or "").strip()
+            if bool(args.get("mount", True)):
+                resolved_alias = new_alias or f"{mount.alias}-fork"
+                await repositories.mount_machine(
+                    session,
+                    thread_id=ctx.thread_id,
+                    machine_id=child.machine_id,
+                    alias=resolved_alias,
+                    permissions="rw",
+                )
+            else:
+                resolved_alias = None
+            await session.commit()
+        return {
+            "machine_id": child.machine_id,
+            "parent_machine_id": machine.machine_id,
+            "actual_fidelity": forked["actual_fidelity"],
+            "alias": resolved_alias,
+        }
 
-        return await self._run_mounted_machine_op(ctx, alias, _op)
-
-    async def _tool_machine_files_write(
-        self, ctx: TunnelContext, arguments: Mapping[str, Any]
+    async def _tool_machine_snapshot(
+        self, ctx: ToolContext, args: Mapping[str, Any]
     ) -> dict[str, Any]:
-        path = str(arguments.get("path") or "").strip()
-        content = arguments.get("content")
-        if not path or not isinstance(content, str):
-            raise ValueError("machine_files_write requires non-empty 'path' and string 'content'")
-        alias = str(arguments["machine"]) if arguments.get("machine") else None
-        create_dirs = bool(arguments.get("create_dirs", True))
-
-        async def _op(
-            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
-        ) -> Mapping[str, Any]:
-            if not caps.files.enabled or caps.files.mode == "ro":
-                return self._capability_unsupported_error(
-                    mount,
-                    machine,
-                    f"files.write is not supported on alias=\"{mount.alias}\" "
-                    f"(files.enabled={caps.files.enabled}, mode={caps.files.mode})",
-                )
-            return await self._machine_dispatcher.write_file(
-                machine_id=machine.machine_id,
-                machine_ref=machine.machine_ref,
-                backend_type=machine.backend_type,
-                ownership_mode=machine.ownership_mode,
-                path=path,
-                content=content,
-                create_dirs=create_dirs,
+        alias = str(args["machine"]) if args.get("machine") else None
+        mount, machine = await self._resolve_mount(ctx.thread_id, alias)
+        self._require_active_machine(mount, machine)
+        raw_fid = str(args.get("fidelity") or "auto")
+        fidelity: RequestedForkFidelity = (
+            raw_fid  # type: ignore[assignment]
+            if raw_fid in ("auto", "memory_and_fs", "filesystem_only")
+            else "auto"
+        )
+        label = str(args["label"]) if args.get("label") else None
+        try:
+            snapped = await self._machine_service.create_snapshot(
+                machine=machine,
+                fidelity=fidelity,
+                label=label,
             )
+        except MachineLostError as exc:
+            return await self._handle_machine_lost(ctx, mount, machine, exc)
+        except MachineError as exc:
+            return {"error": exc.code, "message": str(exc), "alias": mount.alias}
 
-        return await self._run_mounted_machine_op(ctx, alias, _op, require_rw=True)
-
-    async def _tool_machine_process_op(
-        self,
-        ctx: TunnelContext,
-        arguments: Mapping[str, Any],
-        *,
-        action: str,
-        require_rw: bool,
-    ) -> dict[str, Any]:
-        alias = str(arguments["machine"]) if arguments.get("machine") else None
-
-        async def _op(
-            mount: ThreadMachine, machine: Machine, caps: MachineCapabilities
-        ) -> Mapping[str, Any]:
-            procs = caps.processes
-            if not bool(procs.get("enabled", False)):
-                return self._capability_unsupported_error(
-                    mount,
-                    machine,
-                    f"process.{action} is not supported on alias=\"{mount.alias}\" "
-                    "(processes=disabled)",
-                )
-            raw_term = procs.get("terminal")
-            terminal_caps: Mapping[str, Any] = raw_term if isinstance(raw_term, Mapping) else {}
-            raw_out = procs.get("output")
-            output_caps: Mapping[str, Any] = raw_out if isinstance(raw_out, Mapping) else {}
-            if action == "terminal_screen" and not bool(terminal_caps.get("screen", False)):
-                return self._capability_unsupported_error(
-                    mount,
-                    machine,
-                    f"terminal.screen is not supported on alias=\"{mount.alias}\"",
-                )
-            if action == "terminal_tail" and not bool(terminal_caps.get("tail", False)):
-                return self._capability_unsupported_error(
-                    mount,
-                    machine,
-                    f"terminal.tail is not supported on alias=\"{mount.alias}\"",
-                )
-            if action == "output_read" and not bool(output_caps.get("read", False)):
-                return self._capability_unsupported_error(
-                    mount,
-                    machine,
-                    f"process.output.read is not supported on alias=\"{mount.alias}\"",
-                )
-            params = {k: v for k, v in arguments.items() if k != "machine"}
-            return await self._machine_dispatcher.process_operation(
-                machine_id=machine.machine_id,
-                machine_ref=machine.machine_ref,
+        meta = dict(snapped.get("metadata") or {})
+        if label:
+            meta["label"] = label
+        async with self._database.session() as session:
+            record = await repositories.create_snapshot(
+                session,
+                resource_group_id=ctx.resource_group_id,
+                source_machine_id=machine.machine_id,
                 backend_type=machine.backend_type,
-                ownership_mode=machine.ownership_mode,
-                action=action,
-                params=params,
+                snapshot_ref=snapped["snapshot_ref"],
+                actual_fidelity=snapped["actual_fidelity"],
+                metadata=meta,
+                now=datetime.now(UTC),
             )
-
-        return await self._run_mounted_machine_op(ctx, alias, _op, require_rw=require_rw)
+            await session.commit()
+        return {
+            "snapshot_id": record.snapshot_id,
+            "source_machine_id": machine.machine_id,
+            "actual_fidelity": record.actual_fidelity,
+        }
 
 
 __all__ = [
-    "ARTIFACT_RUNTIME_TOOLS",
-    "BUILTIN_MACHINE_TOOLS",
+    "ARTIFACT_TOOLS",
     "CANONICAL_TOOL_DEFINITIONS",
     "CAPABILITY_TOOL_FAMILIES",
-    "OAR_REMOTE_MACHINE_TOOLS",
-    "PROCESS_RUNTIME_TOOLS",
-    "STANDARD_LOOP_TOOLS",
+    "POLICY_GATED_TOOLS",
+    "PROCESS_TOOLS",
+    "STANDARD_TOOLS",
     "KalyRuntimeToolExecutor",
+    "ToolContext",
+    "ToolImpl",
+    "ToolPolicyDecision",
     "build_effective_tool_policies",
     "build_provider_tools",
     "get_active_tool_definitions",

@@ -1,27 +1,22 @@
 """Core MachineBackend contracts, error hierarchy, capabilities, and data models.
 
-Defines the host-agnostic Kaly logical Machine abstraction aligned with
-``packages/opensol`` (Design 04, Design 07, Overlay machine-opensol-unification):
+Defines the host-agnostic Kaly logical Machine abstraction aligned with Tier-1
+``packages/opensol`` (Design 04 & Design 06):
 - Immutable ``ownership_mode`` (``managed | attached``) and honest 4-state
   lifecycle (``active | retired | destroyed | detached``).
-- Three-part orthogonal ``MachineBackendProfile`` + ``DaemonDialConfig``
-  (zero Linux Landlock knobs, zero closed vendor enums).
+- Orthogonal ``MachineBackendProfile`` (zero closed vendor enums).
 - Credential-free ``MachineHandle`` serialized to deterministic v1 ``machine_ref`` JSON.
-- Single-source-of-truth static ``MachineCapabilities`` projected from OpenSOL
-  ``.inspect_capabilities()`` (without ``extra="forbid"``; unknown fields pass
-  through into ``opensol_raw``) and optional Tier-2 daemon ``GET /v1/capabilities``.
+- Single-source-of-truth static ``MachineCapabilities`` projected solely from
+  OpenSOL ``.inspect_capabilities()`` (without ``extra="forbid"``; unknown fields
+  flow through into ``opensol_raw``).
 - Unified ``MachineSource`` (``None | machine | snapshot``) and honest
   ``ForkFidelity`` (``memory_and_fs | filesystem_only | none``).
-- Honest error separation: ``MachineLostError`` (managed disappearance),
-  ``MachineUnavailableError`` (transient / attached reachability error),
-  ``MachineUnsupportedError`` (400 unsupported), ``MachineBusyError`` (409 busy).
 """
 
 from __future__ import annotations
 
 import json
 import math
-import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,11 +32,9 @@ MachineOwnershipMode = Literal["managed", "attached"]
 SleepBehavior = Literal["never", "ephemeral", "hibernate_on_idle"]
 ForkFidelity = Literal["memory_and_fs", "filesystem_only", "none"]
 RequestedForkFidelity = Literal["auto", "memory_and_fs", "filesystem_only"]
-DaemonDialMode = Literal["none", "local_uds", "direct_http", "opensol_expose", "ssh_forward"]
-FilesVia = Literal["machine_daemon", "opensol_transfer", "none"]
+FilesVia = Literal["opensol_transfer", "none"]
 
 VALID_OWNERSHIP_MODES: frozenset[str] = frozenset(get_args(MachineOwnershipMode))
-VALID_DAEMON_DIAL_MODES: frozenset[str] = frozenset(get_args(DaemonDialMode))
 VALID_FORK_FIDELITIES: frozenset[str] = frozenset(get_args(ForkFidelity))
 VALID_REQUESTED_FORK_FIDELITIES: frozenset[str] = frozenset(get_args(RequestedForkFidelity))
 
@@ -140,60 +133,16 @@ class MachineUnsupportedError(MachineError):
     default_code: ClassVar[str] = "unsupported"
 
 
-class MachineBusyError(MachineError):
-    """Machine holds active tunnels or OAR sessions blocking full-state derivation (HTTP 409)."""
-
-    default_code: ClassVar[str] = "machine_busy"
-
-
 class SnapshotError(MachineError):
     """Snapshot archive/restore failure, traversal rejection, or blob transfer error."""
 
     default_code: ClassVar[str] = "snapshot_error"
 
 
-class MachineDaemonError(MachineError):
-    """HTTP error returned by the Machine-side daemon control plane."""
-
-    default_code: ClassVar[str] = "machine_daemon_error"
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        status_code: int,
-        code: str = "machine_daemon_error",
-        details: Mapping[str, Any] | None = None,
-    ) -> None:
-        super().__init__(message, code=code, details=details)
-        self.status_code: int = status_code
-
-
 # ---------------------------------------------------------------------------
-# Orthogonal Three-Part Configuration (Design Overlay §6.1)
+# Orthogonal Tier-1 OpenSOL Profile Configuration
 # ---------------------------------------------------------------------------
 
-
-_ALLOWED_DAEMON_DIAL_KEYS: frozenset[str] = frozenset(
-    {
-        "mode",
-        "endpoint_template",
-        "port",
-        "control_token",
-        "extra_headers",
-        "files_mode",
-        "daemon_binary",
-        "daemon_args",
-        "oar_sessions_root",
-        "oar_runner_cmd",
-        "enable_files",
-        "enable_oar",
-        "ssh_host",
-        "ssh_user",
-        "ssh_port",
-        "tls_ca",
-    }
-)
 
 _FORBIDDEN_LEGACY_PROFILE_KEYS: frozenset[str] = frozenset(
     {
@@ -246,116 +195,8 @@ def _parse_strict_positive_float(raw: Any, field_name: str) -> float:
 
 
 @dataclass(frozen=True)
-class DaemonDialConfig:
-    """In-guest Go daemon (e.g. ``kapy daemon``) dial & local bootstrap config.
-
-    Strictly orthogonal to OpenSOL configuration and completely free of
-    OS-level sandbox wrappers (zero Linux Landlock knobs).
-    """
-
-    mode: DaemonDialMode = "none"
-    endpoint_template: str | None = None
-    port: int | None = None
-    control_token: str | None = field(default=None, repr=False)
-    extra_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
-    files_mode: Literal["rw", "ro"] = "rw"
-    daemon_binary: str | None = None
-    daemon_args: tuple[str, ...] = ()
-    oar_sessions_root: str | None = None
-    oar_runner_cmd: str = "kaly-oar-runner"
-    enable_files: bool = True
-    enable_oar: bool = True
-    ssh_host: str | None = None
-    ssh_user: str | None = None
-    ssh_port: int | None = None
-    tls_ca: str | None = field(default=None, repr=False)
-
-    @property
-    def effective_remote_port(self) -> int:
-        """Guest daemon port for remote dialing modes (defaults to ``8780`` when unset)."""
-        return self.port if self.port is not None and self.port > 0 else 8780
-
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, Any] | None) -> DaemonDialConfig:
-        """Parse a mapping into ``DaemonDialConfig`` (strictly rejecting unknown/legacy keys)."""
-        if not isinstance(raw, Mapping) or not raw:
-            return cls()
-        unknown = sorted(k for k in raw if k not in _ALLOWED_DAEMON_DIAL_KEYS)
-        if unknown:
-            raise MachineConfigError(
-                f"Unknown or legacy DaemonDialConfig field(s): {', '.join(unknown)}",
-                details={"unknown_fields": unknown},
-            )
-        mode_raw = str(raw.get("mode") or "none").strip()
-        if mode_raw not in VALID_DAEMON_DIAL_MODES:
-            raise MachineConfigError(
-                f"Invalid DaemonDialConfig mode '{mode_raw}'; expected one of "
-                f"{sorted(VALID_DAEMON_DIAL_MODES)}"
-            )
-        files_mode_raw = str(raw.get("files_mode") or "rw").strip()
-        if files_mode_raw not in ("rw", "ro"):
-            raise MachineConfigError(
-                f"Invalid DaemonDialConfig files_mode '{files_mode_raw}'; expected 'rw' or 'ro'"
-            )
-        raw_args = raw.get("daemon_args")
-        daemon_args = (
-            tuple(str(a) for a in raw_args)
-            if isinstance(raw_args, (list, tuple))
-            else ()
-        )
-        raw_headers = raw.get("extra_headers")
-        extra_headers = (
-            {str(k): str(v) for k, v in raw_headers.items()}
-            if isinstance(raw_headers, Mapping)
-            else {}
-        )
-        port_raw = raw.get("port")
-        port_val = (
-            _parse_strict_int(port_raw, "daemon_dial.port", min_value=0, max_value=65535)
-            if port_raw is not None
-            else None
-        )
-        ssh_port_raw = raw.get("ssh_port")
-        ssh_port_val = (
-            _parse_strict_int(ssh_port_raw, "daemon_dial.ssh_port", min_value=1, max_value=65535)
-            if ssh_port_raw is not None
-            else None
-        )
-        raw_bin = raw.get("daemon_binary")
-        daemon_binary = raw_bin.strip() if isinstance(raw_bin, str) and raw_bin.strip() else None
-        return cls(
-            mode=mode_raw,  # type: ignore[arg-type]
-            endpoint_template=(
-                str(raw["endpoint_template"]) if raw.get("endpoint_template") else None
-            ),
-            port=port_val,
-            control_token=str(raw["control_token"]) if raw.get("control_token") else None,
-            extra_headers=extra_headers,
-            files_mode=files_mode_raw,  # type: ignore[arg-type]
-            daemon_binary=daemon_binary,
-            daemon_args=daemon_args,
-            oar_sessions_root=(
-                str(raw["oar_sessions_root"]) if raw.get("oar_sessions_root") else None
-            ),
-            oar_runner_cmd=str(raw.get("oar_runner_cmd") or "kaly-oar-runner"),
-            enable_files=bool(raw.get("enable_files", True)),
-            enable_oar=bool(raw.get("enable_oar", True)),
-            ssh_host=str(raw["ssh_host"]).strip() if raw.get("ssh_host") else None,
-            ssh_user=str(raw["ssh_user"]).strip() if raw.get("ssh_user") else None,
-            ssh_port=ssh_port_val,
-            tls_ca=str(raw["tls_ca"]) if raw.get("tls_ca") else None,
-        )
-
-
-@dataclass(frozen=True)
 class MachineBackendProfile:
-    """Three-part orthogonal ephemeral Machine profile held strictly in Worker memory (LD-6).
-
-    1. OpenSOL provider/sandbox config (``backend``, ``opensol_config``, ``default_sandbox_spec``)
-    2. Optional decoupled OpenSOL Layer-2 / Layer-3 configs (``opensol_connection_config``,
-       ``opensol_process_manager_config``)
-    3. Optional Tier-2 in-guest Go daemon dial config (``daemon_dial``)
-    """
+    """Orthogonal Tier-1 OpenSOL ephemeral Machine profile held strictly in memory (LD-6)."""
 
     profile_id: str
     backend: str
@@ -364,7 +205,7 @@ class MachineBackendProfile:
     default_sandbox_spec: Mapping[str, Any] = field(default_factory=dict, repr=False)
     opensol_connection_config: Mapping[str, Any] | None = field(default=None, repr=False)
     opensol_process_manager_config: Mapping[str, Any] | None = field(default=None, repr=False)
-    daemon_dial: DaemonDialConfig = field(default_factory=DaemonDialConfig)
+    files_mode: Literal["rw", "ro"] = "rw"
     local_root: str | None = None
     idle_stop_ttl_seconds: int = 900
     readiness_timeout_seconds: float = 30.0
@@ -387,17 +228,16 @@ class MachineBackendProfile:
             raise MachineConfigError(
                 f"Invalid ownership_mode '{ownership_raw}'; expected 'managed' or 'attached'"
             )
+        files_mode_raw = str(raw.get("files_mode") or "rw").strip()
+        if files_mode_raw not in ("rw", "ro"):
+            raise MachineConfigError(
+                f"Invalid files_mode '{files_mode_raw}'; expected 'rw' or 'ro'"
+            )
         profile_id = str(raw.get("profile_id") or raw.get("name") or f"{backend}-profile")
         opensol_cfg = raw.get("opensol_config")
         default_spec = raw.get("default_sandbox_spec")
         conn_cfg = raw.get("opensol_connection_config")
         pm_cfg = raw.get("opensol_process_manager_config")
-        raw_dial = raw.get("daemon_dial")
-        dial = (
-            raw_dial
-            if isinstance(raw_dial, DaemonDialConfig)
-            else DaemonDialConfig.from_dict(raw_dial if isinstance(raw_dial, Mapping) else None)
-        )
         return cls(
             profile_id=profile_id,
             backend=backend,
@@ -406,7 +246,7 @@ class MachineBackendProfile:
             default_sandbox_spec=dict(default_spec) if isinstance(default_spec, Mapping) else {},
             opensol_connection_config=dict(conn_cfg) if isinstance(conn_cfg, Mapping) else None,
             opensol_process_manager_config=dict(pm_cfg) if isinstance(pm_cfg, Mapping) else None,
-            daemon_dial=dial,
+            files_mode=files_mode_raw,  # type: ignore[arg-type]
             local_root=str(raw["local_root"]) if raw.get("local_root") else None,
             idle_stop_ttl_seconds=_parse_strict_int(
                 raw.get("idle_stop_ttl_seconds", 900),
@@ -465,35 +305,8 @@ class FilesCapabilitiesProjection:
 
 
 @dataclass(frozen=True)
-class DaemonCapabilitiesProjection:
-    """Normalized static Tier-2 guest daemon capabilities (zero Landlock fields)."""
-
-    enabled: bool = False
-    supports_reverse_tunnel: bool = False
-    supports_oar: bool = False
-    app_name: str | None = None
-    extra_capabilities: Mapping[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "enabled": self.enabled,
-            "supports_reverse_tunnel": self.supports_reverse_tunnel,
-            "supports_oar": self.supports_oar,
-        }
-        if self.app_name:
-            out["app_name"] = self.app_name
-        if self.extra_capabilities:
-            out["extra_capabilities"] = dict(self.extra_capabilities)
-        return out
-
-
-@dataclass(frozen=True)
 class MachineCapabilities:
-    """Normalized immutable static capabilities projected from OpenSOL + guest daemon.
-
-    Forward-compatible by design: never parsed with ``extra="forbid"``; the full
-    unmodified OpenSOL capability dictionary flows through ``opensol_raw``.
-    """
+    """Normalized immutable static capabilities projected solely from Tier-1 OpenSOL."""
 
     ownership_mode: MachineOwnershipMode = "managed"
     sleep_behavior: SleepBehavior = "never"
@@ -505,7 +318,6 @@ class MachineCapabilities:
     exec: ExecCapabilitiesProjection = field(default_factory=ExecCapabilitiesProjection)
     files: FilesCapabilitiesProjection = field(default_factory=FilesCapabilitiesProjection)
     processes: Mapping[str, Any] = field(default_factory=lambda: {"enabled": False})
-    daemon: DaemonCapabilitiesProjection = field(default_factory=DaemonCapabilitiesProjection)
     opensol_raw: Mapping[str, Any] = field(default_factory=dict)
 
     @property
@@ -541,7 +353,6 @@ class MachineCapabilities:
             "exec": self.exec.to_dict(),
             "files": self.files.to_dict(),
             "processes": dict(self.processes),
-            "daemon": self.daemon.to_dict(),
             "opensol_raw": dict(self.opensol_raw),
         }
 
@@ -588,7 +399,7 @@ class MachineCapabilities:
         raw_via = str(raw_files.get("via") or "none")
         via: FilesVia = (
             raw_via  # type: ignore[assignment]
-            if raw_via in ("machine_daemon", "opensol_transfer", "none")
+            if raw_via in ("opensol_transfer", "none")
             else "none"
         )
         files_proj = FilesCapabilitiesProjection(
@@ -604,19 +415,6 @@ class MachineCapabilities:
         )
         procs.setdefault("enabled", False)
 
-        raw_daemon_val = raw.get("daemon")
-        raw_daemon: Mapping[str, Any] = (
-            raw_daemon_val if isinstance(raw_daemon_val, Mapping) else {}
-        )
-        raw_extra = raw_daemon.get("extra_capabilities")
-        daemon_proj = DaemonCapabilitiesProjection(
-            enabled=bool(raw_daemon.get("enabled", False)),
-            supports_reverse_tunnel=bool(raw_daemon.get("supports_reverse_tunnel", False)),
-            supports_oar=bool(raw_daemon.get("supports_oar", False)),
-            app_name=str(raw_daemon["app_name"]) if raw_daemon.get("app_name") else None,
-            extra_capabilities=dict(raw_extra) if isinstance(raw_extra, Mapping) else {},
-        )
-
         raw_opensol = raw.get("opensol_raw")
         default_idle = raw.get("default_idle_sleep_seconds")
         return cls(
@@ -630,7 +428,6 @@ class MachineCapabilities:
             exec=exec_proj,
             files=files_proj,
             processes=procs,
-            daemon=daemon_proj,
             opensol_raw=dict(raw_opensol) if isinstance(raw_opensol, Mapping) else {},
         )
 
@@ -658,16 +455,9 @@ def project_machine_capabilities(
     ownership_mode: MachineOwnershipMode | None = None,
     connection_caps_override: Any = CAPABILITY_OVERRIDE_UNSET,
     process_manager_caps_override: Any = CAPABILITY_OVERRIDE_UNSET,
-    daemon_caps: Mapping[str, Any] | None = None,
     local_workspace_managed: bool = False,
 ) -> MachineCapabilities:
-    """Project OpenSOL ``FullCapabilities`` + guest daemon caps into ``MachineCapabilities``.
-
-    Never uses ``extra="forbid"``: all fields from ``full_opensol_caps`` pass through
-    unmodified into ``opensol_raw``, while absent fields fail closed to ``False`` / ``None``.
-    Explicit ``connection_caps_override`` / ``process_manager_caps_override`` values
-    (including ``None`` or ``{}``) replace the primary backend's section without falling back.
-    """
+    """Project Tier-1 OpenSOL ``FullCapabilities`` into ``MachineCapabilities``."""
     raw: dict[str, Any] = dict(full_opensol_caps) if isinstance(full_opensol_caps, Mapping) else {}
 
     eff_ownership: MachineOwnershipMode = (
@@ -772,70 +562,12 @@ def project_machine_capabilities(
         ),
     )
 
-    # 4. Tier-2 Guest Daemon & Workspace Files projection
-    dial = profile.daemon_dial if profile is not None else DaemonDialConfig()
-    supports_port_exposure = (
-        sb.get("port_exposure") is True if isinstance(sb, Mapping) else False
-    )
-    daemon_configured = dial.mode != "none" and (
-        dial.mode != "opensol_expose" or supports_port_exposure
-    )
-
-    if daemon_configured and isinstance(daemon_caps, Mapping):
-        raw_tunnel = daemon_caps.get("tunnel")
-        tunnel_info: Mapping[str, Any] = raw_tunnel if isinstance(raw_tunnel, Mapping) else {}
-        raw_files_info = daemon_caps.get("files")
-        files_info: Mapping[str, Any] = (
-            raw_files_info if isinstance(raw_files_info, Mapping) else {}
-        )
-        raw_oar_info = daemon_caps.get("oar")
-        oar_info: Mapping[str, Any] = raw_oar_info if isinstance(raw_oar_info, Mapping) else {}
-        raw_extra_info = daemon_caps.get("extra_capabilities")
-        extra_info: Mapping[str, Any] = (
-            raw_extra_info if isinstance(raw_extra_info, Mapping) else {}
-        )
-        daemon_proj = DaemonCapabilitiesProjection(
-            enabled=True,
-            supports_reverse_tunnel=bool(tunnel_info.get("enabled", True)),
-            supports_oar=bool(dial.enable_oar and oar_info.get("enabled", False)),
-            app_name=str(daemon_caps["app_name"]) if daemon_caps.get("app_name") else None,
-            extra_capabilities=_strip_sensitive_recursive(extra_info),
-        )
-        # Intersect profile dial.enable_files and dial.files_mode with live daemon capabilities
-        # so a remote "rw" or files-enabled daemon can never override a profile restriction.
-        daemon_files_enabled = bool(dial.enable_files and files_info.get("enabled", False))
-        raw_df_mode = str(files_info.get("mode") or dial.files_mode)
-        daemon_files_mode: Literal["rw", "ro"] = (
-            "ro" if (dial.files_mode == "ro" or raw_df_mode == "ro") else "rw"
-        )
-    elif daemon_configured:
-        daemon_proj = DaemonCapabilitiesProjection(
-            enabled=True,
-            supports_reverse_tunnel=True,
-            supports_oar=dial.enable_oar,
-        )
-        daemon_files_enabled = dial.enable_files
-        daemon_files_mode = dial.files_mode
-    else:
-        daemon_proj = DaemonCapabilitiesProjection(
-            enabled=False,
-            supports_reverse_tunnel=False,
-            supports_oar=False,
-        )
-        daemon_files_enabled = False
-        daemon_files_mode = dial.files_mode
-
-    if daemon_proj.enabled and daemon_files_enabled:
+    # 4. Unified Tier-1 OpenSOL File Transfer projection (D8)
+    files_mode: Literal["rw", "ro"] = profile.files_mode if profile is not None else "rw"
+    if supports_file_transfer:
         files_proj = FilesCapabilitiesProjection(
             enabled=True,
-            mode=daemon_files_mode,
-            supports_list=True,
-            via="machine_daemon",
-        )
-    elif dial.enable_files and supports_file_transfer:
-        files_proj = FilesCapabilitiesProjection(
-            enabled=True,
-            mode=dial.files_mode,
+            mode=files_mode,
             supports_list=False,
             via="opensol_transfer",
         )
@@ -864,7 +596,6 @@ def project_machine_capabilities(
         exec=exec_proj,
         files=files_proj,
         processes=procs_proj,
-        daemon=daemon_proj,
         opensol_raw=_strip_sensitive_recursive(raw),
     )
 
@@ -1049,63 +780,6 @@ class FileEntry:
 
 
 @dataclass(frozen=True)
-class ControlEndpoint:
-    """Worker-side Forward Control Plane endpoint for dialing the Machine daemon."""
-
-    control_url: str
-    control_token: str = field(repr=False)
-    dial_mode: DaemonDialMode
-    proxy_uds: str | None = None
-    extra_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
-    host_override: str | None = None
-    tls_ca: str | None = field(default=None, repr=False)
-
-    def tunnel_stream_ws_url(self, tunnel_id: str) -> str:
-        """Derive ``ws(s)://.../v1/tunnels/{tunnel_id}/stream`` from ``control_url``."""
-        if (
-            not tunnel_id
-            or tunnel_id in {".", ".."}
-            or any(ch in tunnel_id for ch in ("/", "\\", "?", "#"))
-            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in tunnel_id)
-        ):
-            raise MachineConfigError(f"Invalid tunnel_id: {tunnel_id!r}")
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in self.control_url):
-            raise MachineConfigError(
-                f"ControlEndpoint.control_url contains control characters: {self.control_url!r}"
-            )
-        raw_url = self.control_url.strip()
-        if not raw_url or any(ch.isspace() for ch in raw_url):
-            raise MachineConfigError(
-                f"ControlEndpoint.control_url must be non-empty and contain no whitespace: "
-                f"{self.control_url!r}"
-            )
-        try:
-            parsed = urllib.parse.urlparse(raw_url)
-            _ = parsed.port
-        except ValueError as exc:
-            raise MachineConfigError(
-                f"Invalid ControlEndpoint.control_url {self.control_url!r}: {exc}"
-            ) from exc
-        scheme = parsed.scheme.lower()
-        if scheme == "http":
-            ws_scheme = "ws"
-        elif scheme == "https":
-            ws_scheme = "wss"
-        else:
-            raise MachineConfigError(
-                f"Unsupported control_url scheme '{parsed.scheme}'; expected http or https"
-            )
-        if not parsed.hostname:
-            raise MachineConfigError(
-                f"ControlEndpoint.control_url is missing host: {self.control_url!r}"
-            )
-        base_path = parsed.path.rstrip("/")
-        encoded_id = urllib.parse.quote(tunnel_id, safe="")
-        stream_path = f"{base_path}/v1/tunnels/{encoded_id}/stream"
-        return urllib.parse.urlunparse((ws_scheme, parsed.netloc, stream_path, "", "", ""))
-
-
-@dataclass(frozen=True)
 class ForkResult:
     """Result of live forking a ``Machine`` into a new mutable child ``Machine``."""
 
@@ -1246,15 +920,6 @@ class MachineBackend(Protocol):
         """Validate reachability and renew Layer-1 idle-sleep timers when supported."""
         ...
 
-    async def get_control_endpoint(
-        self,
-        handle: MachineHandle,
-        *,
-        dial_mode: DaemonDialMode | None = None,
-    ) -> ControlEndpoint:
-        """Resolve (or lazily bootstrap) the Tier-2 Machine daemon endpoint."""
-        ...
-
     async def destroy(self, handle: MachineHandle) -> None:
         """Idempotently destroy a ``managed`` physical Machine (never destroys ``attached``)."""
         ...
@@ -1287,10 +952,6 @@ class SnapshotBackend(Protocol):
 
 
 __all__ = [
-    "ControlEndpoint",
-    "DaemonCapabilitiesProjection",
-    "DaemonDialConfig",
-    "DaemonDialMode",
     "ExecCapabilitiesProjection",
     "ExecResult",
     "FileEntry",
@@ -1300,11 +961,10 @@ __all__ = [
     "ForkResult",
     "LogicalSnapshotResult",
     "MachineBackend",
-    "MachineBusyError",
+    "MachineBackendProfile",
     "MachineCapabilities",
     "MachineConfigError",
     "MachineCreateSpec",
-    "MachineDaemonError",
     "MachineError",
     "MachineHandle",
     "MachineInspectResult",
@@ -1321,7 +981,6 @@ __all__ = [
     "SnapshotBackend",
     "SnapshotError",
     "SnapshotMetadata",
-    "VALID_DAEMON_DIAL_MODES",
     "VALID_FORK_FIDELITIES",
     "VALID_OWNERSHIP_MODES",
     "VALID_REQUESTED_FORK_FIDELITIES",

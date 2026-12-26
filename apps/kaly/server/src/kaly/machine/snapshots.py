@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
 import anyio
-import httpx
+import httpx2
 import zstandard
 
 from kaly.spi.plumbing import ManagedAsyncClient, read_artifact_blob, write_artifact_blob
@@ -609,7 +609,7 @@ class PortableSnapshotBackend:
         self,
         artifact_store: ArtifactStore,
         *,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
         compression_level: int = 3,
         max_restore_bytes: int = 1024 * 1024 * 1024,
         max_restore_members: int = 100_000,
@@ -621,7 +621,7 @@ class PortableSnapshotBackend:
         self._max_restore_members = max_restore_members
         self._http = ManagedAsyncClient(
             client=client,
-            timeout=httpx.Timeout(timeout_seconds, connect=10.0),
+            timeout=httpx2.Timeout(timeout_seconds, connect=10.0),
         )
 
     async def create_snapshot(

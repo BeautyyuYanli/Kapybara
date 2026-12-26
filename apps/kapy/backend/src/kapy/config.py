@@ -1,9 +1,9 @@
-"""Configuration settings and runtime constants for apps/kapy/backend.
+"""Configuration settings and runtime constants for ``apps/kapy/backend``.
 
 All environment variables use the ``KAPY_`` prefix and remain completely
-independent of Kaly's server settings. Kapy connects to Kaly strictly
-over external HTTP (``/v3/*``) and WebSocket (``WS /v3/stream``) at
-``kaly_base_url``.
+independent of Kaly's server settings. Kapy connects to Kaly strictly over
+external HTTP (``/v3/*``), SSE (``GET /v3/threads/{id}/stream``), and signed
+HTTP webhooks (``/internal/kaly/*``).
 """
 
 from __future__ import annotations
@@ -20,26 +20,7 @@ ADMISSION_CREDENTIAL_TTL_SECONDS: int = 1200
 
 
 class KapySettings(BaseSettings):
-    """Settings for Kapy's standalone FastAPI control plane.
-
-    Reads ``KAPY_*`` environment variables while ignoring unrelated keys so the
-    process can coexist in shared local environments without coupling to
-    Kaly internals.
-
-    Security and runtime invariants:
-    - ``web_token``: optional; ``None`` disables ``/api/*`` and ``WS /api/stream``
-      authentication for local development.
-    - ``internal_token``: required for ``/internal/kaly/*``; ``None`` fails
-      closed (every internal request receives ``401``).
-    - ``secret_encryption_key``: optional; when ``None``, raw provider API keys
-      fall back to ``plain:`` storage for local dev instead of Fernet ``enc:v1:``.
-    - ``kaly_timeout_seconds``: read/write/pool HTTP timeout for Kaly
-      requests; TCP connect timeout is fixed at 5.0 seconds in
-      ``KalyHTTPClient``.
-    - ``cors_origins``: ``CORSMiddleware`` is mounted only when non-empty. Uses
-      ``NoDecode`` so ``pydantic-settings`` does not reject comma-separated env
-      strings before ``_parse_cors_origins`` runs.
-    """
+    """Settings for Kapy's standalone full-stack host backend."""
 
     model_config = SettingsConfigDict(env_prefix="KAPY_", extra="ignore")
 
@@ -51,6 +32,7 @@ class KapySettings(BaseSettings):
     database_url: str = "sqlite+aiosqlite:///./kapy.sqlite3"
     web_token: SecretStr | None = None
     internal_token: SecretStr | None = None
+    callback_secret: SecretStr | None = None
     secret_encryption_key: SecretStr | None = None
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
@@ -65,6 +47,7 @@ class KapySettings(BaseSettings):
         "kaly_api_token",
         "web_token",
         "internal_token",
+        "callback_secret",
         "secret_encryption_key",
         mode="before",
     )

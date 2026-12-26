@@ -1,9 +1,4 @@
-"""Pydantic v2 request DTOs for Kaly HTTP API v3.
-
-All schemas reflect Design 05 §1 and maintain 100% wire compatibility with
-``apps/kapy/backend/src/kapy/kaly_client/http.py`` and
-``apps/kapy/backend/src/kapy/api/proxy_routes.py``.
-"""
+"""Pydantic v2 request DTOs for Kaly HTTP API v3 (Design 05 §1)."""
 
 from __future__ import annotations
 
@@ -11,20 +6,12 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from kaly.egress.router import MessageContent
 from kaly.machine.backend import RequestedForkFidelity
-from kaly.member.service import MemberDeltaKind
 from kaly.storage.models import (
-    ChannelAmbientDelivery,
-    ChannelDispatchPolicy,
-    ChannelMemberRole,
-    ChannelWakePriority,
     MachineAccessMode,
     MachineOwnershipMode,
-    MemberCallbackMode,
     MountPermissions,
     SwitchboardPriority,
-    SwitchboardSinkKind,
     TombstoneScopeType,
 )
 
@@ -36,108 +23,46 @@ from kaly.storage.models import (
 class CreateResourceGroupRequest(BaseModel):
     """Request payload for ``POST /v3/resource-groups``."""
 
+    model_config = ConfigDict(extra="forbid")
+
     namespace: str = Field(default="default", min_length=1)
     resource_group_id: str | None = None
-    auto_wake_credit_limit: int | None = Field(default=None, ge=0)
-    credit_pool_group_id: str | None = None
-    auto_wake_paused: bool = False
-
-
-class UpdateResourceGroupCreditsRequest(BaseModel):
-    """Request payload for ``POST /v3/resource-groups/{group_id}/credits``."""
-
-    auto_wake_credit_limit: int | None = Field(default=None, ge=0)
-    auto_wake_credits: int | None = Field(default=None, ge=0)
-    auto_wake_paused: bool | None = None
-    cascade_cancel_running: bool = False
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class RetireResourceGroupRequest(BaseModel):
     """Optional request payload for ``POST /v3/resource-groups/{group_id}/retire``."""
 
+    model_config = ConfigDict(extra="forbid")
+
     reason: str | None = None
 
 
 # ---------------------------------------------------------------------------
-# Channel & Messaging DTOs
+# Thread & Integrated Switchboard DTOs (D1 / D2 / D7)
 # ---------------------------------------------------------------------------
 
 
-class ChannelMemberInput(BaseModel):
-    """Explicit channel membership entry for create/upsert routes."""
-
-    actor_kind: str = Field(min_length=1)
-    actor_id: str = Field(min_length=1)
-    role: ChannelMemberRole = "member"
-    auto_wake: bool | None = None
-    wake_priority: ChannelWakePriority | None = None
-    ambient_delivery: ChannelAmbientDelivery | None = None
-
-
-class CreateChannelRequest(BaseModel):
-    """Request payload for ``POST /v3/channels``."""
-
-    resource_group_id: str = Field(min_length=1)
-    channel_id: str | None = None
-    dispatch_policy: ChannelDispatchPolicy = "targeted"
-    members: list[ChannelMemberInput] = Field(default_factory=list)
-
-
-class PatchChannelRequest(BaseModel):
-    """Request payload for ``PATCH /v3/channels/{channel_id}`` (supports ``exclude_unset``)."""
-
-    dispatch_policy: ChannelDispatchPolicy | None = None
-    default_responder: str | None = None
-
-
 class MessageContentInput(BaseModel):
-    """Wire-format structured message content."""
+    """Structured Switchboard inbox content payload."""
 
     text: str = ""
     attachments: list[dict[str, Any]] = Field(default_factory=list)
 
-    def to_message_content(self) -> MessageContent:
-        return MessageContent(text=self.text, attachments=self.attachments)
-
-
-# ---------------------------------------------------------------------------
-# Thread DTOs
-# ---------------------------------------------------------------------------
-
-
-class MountMachineRequest(BaseModel):
-    """Request payload for mounting a logical Machine onto a Thread."""
-
-    machine_id: str = Field(min_length=1)
-    alias: str = Field(min_length=1)
-    is_default: bool = False
-    is_execution_host: bool = False
-    permissions: MountPermissions = "rw"
-
 
 class SwitchboardSourceInput(BaseModel):
-    """Initial or direct ``Switchboard v1`` source binding descriptor."""
+    """Source binding payload for ``POST /v3/threads/{id}/sources`` or initial sources."""
 
     model_config = ConfigDict(extra="forbid")
 
     source_id: str = Field(min_length=1)
     display_name: str | None = None
     writable: bool = True
-    coalesce_low: bool = True
-    sink_kind: SwitchboardSinkKind = "direct"
-    sink_config: dict[str, Any] = Field(default_factory=dict)
-
-
-class PatchSwitchboardEndpointRequest(BaseModel):
-    """Request payload for ``PATCH /v3/switchboard/endpoints/{endpoint_id}``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    low_max_defer_seconds: int | None = Field(default=None, gt=0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class SwitchboardInboxEnqueueRequest(BaseModel):
-    """Request payload for Switchboard and Thread ``/inbox`` enqueue routes."""
+    """Locked protocol boundary for ``POST /v3/threads/{id}/inbox`` (D2)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -149,47 +74,14 @@ class SwitchboardInboxEnqueueRequest(BaseModel):
     external_message_id: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
-    def resolved_content(self) -> MessageContent:
+    def resolved_text_and_attachments(self) -> tuple[str, list[dict[str, Any]]]:
         if isinstance(self.content, str):
-            return MessageContent(text=self.content)
-        return self.content.to_message_content()
-
-
-class ChannelMembershipInput(BaseModel):
-    """Initial Channel membership attached transactionally during ``POST /v3/threads``."""
-
-    channel_id: str = Field(min_length=1)
-    role: ChannelMemberRole = "member"
-    auto_wake: bool | None = None
-    wake_priority: ChannelWakePriority | None = None
-    ambient_delivery: ChannelAmbientDelivery | None = None
-
-
-class CreateThreadRequest(BaseModel):
-    """Request payload for ``POST /v3/threads``."""
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    resource_group_id: str = Field(min_length=1)
-    thread_id: str | None = None
-    profile_id: str | None = None
-    harness_config: dict[str, Any] | None = Field(default=None, alias="harness")
-    inline_runtime_config: dict[str, Any] | None = Field(default=None, alias="runtime_config")
-    low_max_defer_seconds: int | None = Field(default=None, gt=0)
-    sources: list[SwitchboardSourceInput] = Field(default_factory=list)
-    channel_memberships: list[ChannelMembershipInput] = Field(default_factory=list)
-    machine_mounts: list[MountMachineRequest] = Field(default_factory=list)
-
-
-class CancelThreadRequest(BaseModel):
-    """Optional request payload for ``POST /v3/threads/{thread_id}/cancel``."""
-
-    mode: Literal["cooperative", "force"] = "cooperative"
-    reason: str | None = None
+            return self.content, []
+        return self.content.text, [dict(a) for a in self.content.attachments]
 
 
 class WithdrawInputRequest(BaseModel):
-    """Request payload for ``POST /v3/threads/{id}/withdraw`` and Switchboard ``/withdraw``."""
+    """Request payload for ``POST /v3/threads/{id}/withdraw``."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -210,27 +102,64 @@ class WithdrawInputRequest(BaseModel):
         return self.external_message_id or self.message_id
 
 
+class MountMachineRequest(BaseModel):
+    """Request payload for ``POST /v3/threads/{id}/machines``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    machine_id: str = Field(min_length=1)
+    alias: str = Field(min_length=1)
+    is_default: bool = False
+    permissions: MountPermissions = "rw"
+
+
+class CreateThreadRequest(BaseModel):
+    """Request payload for ``POST /v3/threads``."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    resource_group_id: str = Field(min_length=1)
+    thread_id: str | None = None
+    profile_id: str | None = None
+    inline_runtime_config: dict[str, Any] | None = Field(default=None, alias="runtime_config")
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    sources: list[SwitchboardSourceInput] = Field(default_factory=list)
+    machine_mounts: list[MountMachineRequest] = Field(default_factory=list)
+
+
+class CancelThreadRequest(BaseModel):
+    """Optional request payload for ``POST /v3/threads/{id}/cancel``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["cooperative", "force"] = "cooperative"
+    reason: str | None = None
+
+
 class ThreadSignalRequest(BaseModel):
-    """Optional request payload for ``compact`` and ``rebuild-context`` endpoints."""
+    """Optional request payload for ``compact`` and ``reset-context`` endpoints."""
+
+    model_config = ConfigDict(extra="forbid")
 
     reason: str | None = None
     payload: dict[str, Any] | None = None
 
 
 class ArchiveThreadRequest(BaseModel):
-    """Optional request payload for ``POST /v3/threads/{thread_id}/archive``."""
+    """Optional request payload for ``POST /v3/threads/{id}/archive``."""
+
+    model_config = ConfigDict(extra="forbid")
 
     retire_exclusive_machines: bool = False
+    reason: str | None = None
 
 
 # ---------------------------------------------------------------------------
-# Machine & Snapshot DTOs
+# Machine & Snapshot DTOs (Tier-1 OpenSOL, D5 / D8)
 # ---------------------------------------------------------------------------
 
 
 class MachineSourceFromMachineInput(BaseModel):
-    """Unified creation source deriving directly from an existing Machine."""
-
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["machine"]
@@ -239,8 +168,6 @@ class MachineSourceFromMachineInput(BaseModel):
 
 
 class MachineSourceFromSnapshotInput(BaseModel):
-    """Unified creation source deriving from an immutable logical Snapshot."""
-
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["snapshot"]
@@ -254,12 +181,7 @@ MachineSourceInput = Annotated[
 
 
 class CreateMachineRequest(BaseModel):
-    """Request payload for ``POST /v3/resource-groups/{group_id}/machines``.
-
-    Uses ``extra="forbid"`` to reject removed legacy fields (such as
-    ``allow_cross_group_mount``, ``snapshot_ref``, or ``existing_workspace_ref``)
-    with HTTP ``422``.
-    """
+    """Request payload for ``POST /v3/resource-groups/{group_id}/machines``."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -270,6 +192,7 @@ class CreateMachineRequest(BaseModel):
     keep_awake_seconds: int | None = Field(default=None, ge=0)
     machine_id: str | None = None
     options: dict[str, Any] | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class ForkMachineRequest(BaseModel):
@@ -286,27 +209,28 @@ class ForkMachineRequest(BaseModel):
 class ExecMachineRequest(BaseModel):
     """Request payload for ``POST /v3/machines/{machine_id}/exec``."""
 
+    model_config = ConfigDict(extra="forbid")
+
     cmd: str | list[str]
     cwd: str | None = None
     env: dict[str, str] | None = None
     timeout_seconds: float | None = Field(default=None, gt=0)
     keep_awake_seconds: int | None = Field(default=None, ge=0)
+    max_output_bytes: int = Field(default=1_048_576, ge=1)
 
 
 class KeepAwakeMachineRequest(BaseModel):
     """Request payload for ``POST /v3/machines/{machine_id}/keep-awake``."""
 
+    model_config = ConfigDict(extra="forbid")
+
     duration_seconds: int = Field(ge=0)
-
-
-class MachineFilesListRequest(BaseModel):
-    """Request payload for ``POST /v3/machines/{machine_id}/files/list``."""
-
-    path: str = "."
 
 
 class MachineFilesReadRequest(BaseModel):
     """Request payload for ``POST /v3/machines/{machine_id}/files/read``."""
+
+    model_config = ConfigDict(extra="forbid")
 
     path: str = Field(min_length=1)
     offset: int | None = Field(default=None, ge=0)
@@ -315,6 +239,8 @@ class MachineFilesReadRequest(BaseModel):
 
 class MachineFilesWriteRequest(BaseModel):
     """Request payload for ``POST /v3/machines/{machine_id}/files/write``."""
+
+    model_config = ConfigDict(extra="forbid")
 
     path: str = Field(min_length=1)
     content: str
@@ -334,115 +260,30 @@ class CreateSnapshotRequest(BaseModel):
 class RetireMachineRequest(BaseModel):
     """Optional request payload for ``POST /v3/machines/{machine_id}/retire``."""
 
+    model_config = ConfigDict(extra="forbid")
+
     reason: str | None = None
 
 
 # ---------------------------------------------------------------------------
-# Search & Governance DTOs
+# Governance DTOs
 # ---------------------------------------------------------------------------
-
-
-class SearchMessagesRequest(BaseModel):
-    """Request payload for ``POST /v3/messages/search`` (fail-closed scope)."""
-
-    query: str
-    resource_group_ids: list[str] | None = None
-    channel_ids: list[str] | None = None
-    target_member: str | None = None
-    limit: int = Field(default=50, ge=1, le=500)
-    offset: int = Field(default=0, ge=0)
-
-
-class MintMemberTokenRequest(BaseModel):
-    """Request payload for ``POST /v3/member-tokens``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    namespace: str = Field(default="default", min_length=1)
-    actor_kind: str = Field(min_length=1)
-    actor_id: str = Field(min_length=1)
-    display_name: str | None = None
-    ttl_seconds: int = Field(default=3600, ge=1)
-
-
-# ---------------------------------------------------------------------------
-# Member Plane DTOs (/v3/member/*)
-# ---------------------------------------------------------------------------
-
-
-class MemberSearchMessagesRequest(BaseModel):
-    """Request payload for ``POST /v3/member/messages/search``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    query: str = Field(min_length=1)
-    channel_id: str | None = None
-    woken_only: bool = False
-    limit: int = Field(default=50, ge=1, le=500)
-    offset: int = Field(default=0, ge=0)
-
-
-class MemberAckRequest(BaseModel):
-    """Request payload for ``POST /v3/member/channels/{channel_id}/ack``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    last_consumed_seq: int = Field(ge=0)
-
-
-class MemberEmitDeltaRequest(BaseModel):
-    """Request payload for ``POST /v3/member/channels/{channel_id}/deltas``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    stream_id: str = Field(min_length=1)
-    kind: MemberDeltaKind
-    text: str | None = None
-    reason: str | None = None
-    part_index: int = Field(default=0, ge=0)
-
-
-class MemberSendMessageRequest(BaseModel):
-    """Request payload for ``POST /v3/member/channels/{channel_id}/messages``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    content: MessageContentInput | str = Field(default_factory=MessageContentInput)
-    to: list[str] = Field(default_factory=list)
-    reply_to: str | None = None
-    stream_id: str | None = None
-    display_name: str | None = None
-    idempotency_key: str | None = None
-    priority_hint: SwitchboardPriority | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
-
-    def resolved_content(self) -> MessageContent:
-        if isinstance(self.content, str):
-            return MessageContent(text=self.content)
-        return self.content.to_message_content()
-
-
-class MemberUpsertCallbackRequest(BaseModel):
-    """Request payload for ``PUT /v3/member/callback``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    target_url: str = Field(min_length=1)
-    mode: MemberCallbackMode = "wake"
-    channel_ids: list[str] | None = None
 
 
 class CreateRevocationsRequest(BaseModel):
     """Request payload for ``POST /v3/revocations``."""
 
+    model_config = ConfigDict(extra="forbid")
+
     resource_group_ids: list[str] = Field(default_factory=list)
     thread_ids: list[str] = Field(default_factory=list)
-    channel_ids: list[str] = Field(default_factory=list)
     reason: str = "revoked"
 
 
 class CreateTombstoneRequest(BaseModel):
-    """Request payload for ``POST /v3/tombstones`` (Stage 3 deletion fence)."""
+    """Request payload for ``POST /v3/tombstones``."""
+
+    model_config = ConfigDict(extra="forbid")
 
     scope_type: TombstoneScopeType
     scope_id: str = Field(min_length=1)
@@ -452,9 +293,6 @@ class CreateTombstoneRequest(BaseModel):
 __all__ = [
     "ArchiveThreadRequest",
     "CancelThreadRequest",
-    "ChannelMemberInput",
-    "ChannelMembershipInput",
-    "CreateChannelRequest",
     "CreateMachineRequest",
     "CreateResourceGroupRequest",
     "CreateRevocationsRequest",
@@ -464,28 +302,17 @@ __all__ = [
     "ExecMachineRequest",
     "ForkMachineRequest",
     "KeepAwakeMachineRequest",
-    "MachineFilesListRequest",
     "MachineFilesReadRequest",
     "MachineFilesWriteRequest",
     "MachineSourceFromMachineInput",
     "MachineSourceFromSnapshotInput",
     "MachineSourceInput",
-    "MemberAckRequest",
-    "MemberEmitDeltaRequest",
-    "MemberSearchMessagesRequest",
-    "MemberSendMessageRequest",
-    "MemberUpsertCallbackRequest",
     "MessageContentInput",
-    "MintMemberTokenRequest",
     "MountMachineRequest",
-    "PatchChannelRequest",
-    "PatchSwitchboardEndpointRequest",
     "RetireMachineRequest",
     "RetireResourceGroupRequest",
-    "SearchMessagesRequest",
     "SwitchboardInboxEnqueueRequest",
     "SwitchboardSourceInput",
     "ThreadSignalRequest",
-    "UpdateResourceGroupCreditsRequest",
     "WithdrawInputRequest",
 ]

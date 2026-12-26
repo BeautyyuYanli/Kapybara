@@ -1,12 +1,8 @@
 """Faithful ``Thread`` trajectory payload builders and bounded ``ArtifactStore`` spill.
 
-Shared by ``ThreadLoopRunner``, ``OarTurnDriver``, and ``checkpoint.py`` so both
-``pydantic_ai`` (``control_plane``) and ``oar`` (``machine_local``) harnesses
-persist lossless, schema-consistent trajectory facts into ``kaly_thread_events``.
-
-Isolation invariant:
-- Zero imports of ``Channel``, ``ChannelMember``, ``ChannelMessage``,
-  ``ChannelMemberService``, ``MessageRouter``, or ``kaly.egress``.
+Shared by ``ThreadLoopRunner`` and ``checkpoint.py`` to persist lossless,
+schema-consistent audit and observability trajectory facts into
+``kaly_thread_events`` (Design 02 §2.1).
 """
 
 from __future__ import annotations
@@ -18,11 +14,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-import httpx
+import httpx2
 
 from kaly.spi.plumbing import write_artifact_blob
 from kaly.spi.protocols import ArtifactStore
-from kaly.storage.models import HarnessType
 
 logger = logging.getLogger(__name__)
 
@@ -33,10 +28,9 @@ SPILL_PREVIEW_WITHOUT_ARTIFACT_BYTES = 65_536  # 64 KiB
 ContextInjectedKind = Literal[
     "recovery_notice",
     "machine_state_update",
-    "egress_recovery_prompt",
-    "context_rebuilt_notice",
+    "context_reset_notice",
 ]
-ToolCallOrigin = Literal["builtin", "runtime_mcp", "ext_mcp", "oar_native"]
+ToolCallOrigin = Literal["builtin", "ext_mcp"]
 ToolResultStatus = Literal[
     "completed",
     "failed",
@@ -57,7 +51,6 @@ class ToolResultTrajectoryPayload:
 
 
 def _utf8_prefix(raw_bytes: bytes, max_bytes: int) -> str:
-    """Return a valid UTF-8 prefix of ``raw_bytes`` strictly ``<= max_bytes`` bytes."""
     if max_bytes <= 0:
         return ""
     if len(raw_bytes) <= max_bytes:
@@ -96,7 +89,6 @@ def parse_tool_arguments(raw: Any) -> dict[str, Any]:
 
 
 def _serialize_output_for_storage(output: Any) -> tuple[bytes, str, Any]:
-    """Serialize ``output`` into ``(utf8_bytes, mime, jsonb_safe_value)``."""
     if isinstance(output, str):
         return output.encode("utf-8"), "text/plain; charset=utf-8", output
     try:
@@ -123,22 +115,9 @@ async def prepare_tool_result_output(
     namespace: str = "default",
     resource_group_id: str = "",
     tool_call_id: str = "",
-    http_client: httpx.AsyncClient | None = None,
+    http_client: httpx2.AsyncClient | None = None,
 ) -> ToolResultTrajectoryPayload:
-    """Bound ``tool_result.output`` inline storage with lossless ``ArtifactStore`` spill.
-
-    Contract:
-    - If serialized UTF-8 size ``<= inline_max_bytes``: stores verbatim ``output``
-      with ``artifact_id=None, sha256=None, truncated=False``.
-    - If ``> inline_max_bytes``:
-      - When ``artifact_store`` is configured (and ``resource_group_id`` is non-empty):
-        uploads the full UTF-8 JSON/text blob via ``write_artifact_blob`` and returns
-        ``artifact_id=<artifact_uri>, sha256=<hex>, truncated=True, output=<preview <= 16 KiB>``.
-        If the upload raises, logs a warning and degrades safely to the non-artifact
-        preview so a completed tool result is never lost.
-      - When ``artifact_store`` is ``None``: returns ``artifact_id=None, sha256=<hex>,
-        truncated=True, output=<preview <= 64 KiB>``.
-    """
+    """Bound ``tool_result.output`` inline storage with lossless ``ArtifactStore`` spill."""
     max_bytes = max(1, inline_max_bytes)
     raw_bytes, mime, jsonb_safe = _serialize_output_for_storage(output)
     if len(raw_bytes) <= max_bytes:
@@ -210,7 +189,6 @@ def build_assistant_step_payload(
     *,
     turn_id: str,
     step: int,
-    harness_type: HarnessType,
     provider_family: str | None = None,
     model: str | None = None,
     thinking: str | None = None,
@@ -241,7 +219,6 @@ def build_assistant_step_payload(
     return {
         "turn_id": turn_id,
         "step": step,
-        "harness_type": harness_type,
         "provider_family": provider_family,
         "model": model,
         "thinking": thinking if thinking else None,

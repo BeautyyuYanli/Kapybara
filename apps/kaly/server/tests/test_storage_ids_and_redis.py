@@ -23,9 +23,10 @@ from kaly.storage.errors import (
 )
 from kaly.storage.ids import new_artifact_uri, new_id, uuid7
 from kaly.storage.redis import (
+    OUTBOUND_CALLBACK_WAKE_CHANNEL,
     WAKE_CHANNEL,
     RedisClient,
-    channel_stream_key,
+    resource_group_control_key,
     thread_control_key,
     thread_events_key,
 )
@@ -145,7 +146,8 @@ async def test_database_from_url_ignores_unrelated_env_vars(
 
 def test_redis_key_helpers() -> None:
     assert WAKE_CHANNEL == "kaly:wake"
-    assert channel_stream_key("ch_1") == "kaly:channel:ch_1:stream"
+    assert OUTBOUND_CALLBACK_WAKE_CHANNEL == "kaly:outbound_callbacks:wake"
+    assert resource_group_control_key("rg_1") == "kaly:resource_group:rg_1:control"
     assert thread_events_key("th_1") == "kaly:thread:th_1:events"
     assert thread_control_key("th_1") == "kaly:thread:th_1:control"
 
@@ -207,13 +209,13 @@ async def test_redis_client_publish_and_subscribe_json_filters_malformed() -> No
 
     assert await client.ping() is True
     assert await client.publish_wake("th_9") == 1
-    assert await client.publish_channel_event("ch_1", {"seq": 1}) == 1
+    assert await client.publish_outbound_callback_wake() == 1
     assert await client.publish_thread_event("th_9", {"seq": 2}) == 1
     assert await client.publish_thread_control("th_9", {"kind": "cancel"}) == 1
 
     assert [ch for ch, _ in fake.published] == [
         WAKE_CHANNEL,
-        "kaly:channel:ch_1:stream",
+        OUTBOUND_CALLBACK_WAKE_CHANNEL,
         "kaly:thread:th_9:events",
         "kaly:thread:th_9:control",
     ]

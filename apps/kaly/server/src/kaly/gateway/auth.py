@@ -1,33 +1,24 @@
-"""Constant-time Bearer token authentication for HTTP ``/v3/*`` and ``WS /v3/stream``.
+"""Constant-time Bearer token authentication for Kaly HTTP API v3 and SSE streams.
 
-Security invariants (Design 05 §1–2, LD-1):
-- When ``api_token`` is configured (non-empty), every ``/v3/*`` HTTP route
-  except HMAC-signed ``PUT|GET /v3/artifacts/blob/{token}`` requires
-  ``Authorization: Bearer <api_token>`` verified via ``hmac.compare_digest``.
-- When ``api_token`` is ``None`` or empty, authentication passes (open local/dev mode).
-- ``WS /v3/stream`` inspects strictly the HTTP upgrade ``Authorization`` header
-  (never URL query parameters); unauthorized upgrades accept, emit a structured
-  ``{"type": "error", "code": "unauthorized", "message": "..."}`` JSON frame,
-  and close with standard code ``4001`` (``WS_CLOSE_UNAUTHORIZED``).
+Security invariants (Design 05 §1–2):
+- When ``api_token`` is configured (non-empty), every protected ``/v3/*`` HTTP
+  and SSE route requires ``Authorization: Bearer <api_token>`` verified via
+  ``hmac.compare_digest`` (never URL query strings).
+- When ``api_token`` is ``None`` or empty, authentication passes (local dev).
 """
 
 from __future__ import annotations
 
 import hmac
-from contextlib import suppress
 
-from fastapi import Request, WebSocket
-from starlette.websockets import WebSocketDisconnect, WebSocketState
+from fastapi import Request
 
 from .deps import GatewayDepsDep
 from .errors import GatewayHTTPError
 
-WS_CLOSE_UNAUTHORIZED = 4001
-WS_CLOSE_FORBIDDEN = 4003
-
 
 def extract_bearer_token(authorization_header: str | None) -> str | None:
-    """Extract the raw token from an ``Authorization: Bearer <token>`` header, or ``None``."""
+    """Extract raw token from ``Authorization: Bearer <token>``, or ``None``."""
     if not authorization_header:
         return None
     parts = authorization_header.strip().split(None, 1)
@@ -53,7 +44,7 @@ async def require_gateway_auth(
     request: Request,
     deps: GatewayDepsDep,
 ) -> None:
-    """FastAPI dependency enforcing Bearer auth on protected ``/v3/*`` HTTP routes."""
+    """FastAPI dependency enforcing Bearer auth on protected ``/v3/*`` routes."""
     if not verify_bearer_token(request.headers.get("authorization"), deps.api_token):
         raise GatewayHTTPError(
             status_code=401,
@@ -63,52 +54,8 @@ async def require_gateway_auth(
         )
 
 
-async def reject_ws_upgrade(
-    websocket: WebSocket,
-    *,
-    code: str,
-    message: str,
-    close_code: int,
-) -> None:
-    """Accept a connecting WebSocket, emit a structured JSON ``error`` frame, and close it."""
-    if websocket.application_state == WebSocketState.CONNECTING:
-        await websocket.accept()
-    with suppress(RuntimeError, WebSocketDisconnect):
-        await websocket.send_json({"type": "error", "code": code, "message": message})
-    if websocket.application_state != WebSocketState.DISCONNECTED:
-        with suppress(RuntimeError, WebSocketDisconnect):
-            await websocket.close(code=close_code, reason=code)
-
-
-async def authenticate_ws_upgrade(
-    websocket: WebSocket,
-    expected_token: str | None,
-) -> bool:
-    """Validate ``Authorization: Bearer`` on the WS upgrade request (never query params).
-
-    On failure, accepts the handshake if still connecting, sends a structured
-    ``unauthorized`` error JSON frame, closes with ``WS_CLOSE_UNAUTHORIZED``
-    (``4001``), and returns ``False``. On success, returns ``True`` without
-    altering connection state.
-    """
-    if verify_bearer_token(websocket.headers.get("authorization"), expected_token):
-        return True
-
-    await reject_ws_upgrade(
-        websocket,
-        code="unauthorized",
-        message="Missing or invalid Bearer token",
-        close_code=WS_CLOSE_UNAUTHORIZED,
-    )
-    return False
-
-
 __all__ = [
-    "WS_CLOSE_FORBIDDEN",
-    "WS_CLOSE_UNAUTHORIZED",
-    "authenticate_ws_upgrade",
     "extract_bearer_token",
-    "reject_ws_upgrade",
     "require_gateway_auth",
     "verify_bearer_token",
 ]

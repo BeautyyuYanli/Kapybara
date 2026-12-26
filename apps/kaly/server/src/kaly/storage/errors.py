@@ -1,10 +1,10 @@
 """Domain error hierarchy for the Kaly PostgreSQL/Redis storage layer.
 
-Provides a compact 7-class hierarchy that carries stable machine-readable wire
-codes (e.g. ``invalid_recipient``, ``invalid_reply_target``,
-``invalid_callback_url``, ``target_archived``, ``channel_retired``,
-``immutable_field``, ``fencing_token_mismatch``) alongside structured details
-for HTTP/WS error translation in gateway and worker layers.
+Provides a compact 7-class hierarchy carrying stable machine-readable wire
+codes (``not_found``, ``bad_request``, ``cross_namespace_forbidden``,
+``source_not_bound``, ``source_write_forbidden``, ``target_archived``,
+``immutable_field``, ``fencing_token_mismatch``, ``tombstoned``) for clean
+HTTP/SSE error translation in gateway and worker layers.
 """
 
 from __future__ import annotations
@@ -14,12 +14,7 @@ from typing import Any, ClassVar
 
 
 class StorageError(Exception):
-    """Base domain error raised by Kaly storage repositories.
-
-    ``code`` defaults to ``self.default_code`` when omitted, allowing callers to
-    pass a human-readable ``message`` with an optional specialized wire code
-    (for example ``ConflictError("Channel is archived", code="channel_retired")``).
-    """
+    """Base domain error raised by Kaly storage repositories."""
 
     default_code: ClassVar[str] = "storage_error"
 
@@ -50,32 +45,19 @@ class NotFoundError(StorageError):
 
 
 class BadRequestError(StorageError):
-    """Raised when a request fails domain-level input validation (HTTP 400).
-
-    Examples: ``invalid_recipient``, ``invalid_reply_target``, and
-    ``invalid_callback_url``.
-    """
+    """Raised when a request fails domain-level input validation (HTTP 400)."""
 
     default_code: ClassVar[str] = "bad_request"
 
 
 class ForbiddenError(StorageError):
-    """Raised when an operation violates isolation or permission invariants.
-
-    Examples: ``cross_namespace_forbidden`` (cross-namespace Machine mount,
-    Channel membership, or derivation) and ``channel_write_forbidden``
-    (non-writable sender attempting to post to a Channel).
-    """
+    """Raised when an operation violates isolation or permission invariants."""
 
     default_code: ClassVar[str] = "forbidden"
 
 
 class ConflictError(StorageError):
-    """Raised on state-transition, immutability, or uniqueness violations.
-
-    Common wire codes: ``target_archived``, ``channel_retired``,
-    ``immutable_field``, ``invalid_state``, ``duplicate``.
-    """
+    """Raised on state-transition, immutability, or uniqueness violations."""
 
     default_code: ClassVar[str] = "conflict"
 

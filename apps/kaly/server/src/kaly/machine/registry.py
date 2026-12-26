@@ -18,7 +18,6 @@ from typing import Any
 from kaly.spi.protocols import ArtifactStore
 
 from .backend import (
-    DaemonDialConfig,
     MachineBackend,
     MachineBackendProfile,
     MachineCapabilities,
@@ -255,33 +254,17 @@ def create_default_registry(
     snapshot_backend: PortableSnapshotBackend | None = None,
     artifact_store: ArtifactStore | None = None,
     local_root: str | None = None,
-    oar_sessions_root: str | None = None,
-    daemon_binary: str = "kaly-machine",
-    daemon_args: tuple[str, ...] = (),
 ) -> MachineBackendRegistry:
     """Create a ``MachineBackendRegistry`` backed by a single generic ``OpenSolMachineRuntime``."""
     profile_map: dict[str, MachineBackendProfile] = (
         dict(profiles) if profiles is not None else {}
     )
-    resolved_daemon_args = tuple(daemon_args)
 
-    if "local" not in profile_map and (
-        local_root
-        or oar_sessions_root
-        or daemon_binary != "kaly-machine"
-        or bool(resolved_daemon_args)
-    ):
+    if "local" not in profile_map and local_root:
         profile_map["local"] = MachineBackendProfile(
             profile_id="local-default",
             backend="local",
             ownership_mode="managed",
-            daemon_dial=DaemonDialConfig(
-                mode="local_uds",
-                port=None,
-                daemon_binary=daemon_binary,
-                daemon_args=resolved_daemon_args,
-                oar_sessions_root=oar_sessions_root,
-            ),
             local_root=local_root,
         )
 
@@ -291,9 +274,6 @@ def create_default_registry(
         snapshot_backend=snapshot_backend,
         artifact_store=artifact_store,
         default_local_root=local_root,
-        default_oar_sessions_root=oar_sessions_root,
-        default_daemon_binary=daemon_binary,
-        default_daemon_args=resolved_daemon_args,
     )
     return MachineBackendRegistry(opensol_runtime=runtime)
 

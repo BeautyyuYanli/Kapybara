@@ -1,77 +1,49 @@
-"""Internal SPI callback endpoints called by ``packages/kapy_integration``.
+"""Internal callback routes invoked by Kaly's built-in config-driven adapters (D9).
 
-All routes under ``/internal/kaly/*`` are protected fail-closed by
-``X-Kapy-Internal-Token``. Neither endpoint imports ``kaly.*`` or
-``kapy_integration.*``, keeping Kapy and Kaly decoupled across an explicit
-HTTP boundary.
+- ``POST /internal/kaly/wake-admission``: called by Kaly ``HttpAdmissionProvider``
+  with ``X-Kaly-Admission-Token`` / ``Authorization: Bearer``.
+- ``POST /internal/kaly/callbacks``: called by Kaly ``OutboundCallbackWorker``
+  with ``X-Kaly-Event-Id``, ``X-Kaly-Timestamp``, and ``X-Kaly-Signature: v1=...``.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Header, Request, status
 from fastapi.responses import JSONResponse
 
-from kapy.config import ADMISSION_CREDENTIAL_TTL_SECONDS
+from kapy.config import ADMISSION_CREDENTIAL_TTL_SECONDS, KapySettings
+from kapy.rooms import RoomService
 from kapy.storage import KapyRepository, SecretManager, SecretResolutionError
 
-from .auth import require_internal_auth
-from .deps import get_repository, get_secret_manager
-from .schemas import (
-    ActorCallbackRequest,
-    ActorCallbackResponse,
-    WakeAdmissionRequest,
-    WakeAdmissionResponse,
-)
+from .auth import require_admission_auth, verify_callback_request
+from .deps import get_repository, get_room_service, get_secret_manager, get_settings
+from .schemas import WakeAdmissionRequest, WakeAdmissionResponse
 
 logger = logging.getLogger("kapy.api.internal")
 
-router = APIRouter(
-    prefix="/internal/kaly",
-    tags=["internal-kaly"],
-    dependencies=[Depends(require_internal_auth)],
-)
+router = APIRouter(prefix="/internal/kaly", tags=["internal-kaly"])
 
 
 def _admission_error(status_code: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse(
-        status_code=status_code,
-        content={"code": code, "detail": message},
-    )
+    return JSONResponse(status_code=status_code, content={"code": code, "reason": message})
 
 
 @router.post(
     "/wake-admission",
     response_model=WakeAdmissionResponse,
+    dependencies=[Depends(require_admission_auth)],
 )
 async def wake_admission(
     body: WakeAdmissionRequest,
     repo: Annotated[KapyRepository, Depends(get_repository)],
     secrets: Annotated[SecretManager, Depends(get_secret_manager)],
 ) -> WakeAdmissionResponse | JSONResponse:
-    """Resolve active agent config snapshot and ephemeral credentials for Kaly (LD-6/LD-9).
-
-    Error codes:
-    - ``404`` ``agent_not_found``: ``profile_id`` omitted or unknown in ``kapy_agents``
-      (permanent denial -> Kaly ``admission_denied``).
-    - ``403`` ``agent_archived``: agent ``status != "active"``
-      (permanent denial -> Kaly ``admission_denied``).
-    - ``404`` ``provider_not_found``: linked ``kapy_providers`` record missing
-      (permanent denial).
-    - ``503`` ``secret_resolution_failed``: ``env://``, ``file://``, or Fernet
-      ``enc:v1:`` resolution failed (transient -> Kaly exponential backoff).
-
-    Success (``200``) response shape enforces LD-6 separation:
-    - ``runtime_config["provider"]`` carries only ``{id, name, kind, base_url}``
-      and strictly omits ``api_key`` and ``extra_headers``.
-    - ``ephemeral_credentials`` carries ``{provider_kind, api_key, base_url, extra_headers}``
-      with TTL ``ADMISSION_CREDENTIAL_TTL_SECONDS`` for Worker-memory-only use.
-    - Any legacy ``snapshot_ref`` key inside ``default_sandbox_spec_json`` is stripped
-      out before forwarding ``default_sandbox_spec`` to OpenSOL ``SandboxSpec.from_dict()``.
-    """
+    """Resolve active agent config snapshot & ephemeral credentials for Kaly (LD-6/LD-9)."""
     if not body.profile_id:
         return _admission_error(
             status.HTTP_404_NOT_FOUND,
@@ -94,52 +66,35 @@ async def wake_admission(
             "agent_archived",
             f"Agent '{agent.id}' is archived",
         )
-
     if provider is None:
         return _admission_error(
             status.HTTP_404_NOT_FOUND,
             "provider_not_found",
-            f"Provider '{agent.provider_id}' referenced by agent '{agent.id}' not found",
+            f"Provider '{agent.provider_id}' not found",
         )
 
     try:
         resolved_api_key = secrets.resolve(provider.api_key_ref)
     except SecretResolutionError as exc:
-        logger.warning(
-            "wake_admission_secret_resolution_failed",
-            extra={
-                "agent_id": agent.id,
-                "provider_id": provider.id,
-                "thread_id": body.thread_id,
-                "purpose": body.purpose,
-                "error": str(exc),
-            },
-        )
+        logger.warning("wake_admission secret resolution failed for agent %s: %s", agent.id, exc)
         return _admission_error(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "secret_resolution_failed",
-            str(exc),
+            status.HTTP_503_SERVICE_UNAVAILABLE, "secret_resolution_failed", str(exc)
         )
-
-    clean_default_sandbox_spec: dict[str, Any] = {}
-    raw_snapshot_ref: Any = None
-    if machine_profile is not None:
-        clean_default_sandbox_spec = dict(machine_profile.default_sandbox_spec_json)
-        raw_snapshot_ref = clean_default_sandbox_spec.pop("snapshot_ref", None)
 
     runtime_config: dict[str, Any] = {
         "agent_id": agent.id,
         "agent_name": agent.name,
         "model": agent.model,
-        "harness": agent.harness,
         "system_prompt": agent.system_prompt,
         "tool_policies": dict(agent.tool_policies_json),
-        "mcp_servers": [dict(server) for server in agent.mcp_servers_json],
+        "mcp_servers": [dict(s) for s in agent.mcp_servers_json],
         "provider": {
             "id": provider.id,
             "name": provider.name,
+            "type": provider.kind,
             "kind": provider.kind,
             "base_url": provider.base_url,
+            "model": agent.model,
         },
         "machine_profile": (
             {
@@ -149,7 +104,7 @@ async def wake_admission(
                 "backend": machine_profile.backend,
                 "ownership_mode": machine_profile.ownership_mode,
                 "opensol_config": dict(machine_profile.opensol_config_json),
-                "default_sandbox_spec": clean_default_sandbox_spec,
+                "default_sandbox_spec": dict(machine_profile.default_sandbox_spec_json),
                 "opensol_connection_config": (
                     dict(machine_profile.opensol_connection_config_json)
                     if machine_profile.opensol_connection_config_json is not None
@@ -160,7 +115,6 @@ async def wake_admission(
                     if machine_profile.opensol_process_manager_config_json is not None
                     else None
                 ),
-                "daemon_dial": dict(machine_profile.daemon_dial_json),
                 "idle_stop_ttl_seconds": machine_profile.idle_stop_ttl_seconds,
                 "max_keep_awake_seconds": machine_profile.max_keep_awake_seconds,
             }
@@ -176,48 +130,49 @@ async def wake_admission(
         "extra_headers": dict(provider.extra_headers_json),
     }
 
-    snapshot_ref = raw_snapshot_ref if isinstance(raw_snapshot_ref, str) else None
-    expires_at_epoch = time.time() + ADMISSION_CREDENTIAL_TTL_SECONDS
-
-    logger.info(
-        "wake_admission_granted",
-        extra={
-            "namespace": body.namespace,
-            "resource_group_id": body.resource_group_id,
-            "thread_id": body.thread_id,
-            "agent_id": agent.id,
-            "purpose": body.purpose,
-            "config_hash": agent.active_snapshot_hash,
-            "config_changed": (
-                body.last_config_hash is not None
-                and body.last_config_hash != agent.active_snapshot_hash
-            ),
-        },
-    )
-
     return WakeAdmissionResponse(
         config_hash=agent.active_snapshot_hash,
         runtime_config=runtime_config,
         ephemeral_credentials=ephemeral_credentials,
-        expires_at_epoch=expires_at_epoch,
-        snapshot_ref=snapshot_ref,
+        expires_at_epoch=time.time() + ADMISSION_CREDENTIAL_TTL_SECONDS,
     )
 
 
-@router.post("/actor-callbacks", response_model=ActorCallbackResponse)
-async def actor_callbacks(body: ActorCallbackRequest) -> ActorCallbackResponse:
-    """Receive and log Kaly ExecutionActor callbacks idempotently without DB persistence."""
-    logger.info(
-        "kaly_actor_callback_received",
-        extra={
-            "event_type": body.event_type,
-            "event_id": body.event_id,
-            "idempotency_key": body.idempotency_key,
-            "payload_keys": sorted(body.payload.keys()),
-        },
+@router.post("/callbacks")
+async def receive_kaly_callback(
+    request: Request,
+    settings: Annotated[KapySettings, Depends(get_settings)],
+    room_service: Annotated[RoomService, Depends(get_room_service)],
+    x_kaly_event_id: Annotated[str | None, Header(alias="X-Kaly-Event-Id")] = None,
+    x_kaly_timestamp: Annotated[str | None, Header(alias="X-Kaly-Timestamp")] = None,
+    x_kaly_signature: Annotated[str | None, Header(alias="X-Kaly-Signature")] = None,
+    x_kapy_internal_token: Annotated[
+        str | None, Header(alias="X-Kapy-Internal-Token")
+    ] = None,
+) -> dict[str, Any]:
+    """Verify HMAC-SHA256 webhook signature and ingest committed Kaly callbacks idempotently."""
+    raw_body = await request.body()
+    verify_callback_request(
+        settings,
+        raw_body=raw_body,
+        timestamp=x_kaly_timestamp,
+        signature=x_kaly_signature,
+        internal_token_header=x_kapy_internal_token,
     )
-    return ActorCallbackResponse(
-        status="accepted",
-        event_type=body.event_type,
-        idempotency_key=body.idempotency_key,
+    try:
+        envelope = json.loads(raw_body)
+    except json.JSONDecodeError:
+        return {"accepted": False, "error": "invalid_json"}
+
+    event_id = x_kaly_event_id or str(envelope.get("event_id") or "")
+    event_type = str(envelope.get("event_type") or "")
+    thread_id = str(envelope.get("thread_id") or "")
+    payload = envelope.get("payload")
+    payload_map = payload if isinstance(payload, dict) else {}
+
+    return await room_service.handle_kaly_callback(
+        event_id=event_id,
+        event_type=event_type,
+        thread_id=thread_id,
+        payload=payload_map,
     )
